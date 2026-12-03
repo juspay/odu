@@ -68,6 +68,7 @@ The three `upload` routes are the upload negotiation of cache 4.2. The client as
 - Every byte of a direct upload is a part of one multipart upload, so completing it leaves the key with no writer odu signed for.
 - The narinfo PUT still decides. odu reads the uploaded object back out of the store, verifies it and copies it into place before it records anything.
 - An origin too old to answer the negotiation is refused by name.
+- A `503` from an upload route means the bucket's store failed and nothing was kept; the request was fine, so send the path again. A `400` is a refusal.
 - A chunked upload that sends `x-odu-upload` owns its parts, so two pushers of one path never mix them. One that does not uses the shared part names.
 
 [Direct and staged uploads](/docs/cache/how-it-works/#direct-and-staged-uploads) explains the two modes.

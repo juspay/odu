@@ -74,6 +74,7 @@ One summary line, then one line per path as the bucket answers:
 - The exit is non-zero only when a path is refused.
 - The bucket keeps the upload as it arrived. Where the bytes go depends on the bucket's store: see [Direct and staged uploads](/docs/cache/how-it-works/#direct-and-staged-uploads).
 - A large NAR goes in parts of `--part-size` MiB (64 by default), each retried on its own.
+- A path that fails with a `5xx` is tried three times, and each further attempt prints a `↻` line with the reason.
 
 ## Pin what you pushed
 

@@ -80,7 +80,9 @@ A service in the foreground (`odu web`) prints these lines, and keeps its other 
 | `cache.narinfo.served` | `bucket`, `hash`, `hit` | A narinfo asked of odu, and whether the bucket had it. |
 | `cache.nar.unavailable` | path | No object, and the old store lacks it. Served as 404, logged once per path. |
 | `cache.boot.orphans`, `cache.boot.ca` | counts | The sweep and the metadata `CA:` counts at start. |
-| `cache.import.recorded`, `cache.request.refused`, `cache.object.put_failed` | — | A path recorded, a request refused, an object that could not be written. |
+| `cache.import.recorded`, `cache.request.refused` | — | A path recorded, and a request refused. |
+| `cache.object.put_failed` | `bucket`, `path`, `reason`, `tries` | An object that could not be written. `tries` is there when the store did not answer. |
+| `cache.store.asked_again` | `store`, `call`, `said`, `tries` | An S3 store failed one request, and odu is asking again. |
 | [`cache.nar.verify_failed`](#cachenarverify_failed) | `bucket`, `path`, `file`, `mode`, `reason` | An upload odu would not vouch for, refused with 400. |
 | `cache.gc` | `evicted`, `kept`, `orphans`, `bytes`, `stopped` | One line per collection, scheduled or asked for. `kept` counts paths whose bytes a twin still names. `stopped` appears when the store refused a delete. |
 | `cache.gc.purge` | per bucket | How many URLs a collection announced to the edge. |
