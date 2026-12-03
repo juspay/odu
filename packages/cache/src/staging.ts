@@ -1184,8 +1184,13 @@ export function createStaging(deps: StagingDeps): Staging {
     // the key has NO WRITER: the part URLs die with the upload they named,
     // and odu signed nothing else for it.
     const bytes = await direct.store.head(direct.key).catch(async (err: unknown) => {
-      await dropUpload(direct);
-      if (err instanceof StoreUnavailable) throw err;
+      // A STORE THAT DID NOT ANSWER IS DROPPED HERE, because this handler
+      // throws; any other failure falls through to the drop below and is
+      // dropped once.
+      if (err instanceof StoreUnavailable) {
+        await dropUpload(direct);
+        throw err;
+      }
       return null;
     });
     if (bytes === null) {

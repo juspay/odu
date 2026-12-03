@@ -2285,6 +2285,51 @@ describe("a direct upload", () => {
     await h.dispose();
   });
 
+  it("answers 400 when the store cannot confirm the upload, and drops it once", async () => {
+    let aborts = 0;
+    let deletes = 0;
+    const h = await harness(
+      true,
+      "https://odu.example.org",
+      undefined,
+      s3With((store) => ({
+        head: async (key) => {
+          if (key.includes("/.tmp-")) throw new Error("HEAD broke");
+          return store.head(key);
+        },
+        abortUpload: async (key, upload) => {
+          aborts += 1;
+          await store.abortUpload?.(key, upload);
+        },
+        delete: async (key) => {
+          deletes += 1;
+          await store.delete(key);
+        },
+      })),
+    );
+    const begun = await h.fetch("/main/nar/whatever.nar.zst/upload", {
+      ...bearer(h.tokens.write),
+      method: "POST",
+      body: "",
+    });
+    const plan = (await begun.json()) as { upload: string; part: string };
+    const put = await fetch(plan.part, {
+      method: "PUT",
+      body: body(new TextEncoder().encode("one part")),
+    });
+    expect(put.status).toBe(200);
+    const complete = await h.fetch(`/main/nar/whatever.nar.zst/upload/${plan.upload}/complete`, {
+      ...bearer(h.tokens.write),
+      method: "POST",
+      body: JSON.stringify({ parts: [{ index: 0, etag: put.headers.get("etag") }] }),
+    });
+    expect(complete.status).toBe(400);
+    expect(await complete.text()).toContain("never landed");
+    // THE UPLOAD IS DROPPED ONCE: one abort, one delete — not two of each.
+    expect({ aborts, deletes }).toEqual({ aborts: 1, deletes: 1 });
+    await h.dispose();
+  });
+
   it("answers 503 when the store cannot open a direct upload", async () => {
     const lost = new StoreUnavailable(
       "CreateMultipartUpload main/nar/.tmp-x",

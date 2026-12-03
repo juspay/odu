@@ -86,25 +86,25 @@ const COPY_PART = 1024 * 1024 * 1024;
 const DELETE_KEYS = 1000;
 /**
  * HOW LONG ONE REQUEST'S ANSWER MAY TAKE before the store is treated as having
- * gone silent. The largest request of each kind is given five times this, so a
- * copy of a full part, a full part's upload and a completion of every part S3
- * allows each keep the 300 s they had before there was a limit: a request that
- * moves nothing gets 60 s, and a full-size one 300 s.
+ * gone silent. 60 s is the default wait for an answer in botocore and the AWS
+ * CLI; five times it is the 300 s Bun's `fetch` waits when it is given no
+ * limit (measured on Bun 1.3.13), so the largest request of each kind waits
+ * exactly as long as it did before there was a limit. The growing limit rests
+ * on AWS's published copy times, not on a measurement of R2: how fast R2
+ * copies inside the store has not been measured.
  *
  * IT IS THE ANSWER'S LIMIT, NOT THE BODY'S. A GET's headers are all this
- * covers; once they are in, the body is the reader's and a slow reader is
- * allowed. A copy's own time grows with the bytes it moves, and AWS's server-
- * side copies of a large part have taken seconds — the limit is scaled by each
- * request's share of the largest of its kind (`s3ObjectStore`'s `share`), and
- * never shortens it.
+ * covers; once they are in, the body is the reader's and a slow reader stays
+ * allowed.
  */
 const ANSWER_LIMIT_MS = 60_000;
 
 /**
- * HOW LONG THE ASK-AGAIN LOOP MAY GO ON, measured from its first try. A
- * request cut at its own limit is not asked again here: the pusher's attempts
- * cover it, and holding the cache-wide write lock for another four seconds
- * would only make every other push wait with it.
+ * HOW LONG THE ASK-AGAIN LOOP MAY GO ON, measured from its first try. A try
+ * that used its whole answer limit has already cost its caller a minute, and
+ * asking again in place could cost another; this budget stops that. What the
+ * caller does with the `StoreUnavailable` is the caller's decision — this
+ * package knows nothing about who took the lock or which attempt it is.
  */
 const PRESSURE_BUDGET_MS = 30_000;
 
@@ -149,9 +149,10 @@ export const S3_PRESSURE_TRIES = PRESSURE_BACKOFF_MS.length + 1;
 
 /**
  * WHAT A SERVICE ANSWERS WHEN IT HAS NOT JUDGED THE REQUEST — "not now, ask
- * again" rather than "no": HTTP's own 429, and the gateway and service faults
- * Cloudflare R2 documents as retryable. Everything else non-2xx is an answer,
- * and is asked once (`403`, `404`, `409`, `412`, `501`, …).
+ * again" rather than "no". `429`, `500` and `503` are the ones Cloudflare R2
+ * documents as retryable; `502` is what R2 answered the copy the pod lost;
+ * `504` comes with the set botocore retries. Everything else non-2xx is an
+ * answer, and is asked once (`403`, `404`, `409`, `412`, `501`, …).
  */
 const UNAVAILABLE = new Set([429, 500, 502, 503, 504]);
 
@@ -168,8 +169,8 @@ interface Answer {
  *  be sent again: bytes or a string already in memory, never a stream. */
 type Askable = Omit<S3Request, "body"> & { readonly body?: Uint8Array<ArrayBuffer> | string };
 
-/** What an attempt answers when the service asked for less: what to say if
- *  this was the last try. */
+/** What an attempt answers when the service did not judge the request: what
+ *  to say if this was the last try. */
 interface Pressed {
   readonly pressed: { readonly what: string; readonly said: string; readonly cause?: unknown };
 }
@@ -357,9 +358,10 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
   const limitFor = (share: number): number =>
     answerLimitMs * (1 + 4 * Math.min(1, Math.max(0, share)));
 
-  /** The signal one attempt is given: the caller's and the limit's together,
-   *  and the timer always cleared — so a body read after the headers (a
-   *  GET's) is the reader's and no longer limited. */
+  /** The signal one non-GET attempt is given: the caller's and the limit's
+   *  together, and the timer always cleared. A request that can be sent again
+   *  gets its own limit this way; a GET does not, because a signal per window
+   *  costs a large read its memory (see `attemptOpen`). */
   const limited = (caller: AbortSignal | undefined, share: number): { signal: AbortSignal; clear: () => void } => {
     const limit = new AbortController();
     const timer = setTimeout(
@@ -409,27 +411,60 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
     }
   }
 
-  /** ONE SIGNED GET, LIMITED UP TO ITS HEADERS. The body is the reader's: a
-   *  slow reader stays allowed, and the timer is cleared as soon as the
-   *  answer is in. An answer in {@link UNAVAILABLE} has its small error
-   *  document read inside the limit, so it can be quoted. */
+  /**
+   * ONE SIGNED GET, ITS HEADERS RACED AGAINST THE LIMIT.
+   *
+   * NO SIGNAL OF THIS REQUEST'S OWN. Every window of a read is sent with the
+   * read's one signal, as it always was: handing each window's `fetch` a
+   * signal of its own measured 12–19 MiB more held by a 300 MiB read (the
+   * contract's constant-memory case; see the PR). The limit is a second,
+   * abortable wait that this attempt races against — never the signal the
+   * request is sent with.
+   *
+   * THE BODY IS THE READER'S: the timer is cleared as soon as the headers are
+   * in, and nothing limits what the reader then takes. A request the limit
+   * gave up on does not linger: it is sent with the read's signal, which
+   * `get` and `windowed` abort when the read ends in an error, and an answer
+   * that arrives after the attempt gave up has its body cancelled. An answer
+   * in {@link UNAVAILABLE} has its small error document read inside the
+   * limit, so it can be quoted.
+   */
   async function attemptOpen(
     what: string,
     key: string,
     request: Omit<S3Request, "body">,
   ): Promise<Response | Pressed> {
     const began = Date.now();
-    const limit = limited(request.signal, 0);
+    const limit = new AbortController();
+    const outOfTime = Promise.withResolvers<never>();
+    const timer = setTimeout(
+      () => limit.abort(new DOMException("The operation timed out.", "TimeoutError")),
+      limitFor(0),
+    );
+    const giveUp = () => outOfTime.reject(limit.signal.reason);
+    if (limit.signal.aborted) giveUp();
+    else limit.signal.addEventListener("abort", giveUp, { once: true });
+    let gaveUp = false;
+    // THE READ'S OWN SIGNAL, unchanged.
+    const pending = s3Fetch(target, "GET", key, request, send);
+    pending.then(
+      (late) => {
+        if (gaveUp) void late.body?.cancel().catch(() => {});
+      },
+      () => {},
+    );
     try {
-      const response = await s3Fetch(target, "GET", key, { ...request, signal: limit.signal }, send);
+      const response = await Promise.race([pending, outOfTime.promise]);
+      clearTimeout(timer);
       if (!UNAVAILABLE.has(response.status)) return response;
-      const text = await response.text();
+      const text = await Promise.race([response.text(), outOfTime.promise]);
+      clearTimeout(timer);
       return { pressed: { what, said: `${response.status} ${said(text)}`.trimEnd() } };
     } catch (err) {
+      gaveUp = true;
+      clearTimeout(timer);
       if (request.signal?.aborted === true) throw err;
       return { pressed: { what, said: silence(err, began), cause: err } };
-    } finally {
-      limit.clear();
     }
   }
 
@@ -439,7 +474,11 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
 
   /** A GET: the same loop, over an answer that is still the reader's once its
    *  headers are in. */
-  const open = (what: string, key: string, request: Omit<S3Request, "body"> = {}): Promise<Response> =>
+  const open = (
+    what: string,
+    key: string,
+    request: Omit<S3Request, "body">,
+  ): Promise<Response> =>
     underPressure(() => attemptOpen(what, key, request), options.onPressure);
 
   /** Writes of one key, one at a time — see the header. A chain is dropped
@@ -956,7 +995,7 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
     let firstRead = 0;
     let position = from;
     let pieces: Uint8Array[] = [];
-    const open = (): Promise<ArrayBuffer> | null => {
+    const prefetch = (): Promise<ArrayBuffer> | null => {
       if (position > end) return null;
       const to = Math.min(position + READ_WINDOW, end + 1) - 1;
       const span = to - position + 1;
@@ -981,7 +1020,7 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
       next.catch(() => {});
       return next;
     };
-    let prefetched = open();
+    let prefetched = prefetch();
     return new ReadableStream<Uint8Array>({
       async pull(controller) {
         try {
@@ -1006,7 +1045,7 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
               return;
             }
             const window = await prefetched;
-            prefetched = open();
+            prefetched = prefetch();
             // Views of the one buffer, in the chunk size a stream reader expects.
             pieces = [];
             for (let at = 0; at < window.byteLength; at += READ_PIECE) {
@@ -1155,10 +1194,18 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
       const control = new AbortController();
       const firstTo = Math.min(start + READ_WINDOW, range === undefined ? Infinity : range.end + 1) - 1;
       const what = `GET ${key}`;
-      const first = await open(what, safeKey(key), {
-        headers: { range: `bytes=${start}-${firstTo}` },
-        signal: control.signal,
-      });
+      let first: Response;
+      try {
+        first = await open(what, safeKey(key), {
+          headers: { range: `bytes=${start}-${firstTo}` },
+          signal: control.signal,
+        });
+      } catch (err) {
+        // THE READ ENDED IN AN ERROR, so the request given up on is aborted:
+        // its answer must not arrive into a body nobody will read.
+        control.abort(err);
+        throw err;
+      }
       if (first.status === 404) {
         await first.body?.cancel().catch(() => {});
         return null;

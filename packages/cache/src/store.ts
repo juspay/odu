@@ -539,7 +539,10 @@ function readableOf(stream: ReadableStream<Uint8Array>): Readable {
  */
 const unjudged = (err: unknown): NarCheck => ({
   ok: false,
-  message: err instanceof Error ? err.message : String(err),
+  // THE STORE'S OWN WORDS for the store's silence; every other failure keeps
+  // `String(err)` and with it the error's name — `TimeoutError`, `AbortError`,
+  // `ENOENT` — which is often the fact the message is for.
+  message: err instanceof StoreUnavailable ? err.message : String(err),
   ...(err instanceof StoreUnavailable
     ? { why: "unavailable" as const }
     : err instanceof ObjectChanged

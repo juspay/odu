@@ -431,15 +431,41 @@ describe("s3 object store: round trips", () => {
     const target = await gateway.bucket();
     const bytes = new Uint8Array(4 * 1024 * 1024).map((_, at) => at % 251);
     expect((await s3ObjectStore({ target, partSize: PART }).put("main/nar/w", once(bytes))).ok).toBe(true);
-    const { send, seen } = recording();
+    // THE PREFETCH IS HELD until the read is cancelled, so a request is in
+    // flight when it is: a cancel that came after every GET had answered
+    // would not test what happens to one that had not.
+    const seen: { method: string; url: URL; signal: AbortSignal | undefined }[] = [];
+    const send = (async (url: string | URL | Request, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
+      const parsed = new URL(String(url));
+      seen.push({ method, url: parsed, signal: init?.signal ?? undefined });
+      const range = new Headers(init?.headers).get("range");
+      if (method === "GET" && range !== null && !range.startsWith("bytes=0-")) {
+        const { promise, reject } = Promise.withResolvers<Response>();
+        const stop = () => reject(init?.signal?.reason);
+        if (init?.signal?.aborted === true) stop();
+        else init?.signal?.addEventListener("abort", stop, { once: true });
+        return promise;
+      }
+      return fetch(url as string | URL, init);
+    }) as typeof fetch;
     const store = s3ObjectStore({ target, partSize: PART, send });
     const got = await store.get("main/nar/w");
     const reader = (got?.stream as ReadableStream<Uint8Array>).getReader();
     await reader.read();
     // The first window, and the one prefetched behind it — never a third.
-    expect(seen.filter((one) => one.method === "GET")).toHaveLength(2);
+    const gets = seen.filter((one) => one.method === "GET");
+    expect(gets).toHaveLength(2);
+    // ONE SIGNAL FOR EVERY WINDOW, the read's own: a signal per request
+    // measured 12–19 MiB more held by a 300 MiB read.
+    expect(new Set(gets.map((one) => one.signal)).size).toBe(1);
     await reader.cancel("enough");
     expect(seen.every((one) => one.signal?.aborted === true)).toBe(true);
+    // A CANCELLED READ IS NOT ASKED AGAIN: wait past the loop's first pause
+    // (250 ms) and count again. Real time on purpose: the retry's pause is the
+    // store's own clock, and there is no event for "no second request".
+    await Bun.sleep(400);
+    expect(seen.filter((one) => one.method === "GET")).toHaveLength(2);
   });
 
   // The short window comes from the package's own testing door, so this suite
@@ -965,11 +991,17 @@ describe("s3 object store: a service that is failing", () => {
 
   it("lets the reader own a GET's body once its headers are in", async () => {
     const bytes = new Uint8Array(1024).map((_, at) => at % 251);
-    const fake = memoryS3(({ op, nth }) => {
+    const fake = memoryS3(({ op, nth, signal }) => {
       if (op !== "GET" || nth !== 1) return null;
       return new Response(
         new ReadableStream({
           start(controller) {
+            // THE BODY FAILS WITH THE SIGNAL IT WAS SENT, as a real `fetch`
+            // body does: if the header limit ever reached the body, this read
+            // would reject rather than finish.
+            const stop = () => controller.error(signal?.reason);
+            if (signal?.aborted === true) stop();
+            else signal?.addEventListener("abort", stop, { once: true });
             setTimeout(() => {
               controller.enqueue(bytes);
               controller.close();
@@ -990,4 +1022,38 @@ describe("s3 object store: a service that is failing", () => {
     if (got === null) return;
     expect(new Uint8Array(await new Response(got.stream).arrayBuffer())).toEqual(bytes);
   });
+
+  it(
+    "cuts a GET whose headers never come at the limit, and names the GET",
+    async () => {
+      const fake = memoryS3(({ op, signal }) => (op === "GET" ? silent(signal) : null));
+      let caught: unknown;
+      await s3ObjectStore({ target, send: fake.send, answerLimitMs: 50 })
+        .get("main/nar/silent")
+        .catch((err: unknown) => {
+          caught = err;
+        });
+      expect(caught).toBeInstanceOf(StoreUnavailable);
+      const refused = caught instanceof StoreUnavailable ? caught : null;
+      expect(refused?.what).toBe("GET main/nar/silent");
+      expect(refused?.said).toBe("nothing answered in 0 s (TimeoutError)");
+      expect(fake.heard.filter((heard) => heard.op === "GET")).toHaveLength(5);
+    },
+    20_000,
+  );
+
+  it(
+    "aborts the GET it gave up on when the read ends",
+    async () => {
+      const fake = memoryS3(({ op, signal }) => (op === "GET" ? silent(signal) : null));
+      await s3ObjectStore({ target, send: fake.send, answerLimitMs: 50 })
+        .get("main/nar/silent")
+        .catch(() => {});
+      const gets = fake.heard.filter((heard) => heard.op === "GET");
+      // ONE SIGNAL, THE READ'S OWN: not one per request.
+      expect(new Set(gets.map((heard) => heard.signal)).size).toBe(1);
+      expect(gets.every((heard) => heard.signal?.aborted === true)).toBe(true);
+    },
+    20_000,
+  );
 });

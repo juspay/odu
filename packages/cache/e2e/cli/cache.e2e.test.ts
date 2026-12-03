@@ -439,23 +439,11 @@ interface Served {
 
 /** Every `cache.nar.served` line written for `storePath`, in order. */
 function narServed(storePath: string): Served[] {
-  let text: string;
-  try {
-    text = readFileSync(world.logPath, "utf-8");
-  } catch {
-    return [];
-  }
-  const lines: Served[] = [];
-  for (const line of text.split("\n")) {
-    if (!line.includes("cache.nar.served")) continue;
-    try {
-      const entry = JSON.parse(line) as Served & { msg?: string };
-      if (entry.msg === "odu cache: cache.nar.served" && entry.path === storePath) lines.push(entry);
-    } catch {
-      // A partial last line: the daemon is still writing it. The poll retries.
-    }
-  }
-  return lines;
+  // The line's shape is the daemon's own event; `cacheEvent` has parsed the
+  // JSON, and this names the fields the three readers above rely on.
+  return cacheEvent("cache.nar.served")
+    .filter((line) => line.path === storePath)
+    .map((line) => line as unknown as Served);
 }
 
 /** One `cache.nar.uploaded` line: how a NAR's bytes reached the bucket. */
@@ -469,23 +457,9 @@ interface Uploaded {
 
 /** Every `cache.nar.uploaded` line for one bucket, in order. */
 function narUploaded(bucket: string): Uploaded[] {
-  let text: string;
-  try {
-    text = readFileSync(world.logPath, "utf-8");
-  } catch {
-    return [];
-  }
-  const lines: Uploaded[] = [];
-  for (const line of text.split("\n")) {
-    if (!line.includes("cache.nar.uploaded")) continue;
-    try {
-      const entry = JSON.parse(line) as Uploaded & { msg?: string };
-      if (entry.msg === "odu cache: cache.nar.uploaded" && entry.bucket === bucket) lines.push(entry);
-    } catch {
-      // A partial last line: the daemon is still writing it.
-    }
-  }
-  return lines;
+  return cacheEvent("cache.nar.uploaded")
+    .filter((line) => line.bucket === bucket)
+    .map((line) => line as unknown as Uploaded);
 }
 
 /** One `cache.nar.verify_failed` line: an upload odu refused, and why. */
@@ -498,23 +472,9 @@ interface VerifyFailed {
 
 /** Every `cache.nar.verify_failed` line for one bucket, in order. */
 function verifyFailed(bucket: string): VerifyFailed[] {
-  let text: string;
-  try {
-    text = readFileSync(world.logPath, "utf-8");
-  } catch {
-    return [];
-  }
-  const lines: VerifyFailed[] = [];
-  for (const line of text.split("\n")) {
-    if (!line.includes("cache.nar.verify_failed")) continue;
-    try {
-      const entry = JSON.parse(line) as VerifyFailed & { msg?: string };
-      if (entry.msg === "odu cache: cache.nar.verify_failed" && entry.bucket === bucket) lines.push(entry);
-    } catch {
-      // A partial last line: the daemon is still writing it.
-    }
-  }
-  return lines;
+  return cacheEvent("cache.nar.verify_failed")
+    .filter((line) => line.bucket === bucket)
+    .map((line) => line as unknown as VerifyFailed);
 }
 
 /** Every structured line the daemon wrote, parsed in order. The daemon's log
@@ -1316,7 +1276,6 @@ describe("odu serves a Nix binary cache", () => {
     );
     expect({ status: pushed.status, stderr: pushed.stderr }).toMatchObject({ status: 0 });
     expect(pushed.stderr).toContain(`✅ ${blip} stored`);
-    expect(pushed.stderr).toContain("✅");
 
     // SIX LINES, ONE PER TRY THE STORE DID NOT ANSWER — and the retry line
     // carries the cache's own sentence to the person running the push.
