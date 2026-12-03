@@ -63,8 +63,9 @@ jobs:
       # leaves the tree everybody wants cold. `head.sha` is empty on non-PR
       # events, where checkout's own default is already the right tree. (This is
       # kolu#2101 F5(a)'s correction, kept here for the same reason.)
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha }}
 
       # Pinned by commit (CodeQL: unpinned third-party action). v35 → 9f63be7.
@@ -84,11 +85,12 @@ jobs:
       # green having warmed nothing is precisely the state a cache job exists to
       # make impossible.
       #
-      # THE SAME ACTION ANY PROJECT USES. `uses: ./.github/actions/push` here
+      # THE SAME ACTION ANY PROJECT USES. `uses: $/.github/actions/push` here
       # and `uses: juspay/odu/.github/actions/push@<sha>` elsewhere are the same
       # step: the action builds its pusher from its OWN checkout (so this line
-      # pushes with the odu in this tree, and a pinned sha pushes with that
-      # commit's odu), and it proves the push — every path the bucket serves
+      # pushes with the odu of the commit this workflow runs from, and a pinned
+      # sha pushes with that commit's odu), and it proves the push — every path
+      # the bucket serves
       # must answer its narinfo at `https://cache.kolu.dev/kolu-r2`, the R2 URL
       # reads come from, or the step is red.
       #
@@ -97,7 +99,7 @@ jobs:
       # fetches those references itself), and CHUNKS a NAR too large for one
       # request — which keeps the pusher safe behind any proxy with a body cap.
       - name: Build odu's outputs, and push their closures
-        uses: ./.github/actions/push
+        uses: $/.github/actions/push
         with:
           # ONE FACT: the substituter. The push origin and the bucket are read
           # off `https://cache.kolu.dev/kolu-r2/nix-cache-info`, which states
@@ -132,7 +134,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/declaration"
           cp "$source/binary-cache.json" "$RUNNER_TEMP/declaration/binary-cache.json"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: cache-declaration-${{ matrix.os }}
           path: ${{ runner.temp }}/declaration/binary-cache.json
@@ -148,8 +150,9 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           # The same tree `build-and-push` warmed — see its `ref:` note.
           ref: ${{ github.event.pull_request.head.sha }}
 
@@ -157,7 +160,7 @@ jobs:
       # Nix to bake it: the baked sidecar with its first substituter moved to
       # the live pod. A sidecar is the action's own second spelling, so the
       # action still reads one declaration rather than being told a URL.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: cache-declaration-${{ matrix.os }}
           path: ${{ runner.temp }}/declaration
