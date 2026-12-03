@@ -88,7 +88,7 @@ cmd "odu ci hosts"
 "$ODU" ci hosts; sleep 2.2
 
 say "Another agent is already running CI on that machine — it holds the flock:"
-cmd "# (concurrent run holds /tmp/odu.lease over ssh + heartbeats)"
+cmd "# (concurrent run holds the venue lock over ssh + heartbeats)"
 hold_venue || true
 sleep 0.8
 cmd "odu ci hosts"

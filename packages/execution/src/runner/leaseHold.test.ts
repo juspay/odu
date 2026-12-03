@@ -8,7 +8,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, jest } from "bun:test";
 import {
@@ -39,12 +39,28 @@ describe("parseHolderBody", () => {
 });
 
 describe("agentLeaseLockPath", () => {
-  it("defaults to /tmp/odu.lease", () => {
+  it("defaults under the account's cache directory, for slot 0 and slot N", () => {
     const prev = process.env.ODU_LEASE_LOCK;
     delete process.env.ODU_LEASE_LOCK;
-    expect(agentLeaseLockPath()).toBe("/tmp/odu.lease");
-    expect(agentLeaseLockPath("/custom")).toBe("/custom");
+    expect(agentLeaseLockPath()).toBe(
+      join(homedir(), ".cache", "odu", "venue.lease"),
+    );
+    expect(agentLeaseLockPath({ slot: 2 })).toBe(
+      join(homedir(), ".cache", "odu", "venue.lease.2"),
+    );
     if (prev !== undefined) process.env.ODU_LEASE_LOCK = prev;
+  });
+
+  it("lets a caller's base override win over the agent's own env", () => {
+    const prev = process.env.ODU_LEASE_LOCK;
+    process.env.ODU_LEASE_LOCK = "/env/venue.lease";
+    expect(agentLeaseLockPath()).toBe("/env/venue.lease");
+    expect(agentLeaseLockPath({ lockPath: "/custom" })).toBe("/custom");
+    expect(agentLeaseLockPath({ lockPath: "/custom", slot: 1 })).toBe(
+      "/custom.1",
+    );
+    if (prev === undefined) delete process.env.ODU_LEASE_LOCK;
+    else process.env.ODU_LEASE_LOCK = prev;
   });
 });
 
@@ -355,27 +371,32 @@ describe.skipIf(!flockAvailable)("a venue lock that cannot be taken", () => {
     expect(probe.error).toContain("Permission denied");
   });
 
-  // The same failure, staged so that it holds for every account: the lock's
-  // directory does not exist, and flock(1) does not create directories.
-  it("probe: a lock file that cannot be created is an error, not busy", () => {
-    const lock = join(scratch(), "missing", "odu.lease");
+  // The same failure, staged so that it holds for every account: a regular
+  // file sits where the lock's directory must be, and a file cannot be made a
+  // directory. flock(1) does not create directories either.
+  it("probe: a lock file whose directory cannot be created is an error, not busy", () => {
+    const parent = join(scratch(), "not-a-dir");
+    writeFileSync(parent, "");
+    const lock = join(parent, "odu.lease");
 
     const probe = probeLocal(lock);
     expect(probe.state).toBe("error");
     if (probe.state !== "error") return;
     expect(probe.error).toContain(lock);
-    expect(probe.error).toContain("No such file or directory");
+    expect(probe.error).toContain("EEXIST");
   });
 
-  it("claim: a lock file that cannot be created is an error, not busy", async () => {
-    const lock = join(scratch(), "missing", "odu.lease");
+  it("claim: a lock file whose directory cannot be created is an error, not busy", async () => {
+    const parent = join(scratch(), "not-a-dir");
+    writeFileSync(parent, "");
+    const lock = join(parent, "odu.lease");
 
     const claim = await claimLocal(lock, identity, hold);
     if (claim.status === "held") claim.hold.release();
     expect(claim.status).toBe("error");
     if (claim.status !== "error") return;
     expect(claim.error).toContain(lock);
-    expect(claim.error).toContain("No such file or directory");
+    expect(claim.error).toContain("EEXIST");
   });
 
   // The lock itself is free here. What fails is the command flock(1) runs once

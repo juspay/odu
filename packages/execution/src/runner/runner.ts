@@ -210,7 +210,7 @@ export function createLaneRunner(
                 error: "agent already holds a venue lease",
               };
             }
-            const lockPath = agentLeaseLockPath(input.lockPath);
+            const lockPath = agentLeaseLockPath(input);
             const result = await claimLocal(
               lockPath,
               { holder: input.holder, run: input.run },
@@ -243,7 +243,7 @@ export function createLaneRunner(
           }),
         probe: ({ input }) =>
           Effect.sync(() => {
-            const lockPath = agentLeaseLockPath(input.lockPath);
+            const lockPath = agentLeaseLockPath(input);
             // The coordinator probes its own hold every two seconds. Answering
             // that question by spawnSync-ing flock blocks this runner's event
             // loop, which can starve the transport keep-alive under load and

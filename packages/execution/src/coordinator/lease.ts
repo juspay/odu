@@ -26,7 +26,6 @@ import {
   type SshProv,
 } from "@kolu/surface-remote";
 import {
-  DEFAULT_LEASE_LOCK,
   type LaneClient,
   laneSurface,
   type LeaseHolder,
@@ -48,13 +47,6 @@ import {
 } from "./surfaceRemoteOpts";
 
 export type HolderInfo = LeaseHolder;
-
-export function leaseLockPath(): string {
-  const fromEnv = process.env.ODU_LEASE_LOCK;
-  return fromEnv !== undefined && fromEnv !== ""
-    ? fromEnv
-    : DEFAULT_LEASE_LOCK;
-}
 
 /**
  * Parse a non-negative env override. Empty / non-finite / below `min` fall back
@@ -281,17 +273,30 @@ export function parseHolderBody(body: string): HolderInfo | null {
 
 export type LaneAgentClient = LaneClient;
 
-/** Spread the lock-path override in only when there IS one.
+/** The slot and base override a lease RPC carries.
  *
  *  `lockPath` is `Schema.optionalKey` on both lease inputs (PLAN #17), which
- *  REJECTS a present-but-undefined key — zod.s `.optional()` tolerated it. An
- *  `AgentDialOpts` with no override would otherwise spell `lockPath: undefined`
- *  and fail its first round-trip with `Expected string, got undefined`, which is
- *  not the "use the agent default" request the caller means. The default path
- *  is the AGENT.s to choose (`ODU_LEASE_LOCK` / DEFAULT_LEASE_LOCK), so the key
- *  must be absent, not null and not guessed here. */
-const lockPathKey = (lockPath: string | undefined): { lockPath?: string } =>
-  lockPath === undefined ? {} : { lockPath };
+ *  REJECTS a present-but-undefined key — zod's `.optional()` tolerated it. A
+ *  caller with no override must therefore OMIT the key, not spell it
+ *  `undefined`: "use the agent default" is an absent key. The base is this
+ *  coordinator's own `ODU_LEASE_LOCK` or a call-site override, when either is
+ *  set; otherwise the AGENT chooses the file, which is where the default
+ *  (`~/.cache/odu/venue.lease`) and the slot suffix live.
+ *  `tests/evidence/venue-pools-demo.sh` relies on that: it sets only the
+ *  agent-side lock and the coordinator must not send a path of its own. */
+function venueKey(opts: {
+  slot?: HostSlot;
+  lockPath?: string;
+}): { slot?: number; lockPath?: string } {
+  const fromEnv = process.env.ODU_LEASE_LOCK;
+  const override =
+    opts.lockPath ??
+    (fromEnv !== undefined && fromEnv !== "" ? fromEnv : undefined);
+  return {
+    ...(opts.slot === undefined ? {} : { slot: opts.slot.slot }),
+    ...(override === undefined ? {} : { lockPath: override }),
+  };
+}
 
 export interface AgentDialOpts {
   resolveDrvPath: ResolveRunnerDrv;
@@ -303,15 +308,9 @@ export interface AgentDialOpts {
   failFastDisconnect?: boolean;
   /** Optional lock path override (tests / multi-tenant). */
   lockPath?: string;
-  /** Capacity slot being claimed. Multi-slot hosts use a distinct lock path;
-   *  single-slot/legacy hosts retain the historical lock path byte-for-byte. */
+  /** Capacity slot being claimed. The agent names the slot's lock file; this
+   *  is the number it needs, not a path computed here. */
   slot?: HostSlot;
-}
-
-export function slotLockPath(base: string, slot: HostSlot): string {
-  // Slot zero is the historic single-capacity venue. Its identity must not
-  // change when an operator raises or lowers the declared capacity.
-  return slot.slot === 0 ? base : `${base}.${slot.slot}`;
 }
 
 /** `/nix/store/<hash>-git-2.55.0-doc` → `git-2.55.0-doc`; anything else
@@ -509,16 +508,13 @@ export async function tryClaim(
       sink.pin,
     ).finally(sink.done);
 
-    const lockPath =
-      opts.slot === undefined
-        ? opts.lockPath
-        : slotLockPath(opts.lockPath ?? leaseLockPath(), opts.slot);
+    const leaseKey = venueKey(opts);
     const result = await withTimeout(
       runUnary(
         client.surface.lease.claim({
           holder: identity.holder,
           run: identity.run,
-          ...lockPathKey(lockPath),
+          ...leaseKey,
         }),
       ),
       timeoutMs,
@@ -562,7 +558,7 @@ export async function tryClaim(
       operation: string,
     ): Promise<boolean> => {
       const probe = await withTimeout(
-        runUnary(client.surface.lease.probe(lockPathKey(lockPath))),
+        runUnary(client.surface.lease.probe(leaseKey)),
         timeoutMs,
         `${operation} ${shortHost(host)}`,
       );
@@ -657,12 +653,8 @@ export async function probeHost(
       sink.pin,
     ).finally(sink.done);
     session.markConnected();
-    const lockPath =
-      opts.slot === undefined
-        ? opts.lockPath
-        : slotLockPath(opts.lockPath ?? leaseLockPath(), opts.slot);
     const result = await withTimeout(
-      runUnary(client.surface.lease.probe(lockPathKey(lockPath))),
+      runUnary(client.surface.lease.probe(venueKey(opts))),
       timeoutMs,
       `lease probe ${shortHost(host)}`,
     );

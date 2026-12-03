@@ -14,24 +14,11 @@ import {
   leaseLanes,
   parseHolderBody,
   settleLeaseHandoff,
-  slotLockPath,
   type ClaimResult,
   type LeaseIdentity,
 } from "./lease";
 
 const id: LeaseIdentity = { holder: "me@desk", run: "abc1234#1" };
-
-it("keeps slot zero's lock identity stable when declared capacity changes", () => {
-  expect(slotLockPath("/tmp/odu.lock", { host: "ci", slot: 0, slots: 1 })).toBe(
-    "/tmp/odu.lock",
-  );
-  expect(slotLockPath("/tmp/odu.lock", { host: "ci", slot: 0, slots: 4 })).toBe(
-    "/tmp/odu.lock",
-  );
-  expect(slotLockPath("/tmp/odu.lock", { host: "ci", slot: 2, slots: 4 })).toBe(
-    "/tmp/odu.lock.2",
-  );
-});
 
 it("verifies the lock belongs to this run, not merely that it is busy", () => {
   expect(

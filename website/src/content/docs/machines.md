@@ -72,6 +72,10 @@ Each row's `STATE` says what the machine can take right now:
 
 An `error` row's `HELD BY` carries the reason. Fix the lock file or its directory on that machine, then probe again.
 
+The lock is one file in the account that runs odu: `~/.cache/odu/venue.lease`. A pool with more than one slot puts the later slots beside it as `.1`, `.2` and so on. Use one account per machine, because a lock belongs to an account and two accounts do not contend for each other's.
+
+> Upgrade every odu that shares a machine together. An older odu locks `/tmp/odu.lease`, which a newer one never touches, so the two can take the same machine at once.
+
 ## Which hosts file a run reads
 
 | Caller | Hosts file the service uses |

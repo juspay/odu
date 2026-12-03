@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "bun:test";
-import { DEFAULT_LEASE_LOCK, laneSurface } from "./laneSurface";
+import { laneSurface, slotLockPath } from "./laneSurface";
 
 /**
  * Venue lease must stay on the lane agent surface (surface-remote dial),
@@ -20,8 +20,15 @@ describe("laneSurface lease procedures", () => {
     expect(tags).toContain("surface/lease/release");
   });
 
-  it("defaults the venue lock path to /tmp/odu.lease", () => {
-    expect(DEFAULT_LEASE_LOCK).toBe("/tmp/odu.lease");
+  it("keeps slot zero's lock identity stable, and names later slots beside it", () => {
+    // Slot 0 is the venue's own lock: raising or lowering a pool's declared
+    // capacity must not move the file every run already contends for.
+    expect(slotLockPath("/home/ci/.cache/odu/venue.lease", 0)).toBe(
+      "/home/ci/.cache/odu/venue.lease",
+    );
+    expect(slotLockPath("/home/ci/.cache/odu/venue.lease", 2)).toBe(
+      "/home/ci/.cache/odu/venue.lease.2",
+    );
   });
 
   it("coordinator lease dials the agent — no bash claim script", () => {

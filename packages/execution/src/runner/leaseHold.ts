@@ -19,9 +19,17 @@
  */
 
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 import { shellQuoteArg } from "@kolu/shell-quote";
-import { DEFAULT_LEASE_LOCK, type LeaseHolder } from "../common/laneSurface";
+import { type LeaseHolder, slotLockPath } from "../common/laneSurface";
 
 /** Idle without inbound activity before the hold self-releases (ms). */
 export function deadManMs(): number {
@@ -40,12 +48,49 @@ function envNumber(name: string, fallback: number, min: number): number {
   return Number.isFinite(n) && n >= min ? n : fallback;
 }
 
-export function agentLeaseLockPath(override?: string): string {
-  if (override !== undefined && override !== "") return override;
+/**
+ * The lock file for one claim/probe, named by the AGENT.
+ *
+ * Order: the caller's base override, then this agent's own `ODU_LEASE_LOCK`,
+ * then the account's cache directory. The default lives in the account's own
+ * `~/.cache/odu` rather than `/tmp`, because a lock file in a world-writable
+ * sticky directory can be created by one account and then be unopenable for
+ * another (`fs.protected_regular`), which this subtree reads as a venue nobody
+ * can use. An account's own directory has no other account in it.
+ *
+ * The slot suffix is applied here, after the base is chosen, so the
+ * coordinator cannot compute a different path than the agent.
+ */
+export function agentLeaseLockPath(
+  input: { lockPath?: string; slot?: number } = {},
+): string {
+  const override = input.lockPath;
   const fromEnv = process.env.ODU_LEASE_LOCK;
-  return fromEnv !== undefined && fromEnv !== ""
-    ? fromEnv
-    : DEFAULT_LEASE_LOCK;
+  const base =
+    override !== undefined && override !== ""
+      ? override
+      : fromEnv !== undefined && fromEnv !== ""
+        ? fromEnv
+        : join(homedir(), ".cache", "odu", "venue.lease");
+  return slotLockPath(base, input.slot ?? 0);
+}
+
+/** Make the lock's parent directory. A lock that cannot exist is the same
+ *  class of failure as one flock cannot open: nobody holds it, and waiting
+ *  never helps. `null` when the directory is there. */
+function ensureLockDir(lockPath: string): { error: string } | null {
+  try {
+    mkdirSync(dirname(lockPath), { recursive: true });
+    return null;
+  } catch (e) {
+    return {
+      error: lockErrorSentence(
+        lockPath,
+        e instanceof Error ? e.message : String(e),
+        null,
+      ),
+    };
+  }
 }
 
 export function parseHolderBody(body: string): LeaseHolder | null {
@@ -180,6 +225,8 @@ export function probeLocal(
   | { state: "free"; heldBy: null }
   | { state: "busy"; heldBy: LeaseHolder | null }
   | { state: "error"; error: string } {
+  const dirProblem = ensureLockDir(lockPath);
+  if (dirProblem !== null) return { state: "error", ...dirProblem };
   const r = spawnSync(
     "flock",
     ["-n", "-E", String(FLOCK_HELD_STATUS), lockPath, "-c", "true"],
@@ -267,6 +314,9 @@ export async function claimLocal(
   const clearInt = opts.clearIntervalFn ?? clearInterval;
   const deadMs = opts.deadManMs ?? deadManMs();
   const maxMs = opts.maxHoldMs ?? maxHoldMs();
+
+  const dirProblem = ensureLockDir(lockPath);
+  if (dirProblem !== null) return { status: "error", ...dirProblem };
 
   const holderFile = `${lockPath}.holder`;
   const run = identity.run ?? "-";
