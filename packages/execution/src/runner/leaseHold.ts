@@ -19,7 +19,7 @@
  */
 
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { shellQuoteArg } from "@kolu/shell-quote";
 import { DEFAULT_LEASE_LOCK, type LeaseHolder } from "../common/laneSurface";
 
@@ -80,16 +80,111 @@ function flockMissingError(): string {
   return "flock(1) missing on agent PATH — odu-runner must ship util-linux";
 }
 
-/** Non-blocking probe; never holds. */
+/**
+ * The status our flock(1) calls name with `-E` for a held lock.
+ *
+ * flock(1): "The command uses <sysexits.h> exit status values for everything,
+ * except when using either of the options -n or -w which report a failure to
+ * acquire the lock with an exit status given by the -E option, or 1 by
+ * default. […] When using the command variant, and executing the child worked,
+ * then the exit status is that of the child command."
+ *
+ * So without `-E`, a held lock and an ordinary failing command — the holder
+ * write in a claim, say — both exit 1, and a run told "busy" waits forever on a
+ * lock nobody holds. 100 is produced neither by flock itself (<sysexits.h> is
+ * 64–78, otherwise the child's status) nor by the shell (1, 2, 126+) nor by a
+ * signal (128+n), so on the lock file it can only mean "held".
+ */
+export const FLOCK_HELD_STATUS = 100;
+
+/** How one flock(1) process ended: its status, its signal, what it said. */
+export interface FlockExit {
+  status: number | null;
+  signal: NodeJS.Signals | null;
+  stderr: string;
+}
+
+/** What a flock(1) exit means. ONE function decides, for probe and claim. */
+export type FlockVerdict = "free" | "held" | "error";
+
+export function classifyFlockExit(exit: {
+  status: number | null;
+  signal: string | null;
+}): FlockVerdict {
+  if (exit.signal !== null) return "error";
+  if (exit.status === 0) return "free";
+  return exit.status === FLOCK_HELD_STATUS ? "held" : "error";
+}
+
+/** Why flock(1) could not take the lock, as a sentence fragment: the first
+ *  non-empty line of its stderr without the `flock: ` and
+ *  `cannot open lock file <path>: ` prefixes, or the exit itself when it said
+ *  nothing (killed by a signal, exited silently, or flock missing). */
+export function flockErrorReason(lockPath: string, exit: FlockExit): string {
+  const line = exit.stderr
+    .split("\n")
+    .map((l) => l.trim())
+    .find((l) => l !== "");
+  if (line !== undefined) {
+    const reason = line
+      .replace(/^flock: /, "")
+      .replace(`cannot open lock file ${lockPath}: `, "")
+      .trim();
+    if (reason !== "") return reason;
+  }
+  if (exit.signal !== null) return `flock was killed by ${exit.signal}`;
+  if (exit.status !== null) return `flock exited with status ${exit.status}`;
+  return "flock exited without a status";
+}
+
+/** The lock file's owner and this process's uid, when they differ: the
+ *  sticky-directory case a person can fix, and `Permission denied` alone does
+ *  not tell them who owns the file. */
+export interface LockOwnership {
+  fileUid: number;
+  processUid: number;
+}
+
+function lockOwnerMismatch(lockPath: string): LockOwnership | null {
+  const processUid = process.getuid?.();
+  if (processUid === undefined) return null;
+  try {
+    const { uid } = statSync(lockPath);
+    return uid === processUid ? null : { fileUid: uid, processUid };
+  } catch {
+    // Missing or unreadable: the flock reason already says which.
+    return null;
+  }
+}
+
+/** The sentence a person reads when the lock cannot be taken. Pure, so the
+ *  wording is unit-tested rather than assembled three ways. */
+export function lockErrorSentence(
+  lockPath: string,
+  reason: string,
+  ownership: LockOwnership | null,
+): string {
+  const sentence = `cannot take venue lock ${lockPath}: ${reason}`;
+  return ownership === null
+    ? sentence
+    : `${sentence} (the lock file is owned by uid ${ownership.fileUid}; this agent runs as uid ${ownership.processUid})`;
+}
+
+/** Non-blocking probe; never holds.
+ *
+ *  `error` means flock(1) could not open the lock file at all: nobody holds
+ *  the lock, so a run that waits for `busy` to clear would wait forever. */
 export function probeLocal(
   lockPath: string,
 ):
   | { state: "free"; heldBy: null }
   | { state: "busy"; heldBy: LeaseHolder | null }
   | { state: "error"; error: string } {
-  const r = spawnSync("flock", ["-n", lockPath, "-c", "true"], {
-    encoding: "utf8",
-  });
+  const r = spawnSync(
+    "flock",
+    ["-n", "-E", String(FLOCK_HELD_STATUS), lockPath, "-c", "true"],
+    { encoding: "utf8" },
+  );
   if (r.error !== undefined) {
     const code = (r.error as NodeJS.ErrnoException).code;
     if (code === "ENOENT") {
@@ -97,10 +192,26 @@ export function probeLocal(
     }
     return { state: "error", error: r.error.message };
   }
-  if (r.status === 0) {
-    return { state: "free", heldBy: null };
+  const exit: FlockExit = {
+    status: r.status,
+    signal: r.signal,
+    stderr: r.stderr ?? "",
+  };
+  switch (classifyFlockExit(exit)) {
+    case "free":
+      return { state: "free", heldBy: null };
+    case "held":
+      return { state: "busy", heldBy: readHolderFile(lockPath) };
+    case "error":
+      return {
+        state: "error",
+        error: lockErrorSentence(
+          lockPath,
+          flockErrorReason(lockPath, exit),
+          lockOwnerMismatch(lockPath),
+        ),
+      };
   }
-  return { state: "busy", heldBy: readHolderFile(lockPath) };
 }
 
 export interface LocalHold {
@@ -169,9 +280,11 @@ export async function claimLocal(
 
   let child: ChildProcess;
   try {
-    child = spawn("flock", ["-n", "-x", lockPath, "-c", cmd], {
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    child = spawn(
+      "flock",
+      ["-n", "-E", String(FLOCK_HELD_STATUS), "-x", lockPath, "-c", cmd],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
   } catch (e) {
     const err = e as NodeJS.ErrnoException;
     if (err.code === "ENOENT") {
@@ -269,8 +382,25 @@ export async function claimLocal(
   if (settle.kind === "enoent") {
     return { status: "error", error: flockMissingError() };
   }
-  if (settle.kind === "busy") {
-    return { status: "busy", heldBy: readHolderFile(lockPath) };
+  if (settle.kind === "exit") {
+    switch (classifyFlockExit(settle.exit)) {
+      case "held":
+        return { status: "busy", heldBy: readHolderFile(lockPath) };
+      case "free":
+        return {
+          status: "error",
+          error: "flock hold exited before READY",
+        };
+      case "error":
+        return {
+          status: "error",
+          error: lockErrorSentence(
+            lockPath,
+            flockErrorReason(lockPath, settle.exit),
+            lockOwnerMismatch(lockPath),
+          ),
+        };
+    }
   }
   if (settle.kind === "error") {
     return { status: "error", error: settle.message };
@@ -283,7 +413,7 @@ export async function claimLocal(
 
 type Settle =
   | { kind: "ready" }
-  | { kind: "busy" }
+  | { kind: "exit"; exit: FlockExit }
   | { kind: "enoent" }
   | { kind: "error"; message: string }
   | { kind: "timeout" };
@@ -292,38 +422,40 @@ function settleClaimChild(
   child: ChildProcess,
   timeoutMs: number,
 ): Promise<Settle> {
-  return new Promise((resolve) => {
-    let done = false;
-    let stdout = "";
-    const finish = (s: Settle): void => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      resolve(s);
-    };
+  const { promise, resolve } = Promise.withResolvers<Settle>();
+  let done = false;
+  let stdout = "";
+  let stderr = "";
+  const finish = (s: Settle): void => {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    resolve(s);
+  };
 
-    const timer = setTimeout(() => finish({ kind: "timeout" }), timeoutMs);
+  const timer = setTimeout(() => finish({ kind: "timeout" }), timeoutMs);
 
-    child.stdout?.setEncoding("utf8");
-    child.stdout?.on("data", (chunk: string) => {
-      stdout += chunk;
-      if (/\bREADY\b/.test(stdout)) finish({ kind: "ready" });
-    });
-
-    child.on("error", (e: NodeJS.ErrnoException) => {
-      if (e.code === "ENOENT") finish({ kind: "enoent" });
-      else finish({ kind: "error", message: e.message });
-    });
-
-    child.on("close", (code) => {
-      if (code === 0) {
-        finish({
-          kind: "error",
-          message: "flock hold exited before READY",
-        });
-        return;
-      }
-      finish({ kind: "busy" });
-    });
+  child.stdout?.setEncoding("utf8");
+  child.stdout?.on("data", (chunk: string) => {
+    stdout += chunk;
+    if (/\bREADY\b/.test(stdout)) finish({ kind: "ready" });
   });
+
+  // Read rather than ignore: a claim that fails before READY says why here
+  // (flock's own "cannot open lock file …", or the shell's holder write).
+  child.stderr?.setEncoding("utf8");
+  child.stderr?.on("data", (chunk: string) => {
+    stderr += chunk;
+  });
+
+  child.on("error", (e: NodeJS.ErrnoException) => {
+    if (e.code === "ENOENT") finish({ kind: "enoent" });
+    else finish({ kind: "error", message: e.message });
+  });
+
+  child.on("close", (code, signal) => {
+    finish({ kind: "exit", exit: { status: code, signal, stderr } });
+  });
+
+  return promise;
 }

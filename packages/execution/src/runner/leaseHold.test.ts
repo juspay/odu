@@ -12,8 +12,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, jest } from "bun:test";
 import {
+  FLOCK_HELD_STATUS,
+  type FlockVerdict,
   agentLeaseLockPath,
   claimLocal,
+  classifyFlockExit,
+  flockErrorReason,
+  lockErrorSentence,
   parseHolderBody,
   probeLocal,
 } from "./leaseHold";
@@ -40,6 +45,80 @@ describe("agentLeaseLockPath", () => {
     expect(agentLeaseLockPath()).toBe("/tmp/odu.lease");
     expect(agentLeaseLockPath("/custom")).toBe("/custom");
     if (prev !== undefined) process.env.ODU_LEASE_LOCK = prev;
+  });
+});
+
+describe("classifyFlockExit", () => {
+  it("names a status neither flock, <sysexits.h> nor the shell produces", () => {
+    expect(FLOCK_HELD_STATUS).toBeGreaterThan(78);
+    expect(FLOCK_HELD_STATUS).toBeLessThan(256);
+    expect([0, 1, 2, 126, 127, 128]).not.toContain(FLOCK_HELD_STATUS);
+  });
+
+  it("reads 0 as free, the named status as held, everything else as error", () => {
+    const cases: Array<{
+      status: number | null;
+      signal: string | null;
+      verdict: FlockVerdict;
+    }> = [
+      { status: 0, signal: null, verdict: "free" },
+      { status: FLOCK_HELD_STATUS, signal: null, verdict: "held" },
+      { status: 66, signal: null, verdict: "error" },
+      { status: 73, signal: null, verdict: "error" },
+      { status: 71, signal: null, verdict: "error" },
+      { status: 1, signal: null, verdict: "error" },
+      { status: null, signal: "SIGKILL", verdict: "error" },
+    ];
+    for (const exit of cases) {
+      expect({ exit, verdict: classifyFlockExit(exit) }).toEqual({
+        exit,
+        verdict: exit.verdict,
+      });
+    }
+  });
+});
+
+describe("flockErrorReason", () => {
+  it("keeps flock's reason without repeating its own wording", () => {
+    expect(
+      flockErrorReason("/x/odu.lease", {
+        status: 66,
+        signal: null,
+        stderr:
+          "flock: cannot open lock file /x/odu.lease: Permission denied\n",
+      }),
+    ).toBe("Permission denied");
+  });
+
+  it("describes an exit that said nothing", () => {
+    expect(
+      flockErrorReason("/x/odu.lease", {
+        status: null,
+        signal: "SIGKILL",
+        stderr: "",
+      }),
+    ).toBe("flock was killed by SIGKILL");
+  });
+});
+
+describe("lockErrorSentence", () => {
+  it("names the lock, the reason, and both uids when they differ", () => {
+    const sentence = lockErrorSentence("/var/tmp/odu.lease", "Permission denied", {
+      fileUid: 1000,
+      processUid: 1001,
+    });
+    expect(sentence).toContain("/var/tmp/odu.lease");
+    expect(sentence).toContain("Permission denied");
+    expect(sentence).toContain("uid 1000");
+    expect(sentence).toContain("uid 1001");
+  });
+
+  it("does not mention owners when the lock is this account's", () => {
+    expect(
+      lockErrorSentence("/var/tmp/odu.lease", "No such file or directory", null),
+    ).toBe(
+      "cannot take venue lock /var/tmp/odu.lease: No such file or directory",
+    );
   });
 });
 
