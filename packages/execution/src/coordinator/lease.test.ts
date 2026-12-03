@@ -20,6 +20,11 @@ import {
 
 const id: LeaseIdentity = { holder: "me@desk", run: "abc1234#1" };
 
+/** The agent's sentence when flock cannot take the lock. Asserted whole where
+ *  it matters: the point of this change is that it survives every hop. */
+const LOCK_SENTENCE =
+  "cannot take venue lock /home/ci/.cache/odu/venue.lease: Permission denied";
+
 it("verifies the lock belongs to this run, not merely that it is busy", () => {
   expect(
     leaseProbeIsOurs({ state: "busy", heldBy: { ...id, sinceMs: 1 } }, id),
@@ -219,8 +224,7 @@ describe("acquireFromPool", () => {
         ? { kind: "busy", heldBy: null }
         : {
             kind: "error",
-            error:
-              "cannot take venue lock /home/ci/.cache/odu/venue.lease: Permission denied",
+            error: LOCK_SENTENCE,
           },
     );
     const failure = await acquireFromPool({
@@ -289,8 +293,7 @@ describe("acquireFromPool", () => {
     const claim = jest.fn(
       async (): Promise<ClaimResult> => ({
         kind: "error",
-        error:
-          "cannot take venue lock /home/ci/.cache/odu/venue.lease: Permission denied",
+        error: LOCK_SENTENCE,
       }),
     );
     await expect(
@@ -321,8 +324,7 @@ describe("acquireFromPool", () => {
       }
       return {
         kind: "error",
-        error:
-          "cannot take venue lock /home/ci/.cache/odu/venue.lease: Permission denied",
+        error: LOCK_SENTENCE,
       };
     });
     const sleep = jest.fn(async () => {});
@@ -460,8 +462,7 @@ describe("leaseBurstSlots", () => {
         if (host === "ci-locked") {
           return {
             kind: "error" as const,
-            error:
-              "cannot take venue lock /home/ci/.cache/odu/venue.lease: Permission denied",
+            error: LOCK_SENTENCE,
           };
         }
         return {
@@ -473,7 +474,7 @@ describe("leaseBurstSlots", () => {
 
     expect(leases.map(({ host }) => host)).toEqual(["ci-free"]);
     expect(lines).toContain(
-      "x86_64-linux: skipped burst slot ci-locked#1: cannot take venue lock /home/ci/.cache/odu/venue.lease: Permission denied",
+      `x86_64-linux: skipped burst slot ci-locked#1: ${LOCK_SENTENCE}`,
     );
   });
 });

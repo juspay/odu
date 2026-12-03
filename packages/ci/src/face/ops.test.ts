@@ -27,6 +27,11 @@ import type { VenueRow } from "./types";
 
 const NOW = 1_700_000_000_000;
 
+/** The venue's sentence when its lock cannot be taken — one fixture per file,
+ *  so the note and the fleet line are asserted against the same words. */
+const LOCK_SENTENCE =
+  "cannot take venue lock /home/ci/.cache/odu/venue.lease: Permission denied";
+
 function machine(over: Partial<VenueRow> = {}): VenueRow {
   return {
     platform: "x86_64-linux",
@@ -66,16 +71,8 @@ describe("an unreachable machine's row", () => {
 
   it("carries why a lock cannot be taken, for a machine that did answer", () => {
     expect(
-      venueNote(
-        machine({
-          state: "error",
-          error:
-            "cannot take venue lock /home/ci/.cache/odu/venue.lease: Permission denied",
-        }),
-      ),
-    ).toBe(
-      "cannot take venue lock /home/ci/.cache/odu/venue.lease: Permission denied",
-    );
+      venueNote(machine({ state: "error", error: LOCK_SENTENCE })),
+    ).toBe(LOCK_SENTENCE);
   });
 
   it("still says something when an error row carries no sentence", () => {
@@ -127,12 +124,7 @@ describe("the fleet line", () => {
       rows: [
         machine({ host: "a" }),
         machine({ host: "b", state: "busy" }),
-        machine({
-          host: "c",
-          state: "error",
-          error:
-            "cannot take venue lock /home/ci/.cache/odu/venue.lease: Permission denied",
-        }),
+        machine({ host: "c", state: "error", error: LOCK_SENTENCE }),
       ],
     });
     expect(line).toBe("2 of 3 up · 1 lock cannot be taken");

@@ -6,9 +6,11 @@
  * Flock comes from odu-runner's Nix-wrapped PATH (`util-linux`), so builders
  * do not need a system-installed flock.
  *
- * Hold model: a child `flock -n -x <lock> -c '…; cat'` keeps the exclusive
- * lock while its stdin stays open. Release closes stdin (and kills the child);
- * agent process death drops the ssh pipe → child dies → flock frees.
+ * Hold model: a child `flock -n -E 100 -x <lock> -c '…; cat'` keeps the
+ * exclusive lock while its stdin stays open. Release closes stdin (and kills
+ * the child); agent process death drops the ssh pipe → child dies → flock
+ * frees. `-E 100` is what makes a held lock sayable apart from a command that
+ * failed (see `FLOCK_HELD_STATUS`).
  *
  * Box-side dead-man (juspay/odu#54): half-open TCP never EOFs the agent, so
  * the flock would stick until remote sshd times out (~2h). While holding we
@@ -64,33 +66,13 @@ function envNumber(name: string, fallback: number, min: number): number {
 export function agentLeaseLockPath(
   input: { lockPath?: string; slot?: number } = {},
 ): string {
-  const override = input.lockPath;
-  const fromEnv = process.env.ODU_LEASE_LOCK;
+  // `||` and not `??`: an empty override means "no override", the same rule
+  // the lease inputs keep for an absent `lockPath`.
   const base =
-    override !== undefined && override !== ""
-      ? override
-      : fromEnv !== undefined && fromEnv !== ""
-        ? fromEnv
-        : join(homedir(), ".cache", "odu", "venue.lease");
+    input.lockPath ||
+    process.env.ODU_LEASE_LOCK ||
+    join(homedir(), ".cache", "odu", "venue.lease");
   return slotLockPath(base, input.slot ?? 0);
-}
-
-/** Make the lock's parent directory. A lock that cannot exist is the same
- *  class of failure as one flock cannot open: nobody holds it, and waiting
- *  never helps. `null` when the directory is there. */
-function ensureLockDir(lockPath: string): { error: string } | null {
-  try {
-    mkdirSync(dirname(lockPath), { recursive: true });
-    return null;
-  } catch (e) {
-    return {
-      error: lockErrorSentence(
-        lockPath,
-        e instanceof Error ? e.message : String(e),
-        null,
-      ),
-    };
-  }
 }
 
 export function parseHolderBody(body: string): LeaseHolder | null {
@@ -221,6 +203,22 @@ export function lockErrorSentence(
     : `${sentence} (the lock file is owned by uid ${ownership.fileUid}; this agent runs as uid ${ownership.processUid})`;
 }
 
+/** Make the lock's parent directory, or say why it cannot exist. A lock that
+ *  cannot exist is the same class of failure as one flock cannot open: nobody
+ *  holds it, and waiting never helps. */
+function ensureLockDir(lockPath: string): string | null {
+  try {
+    mkdirSync(dirname(lockPath), { recursive: true });
+    return null;
+  } catch (e) {
+    return lockErrorSentence(
+      lockPath,
+      e instanceof Error ? e.message : String(e),
+      null,
+    );
+  }
+}
+
 /** Non-blocking probe; never holds.
  *
  *  `error` means flock(1) could not open the lock file at all: nobody holds
@@ -231,8 +229,8 @@ export function probeLocal(
   | { state: "free"; heldBy: null }
   | { state: "busy"; heldBy: LeaseHolder | null }
   | { state: "error"; error: string } {
-  const dirProblem = ensureLockDir(lockPath);
-  if (dirProblem !== null) return { state: "error", ...dirProblem };
+  const dirError = ensureLockDir(lockPath);
+  if (dirError !== null) return { state: "error", error: dirError };
   const r = spawnSync(
     "flock",
     ["-n", "-E", String(FLOCK_HELD_STATUS), lockPath, "-c", "true"],
@@ -321,8 +319,8 @@ export async function claimLocal(
   const deadMs = opts.deadManMs ?? deadManMs();
   const maxMs = opts.maxHoldMs ?? maxHoldMs();
 
-  const dirProblem = ensureLockDir(lockPath);
-  if (dirProblem !== null) return { status: "error", ...dirProblem };
+  const dirError = ensureLockDir(lockPath);
+  if (dirError !== null) return { status: "error", error: dirError };
 
   const holderFile = `${lockPath}.holder`;
   const run = identity.run ?? "-";

@@ -294,10 +294,9 @@ function venueKey(opts: {
   slot?: HostSlot;
   lockPath?: string;
 }): { slot: number; lockPath?: string } {
-  const fromEnv = process.env.ODU_LEASE_LOCK;
-  const override =
-    opts.lockPath ??
-    (fromEnv !== undefined && fromEnv !== "" ? fromEnv : undefined);
+  // `||` and not `??`: an empty override means "no override", the same rule
+  // the lease inputs keep for an absent `lockPath`.
+  const override = opts.lockPath || process.env.ODU_LEASE_LOCK || undefined;
   return {
     slot: opts.slot?.slot ?? 0,
     ...(override === undefined ? {} : { lockPath: override }),
@@ -755,7 +754,7 @@ function defaultSleep(ms: number): Promise<void> {
  *  for it to free never ends — a person has to fix the lock file or the
  *  account. One list rather than two so neither kind can be dropped from an
  *  error message or a waiting line. */
-export interface UnusableHost {
+interface UnusableHost {
   host: string;
   kind: "error" | "unreachable";
   error: string;
@@ -819,19 +818,16 @@ function busyError(
   unusable: UnusableHost[],
   nowMs: number,
 ): Error {
-  const suffix = " (pass without --no-wait to wait in line)";
+  const busyDesc = formatBusyDesc(busy, nowMs);
   // With a host that cannot take its lock in the pool, "every host is busy"
   // is false, and it is the same misreport this change removes from the
   // waiting path — --no-wait must not get its own copy of it.
-  if (unusable.length > 0) {
-    return new Error(
-      `odu: no usable host for ${platform} — ` +
-        `busy: ${formatBusyDesc(busy, nowMs)}; ` +
-        `${describeUnusable(unusable)}${suffix}`,
-    );
-  }
+  const detail =
+    unusable.length > 0
+      ? `no usable host for ${platform} — busy: ${busyDesc}; ${describeUnusable(unusable)}`
+      : `every host for ${platform} is busy — ${busyDesc}`;
   return new Error(
-    `odu: every host for ${platform} is busy — ${formatBusyDesc(busy, nowMs)}${suffix}`,
+    `odu: ${detail} (pass without --no-wait to wait in line)`,
   );
 }
 
