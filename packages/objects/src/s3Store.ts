@@ -17,6 +17,7 @@ import {
   type PutOutcome,
   safeKey,
   sameFacts,
+  StoreUnavailable,
   TEMP,
   UnrecordedObject,
   type UploadedPart,
@@ -39,8 +40,17 @@ export interface S3ObjectStoreOptions {
   /** Keys per LIST request; `list` pages through all of them. */
   listPageSize?: number;
   /** How the signed requests are sent — `fetch`, unless a suite stages an
-   *  answer no gateway gives (a `409`). */
+   *  answer no gateway gives (a `409`, a `502`, a silence). */
   send?: typeof fetch;
+  /** How long one request's answer may take before the store is treated as
+   *  having gone silent (default {@link ANSWER_LIMIT_MS}). A request that
+   *  moves bytes gets longer, up to five times this — see `share` in
+   *  `s3ObjectStore`. The suite's, like `send`: a test cannot wait 60 s. */
+  answerLimitMs?: number;
+  /** Called once for every try that came back unavailable, before the pause
+   *  that follows it — the operator's one view of a store that is struggling.
+   *  `tries` is how many have been made so far. */
+  onPressure?: (pressed: { what: string; said: string; tries: number }) => void;
 }
 
 /** The metadata names `put` writes and `facts` reads. */
@@ -74,19 +84,43 @@ const READ_PIECE = 64 * 1024;
 const COPY_PART = 1024 * 1024 * 1024;
 /** Keys in one `DeleteObjects`. S3's own ceiling, and R2 keeps it. */
 const DELETE_KEYS = 1000;
+/**
+ * HOW LONG ONE REQUEST'S ANSWER MAY TAKE before the store is treated as having
+ * gone silent. The largest request of each kind is given five times this, so a
+ * copy of a full part, a full part's upload and a completion of every part S3
+ * allows each keep the 300 s they had before there was a limit: a request that
+ * moves nothing gets 60 s, and a full-size one 300 s.
+ *
+ * IT IS THE ANSWER'S LIMIT, NOT THE BODY'S. A GET's headers are all this
+ * covers; once they are in, the body is the reader's and a slow reader is
+ * allowed. A copy's own time grows with the bytes it moves, and AWS's server-
+ * side copies of a large part have taken seconds — the limit is scaled by each
+ * request's share of the largest of its kind (`s3ObjectStore`'s `share`), and
+ * never shortens it.
+ */
+const ANSWER_LIMIT_MS = 60_000;
+
+/**
+ * HOW LONG THE ASK-AGAIN LOOP MAY GO ON, measured from its first try. A
+ * request cut at its own limit is not asked again here: the pusher's attempts
+ * cover it, and holding the cache-wide write lock for another four seconds
+ * would only make every other push wait with it.
+ */
+const PRESSURE_BUDGET_MS = 30_000;
 
 /**
  * AN S3 CALL THAT ANSWERED SOMETHING OTHER THAN WHAT IT PROMISED — in words.
  *
  * The message reaches a person: a collection that stopped says why on the
  * bucket page, and an XML document is not a sentence. So the service's own
- * `<Code>` and `<Message>` answer when the body is S3's error document, and
- * `tries` says how many times the call was made where the service was asked
- * again (see {@link underPressure}).
+ * `<Code>` and `<Message>` answer when the body is S3's error document.
+ *
+ * A SERVICE THAT NEVER JUDGED THE REQUEST is not this: it is
+ * {@link StoreUnavailable}, which every caller may answer by asking again.
  */
 class S3Failure extends Error {
-  constructor(what: string, status: number, body: string, tries = 1) {
-    super(`${what}: ${status} ${said(body)}${tries > 1 ? ` after ${tries} tries` : ""}`.trimEnd());
+  constructor(what: string, status: number, body: string) {
+    super(`${what}: ${status} ${said(body)}`.trimEnd());
   }
 }
 
@@ -100,9 +134,9 @@ const said = (body: string): string => {
 };
 
 /**
- * HOW LONG A SERVICE THAT SAID "SLOW DOWN" IS LEFT ALONE, and how many times
- * it is asked at all: 250 ms doubling, five tries in the whole, with jitter
- * so callers refused together do not return together.
+ * HOW LONG A SERVICE THAT DID NOT ANSWER IS LEFT ALONE, and how many times it
+ * is asked at all: 250 ms doubling, five tries in the whole, with jitter so
+ * callers that were asked again together do not return together.
  *
  * This is the other half of why a collection deletes in batches. R2 answered
  * `429 ServiceUnavailable "Reduce your concurrent request rate for the same
@@ -113,37 +147,60 @@ const said = (body: string): string => {
 const PRESSURE_BACKOFF_MS = [250, 500, 1000, 2000] as const;
 export const S3_PRESSURE_TRIES = PRESSURE_BACKOFF_MS.length + 1;
 
-/** The three ways an S3 service says "you are asking too fast": HTTP's own
- *  429, a 503, and the `SlowDown` code AWS answers with a 503 body. */
-const slowingDown = (status: number, body: string): boolean =>
-  status === 429 || status === 503 || body.includes("<Code>SlowDown</Code>");
+/**
+ * WHAT A SERVICE ANSWERS WHEN IT HAS NOT JUDGED THE REQUEST — "not now, ask
+ * again" rather than "no": HTTP's own 429, and the gateway and service faults
+ * Cloudflare R2 documents as retryable. Everything else non-2xx is an answer,
+ * and is asked once (`403`, `404`, `409`, `412`, `501`, …).
+ */
+const UNAVAILABLE = new Set([429, 500, 502, 503, 504]);
+
+/** What one request answered: the small body read INSIDE the attempt, so the
+ *  limit and the ask-again loop cover it. */
+interface Answer {
+  readonly status: number;
+  readonly ok: boolean;
+  readonly headers: Headers;
+  readonly text: string;
+}
+
+/** What one request other than a GET carries — and the type that says it can
+ *  be sent again: bytes or a string already in memory, never a stream. */
+type Askable = Omit<S3Request, "body"> & { readonly body?: Uint8Array<ArrayBuffer> | string };
 
 /** What an attempt answers when the service asked for less: what to say if
  *  this was the last try. */
 interface Pressed {
-  readonly pressed: { readonly what: string; readonly status: number; readonly body: string };
+  readonly pressed: { readonly what: string; readonly said: string; readonly cause?: unknown };
 }
 const isPressed = (outcome: unknown): outcome is Pressed =>
   typeof outcome === "object" && outcome !== null && "pressed" in outcome;
 
 /**
- * RUN `attempt` UNTIL THE SERVICE STOPS ASKING FOR LESS, then answer what it
- * answered; after {@link S3_PRESSURE_TRIES} of them, throw the last refusal
- * as the {@link S3Failure} it always was, naming the tries.
+ * RUN `attempt` UNTIL THE SERVICE HAS JUDGED THE REQUEST, then answer what it
+ * answered; after {@link S3_PRESSURE_TRIES} of them, or once the loop's
+ * {@link PRESSURE_BUDGET_MS} has passed, throw a {@link StoreUnavailable}
+ * naming how many times the store was asked.
  *
- * Every verb may use it; the ones that do are the DELETES, whose request is
- * a few hundred bytes this process can send again. A body that is a stream
- * is read once and cannot be, which is why this is a helper and not a
- * wrapper around `call`.
+ * Every verb may use it: what an attempt sends is bytes or a string this
+ * process already holds (see `ask`), so it can be sent again. Backoff is
+ * plain `sleep`, and the last try is still reported to the observer.
  */
-async function underPressure<T>(attempt: () => Promise<T | Pressed>): Promise<T> {
+async function underPressure<T>(
+  attempt: () => Promise<T | Pressed>,
+  onPressure?: (pressed: { what: string; said: string; tries: number }) => void,
+): Promise<T> {
+  const began = Date.now();
   for (let tries = 1; ; tries += 1) {
     const outcome = await attempt();
     if (!isPressed(outcome)) return outcome;
-    const base = PRESSURE_BACKOFF_MS[tries - 1];
-    const { what, status, body } = outcome.pressed;
-    if (base === undefined) throw new S3Failure(what, status, body, tries);
-    await Bun.sleep(base + Math.floor(Math.random() * base * 0.25));
+    const { what, said, cause } = outcome.pressed;
+    onPressure?.({ what, said, tries });
+    const pause = PRESSURE_BACKOFF_MS[tries - 1];
+    if (pause === undefined || Date.now() - began >= PRESSURE_BUDGET_MS) {
+      throw new StoreUnavailable(what, said, tries, cause === undefined ? undefined : { cause });
+    }
+    await Bun.sleep(pause + Math.floor(Math.random() * pause * 0.25));
   }
 }
 
@@ -187,8 +244,8 @@ const conflicted = (key: string, tries: number): PutOutcome => ({
 });
 /** How one conditional request was decided, in the interface's own words
  *  ({@link WriteDecision}) — there is no second vocabulary for it. */
-const decidedBy = (response: Response): WriteDecision =>
-  response.status === 412 ? "exists" : response.status === 409 ? "conflict" : "stored";
+const decidedBy = (status: number): WriteDecision =>
+  status === 412 ? "exists" : status === 409 ? "conflict" : "stored";
 
 /**
  * THE ETAGS OF A DIRECT UPLOAD'S PARTS, in part order. The writer reports what
@@ -279,8 +336,7 @@ async function untilDecided<T>(attempt: () => Promise<T | "conflict">): Promise<
 export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
   const { target } = options;
   const send = options.send ?? fetch;
-  const call = (method: string, key: string, request?: S3Request): Promise<Response> =>
-    s3Fetch(target, method, key, request, send);
+  const answerLimitMs = options.answerLimitMs ?? ANSWER_LIMIT_MS;
   const partSize = Math.max(options.partSize ?? 8 * 1024 * 1024, 5 * 1024 * 1024);
   const pageSize = options.listPageSize ?? 1000;
   const parallel = Math.max(1, options.parallelParts ?? 4);
@@ -292,6 +348,99 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
     secretAccessKey: target.secretAccessKey,
     ...(target.sessionToken === undefined ? {} : { sessionToken: target.sessionToken }),
   });
+
+  /** How long one attempt may take: {@link ANSWER_LIMIT_MS} at the least, and
+   *  up to five times it for the largest request of its kind. `share` (0 to
+   *  1) is how much of the largest this request is: bytes copied of
+   *  `COPY_PART`, bytes written of `partSize`, parts of S3's 10 000, and 0
+   *  for a request that moves nothing. */
+  const limitFor = (share: number): number =>
+    answerLimitMs * (1 + 4 * Math.min(1, Math.max(0, share)));
+
+  /** The signal one attempt is given: the caller's and the limit's together,
+   *  and the timer always cleared — so a body read after the headers (a
+   *  GET's) is the reader's and no longer limited. */
+  const limited = (caller: AbortSignal | undefined, share: number): { signal: AbortSignal; clear: () => void } => {
+    const limit = new AbortController();
+    const timer = setTimeout(
+      () => limit.abort(new DOMException("The operation timed out.", "TimeoutError")),
+      limitFor(share),
+    );
+    return {
+      signal: caller === undefined ? limit.signal : AbortSignal.any([caller, limit.signal]),
+      clear: () => clearTimeout(timer),
+    };
+  };
+
+  /** The store's silence in the words a pusher may see. Never the error's
+   *  message or its `path`: those carry the endpoint, and the endpoint is the
+   *  operator's. */
+  const silence = (err: unknown, began: number): string => {
+    const code = err !== null && typeof err === "object" && "code" in err ? err.code : undefined;
+    const name = typeof code === "string" ? code : err instanceof Error ? err.name : String(err);
+    return `nothing answered in ${Math.round((Date.now() - began) / 1000)} s (${name})`;
+  };
+
+  /** ONE SIGNED REQUEST, ITS SMALL ANSWER READ, and how it came back. An
+   *  answer in {@link UNAVAILABLE} is `Pressed`, and so is a throw — unless
+   *  the CALLER aborted (a sibling part failed, or a reader cancelled), which
+   *  is not the store's silence and is rethrown as it is. */
+  async function attempt(
+    what: string,
+    method: string,
+    key: string,
+    request: Askable = {},
+    share = 0,
+  ): Promise<Answer | Pressed> {
+    const began = Date.now();
+    const limit = limited(request.signal, share);
+    try {
+      const response = await s3Fetch(target, method, key, { ...request, signal: limit.signal }, send);
+      const text = await response.text();
+      if (!UNAVAILABLE.has(response.status)) {
+        return { status: response.status, ok: response.ok, headers: response.headers, text };
+      }
+      return { pressed: { what, said: `${response.status} ${said(text)}`.trimEnd() } };
+    } catch (err) {
+      if (request.signal?.aborted === true) throw err;
+      return { pressed: { what, said: silence(err, began), cause: err } };
+    } finally {
+      limit.clear();
+    }
+  }
+
+  /** ONE SIGNED GET, LIMITED UP TO ITS HEADERS. The body is the reader's: a
+   *  slow reader stays allowed, and the timer is cleared as soon as the
+   *  answer is in. An answer in {@link UNAVAILABLE} has its small error
+   *  document read inside the limit, so it can be quoted. */
+  async function attemptOpen(
+    what: string,
+    key: string,
+    request: Omit<S3Request, "body">,
+  ): Promise<Response | Pressed> {
+    const began = Date.now();
+    const limit = limited(request.signal, 0);
+    try {
+      const response = await s3Fetch(target, "GET", key, { ...request, signal: limit.signal }, send);
+      if (!UNAVAILABLE.has(response.status)) return response;
+      const text = await response.text();
+      return { pressed: { what, said: `${response.status} ${said(text)}`.trimEnd() } };
+    } catch (err) {
+      if (request.signal?.aborted === true) throw err;
+      return { pressed: { what, said: silence(err, began), cause: err } };
+    } finally {
+      limit.clear();
+    }
+  }
+
+  /** Every signed call but a GET: the ask-again loop over one attempt. */
+  const ask = (what: string, method: string, key: string, request?: Askable, share = 0): Promise<Answer> =>
+    underPressure(() => attempt(what, method, key, request, share), options.onPressure);
+
+  /** A GET: the same loop, over an answer that is still the reader's once its
+   *  headers are in. */
+  const open = (what: string, key: string, request: Omit<S3Request, "body"> = {}): Promise<Response> =>
+    underPressure(() => attemptOpen(what, key, request), options.onPressure);
 
   /** Writes of one key, one at a time — see the header. A chain is dropped
    *  when nothing is queued behind it, so the map holds only live keys. */
@@ -332,17 +481,18 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
    * wrote, are an {@link UnrecordedObject} as they always were.
    */
   async function headOf(key: string): Promise<{ size: number; facts: ObjectFacts | null } | null> {
-    const response = await call("HEAD", safeKey(key));
-    if (response.status === 404) return null;
-    if (!response.ok) throw new S3Failure(`HEAD ${key}`, response.status, "");
+    const what = `HEAD ${key}`;
+    const answer = await ask(what, "HEAD", safeKey(key));
+    if (answer.status === 404) return null;
+    if (!answer.ok) throw new S3Failure(what, answer.status, answer.text);
     /** A count a header states, or null when it states none this can use. */
     const counted = (header: string): number | null => {
-      const value = Number(response.headers.get(header) ?? Number.NaN);
+      const value = Number(answer.headers.get(header) ?? Number.NaN);
       return Number.isSafeInteger(value) && value >= 0 ? value : null;
     };
     // WHAT THE ANSWER MEASURED OF THE OBJECT: nothing, if it was re-encoded.
-    const measured = response.headers.get("content-encoding") === null ? counted("content-length") : null;
-    const sha256 = response.headers.get(META_SHA256);
+    const measured = answer.headers.get("content-encoding") === null ? counted("content-length") : null;
+    const sha256 = answer.headers.get(META_SHA256);
     const size = counted(META_SIZE);
     const recorded = sha256 !== null && size !== null ? { size, sha256 } : null;
     if (recorded !== null && (measured === null || measured === recorded.size)) {
@@ -353,19 +503,13 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
     return { size: measured ?? 0, facts: null };
   }
 
-  /** ONE KEY, ONE SIGNED DELETE — asked again while the service asks for
-   *  less. S3's DELETE of an absent key is a 204, and a 404 from a service
-   *  that answers one instead is the same idempotent nothing. */
+  /** ONE KEY, ONE SIGNED DELETE — asked again while the service has not
+   *  judged it. S3's DELETE of an absent key is a 204, and a 404 from a
+   *  service that answers one instead is the same idempotent nothing. */
   async function deleteKey(key: string): Promise<void> {
-    await underPressure(async () => {
-      const response = await call("DELETE", key);
-      const body = await response.text();
-      if (slowingDown(response.status, body)) {
-        return { pressed: { what: `DELETE ${key}`, status: response.status, body } };
-      }
-      if (!response.ok && response.status !== 404) throw new S3Failure(`DELETE ${key}`, response.status, body);
-      return null;
-    });
+    const what = `DELETE ${key}`;
+    const answer = await ask(what, "DELETE", key);
+    if (!answer.ok && answer.status !== 404) throw new S3Failure(what, answer.status, answer.text);
   }
 
   /**
@@ -384,42 +528,44 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
    */
   async function deleteObjects(keys: readonly string[]): Promise<void> {
     let pending = keys;
-    await underPressure(async () => {
-      const body = new TextEncoder().encode(
-        '<?xml version="1.0" encoding="UTF-8"?><Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/">' +
-          pending.map((key) => `<Object><Key>${xmlText(key)}</Key></Object>`).join("") +
-          "<Quiet>true</Quiet></Delete>",
-      );
-      const what = `DeleteObjects ${target.bucket} (${pending.length} keys)`;
-      const response = await call("POST", "", {
-        query: { delete: "" },
-        headers: {
-          "content-type": "application/xml",
-          "content-length": String(body.length),
-          "content-md5": createHash("md5").update(body).digest("base64"),
-        },
-        body: body as Uint8Array<ArrayBuffer>,
-      });
-      const text = await response.text();
-      if (slowingDown(response.status, text)) {
-        return { pressed: { what, status: response.status, body: text } };
-      }
-      if (!response.ok) throw new S3Failure(what, response.status, text);
-      // PER KEY, inside a 200: the ones that did not go, each with its own
-      // code. A `SlowDown` among them is this request again for those keys;
-      // anything else is a refusal nothing here can wait out.
-      const refused = [...text.matchAll(/<Error>([\s\S]*?)<\/Error>/g)].map((found) => {
-        const entry = found[1] as string;
-        return { key: xmlValue(entry, "Key") ?? "", code: xmlValue(entry, "Code") ?? "", entry };
-      });
-      const fatal = refused.find((one) => one.code !== "SlowDown" && one.code !== "ServiceUnavailable");
-      if (fatal !== undefined) {
-        throw new S3Failure(`DeleteObjects ${fatal.key}`, response.status, fatal.entry);
-      }
-      if (refused.length === 0) return null;
-      pending = refused.map((one) => one.key);
-      return { pressed: { what, status: response.status, body: text } };
-    });
+    await underPressure(
+      async () => {
+        const body = new TextEncoder().encode(
+          '<?xml version="1.0" encoding="UTF-8"?><Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/">' +
+            pending.map((key) => `<Object><Key>${xmlText(key)}</Key></Object>`).join("") +
+            "<Quiet>true</Quiet></Delete>",
+        );
+        const what = `DeleteObjects ${target.bucket} (${pending.length} keys)`;
+        // A KEPT LOOP OF ITS OWN: the request changes between tries (only the
+        // keys that were refused), so it is not `ask`'s same request again.
+        const answer = await attempt(what, "POST", "", {
+          query: { delete: "" },
+          headers: {
+            "content-type": "application/xml",
+            "content-length": String(body.length),
+            "content-md5": createHash("md5").update(body).digest("base64"),
+          },
+          body: body as Uint8Array<ArrayBuffer>,
+        });
+        if (isPressed(answer)) return answer;
+        if (!answer.ok) throw new S3Failure(what, answer.status, answer.text);
+        // PER KEY, inside a 200: the ones that did not go, each with its own
+        // code. A `SlowDown` among them is this request again for those keys;
+        // anything else is a refusal nothing here can wait out.
+        const refused = [...answer.text.matchAll(/<Error>([\s\S]*?)<\/Error>/g)].map((found) => {
+          const entry = found[1] as string;
+          return { key: xmlValue(entry, "Key") ?? "", code: xmlValue(entry, "Code") ?? "", entry };
+        });
+        const fatal = refused.find((one) => one.code !== "SlowDown" && one.code !== "ServiceUnavailable");
+        if (fatal !== undefined) {
+          throw new S3Failure(`DeleteObjects ${fatal.key}`, answer.status, fatal.entry);
+        }
+        if (refused.length === 0) return null;
+        pending = refused.map((one) => one.key);
+        return { pressed: { what, said: `${answer.status} ${said(answer.text)}`.trimEnd() } };
+      },
+      options.onPressure,
+    );
   }
 
   async function factsOf(key: string): Promise<ObjectFacts | null> {
@@ -468,16 +614,16 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
   }
 
   async function createUpload(key: string, headers: Record<string, string>): Promise<string> {
-    const response = await call("POST", key, { query: { uploads: "" }, headers });
-    const body = await response.text();
-    const id = response.ok ? xmlValue(body, "UploadId") : null;
-    if (id === null) throw new S3Failure(`CreateMultipartUpload ${key}`, response.status, body);
+    const what = `CreateMultipartUpload ${key}`;
+    const answer = await ask(what, "POST", key, { query: { uploads: "" }, headers });
+    const id = answer.ok ? xmlValue(answer.text, "UploadId") : null;
+    if (id === null) throw new S3Failure(what, answer.status, answer.text);
     return id;
   }
 
   const abort = (key: string, uploadId: string): Promise<void> =>
-    call("DELETE", key, { query: { uploadId } }).then(
-      (response) => void response.body?.cancel(),
+    ask(`AbortMultipartUpload ${key}`, "DELETE", key, { query: { uploadId } }).then(
+      () => {},
       () => {},
     );
 
@@ -493,18 +639,24 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
       "<CompleteMultipartUpload>" +
       etags.map((etag, at) => `<Part><PartNumber>${at + 1}</PartNumber><ETag>${etag}</ETag></Part>`).join("") +
       "</CompleteMultipartUpload>";
-    const response = await call("POST", key, {
-      query: { uploadId },
-      headers: conditional ? { "if-none-match": "*" } : {},
-      body,
-    });
-    const text = await response.text();
-    const decided = conditional ? decidedBy(response) : "stored";
+    const what = `CompleteMultipartUpload ${key}`;
+    const answer = await ask(
+      what,
+      "POST",
+      key,
+      {
+        query: { uploadId },
+        headers: conditional ? { "if-none-match": "*" } : {},
+        body,
+      },
+      etags.length / 10_000,
+    );
+    const decided = conditional ? decidedBy(answer.status) : "stored";
     if (decided !== "stored") return decided;
     // A COMPLETE CAN FAIL WITH 200: S3 sends the status before it knows, and
     // reports the failure as an `<Error>` body.
-    if (!response.ok || text.includes("<Error>")) {
-      throw new S3Failure(`CompleteMultipartUpload ${key}`, response.status, text);
+    if (!answer.ok || answer.text.includes("<Error>")) {
+      throw new S3Failure(what, answer.status, answer.text);
     }
     return "stored";
   }
@@ -537,25 +689,31 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
       const etags: string[] = [];
       for (let start = 0, part = 1; start < facts.size; start += COPY_PART, part += 1) {
         const end = Math.min(start + COPY_PART, facts.size) - 1;
-        const response = await call("PUT", key, {
-          query: { partNumber: String(part), uploadId },
-          headers: {
-            "x-amz-copy-source": `/${target.bucket}/${tempKey}`,
-            "x-amz-copy-source-range": `bytes=${start}-${end}`,
-            ...(options?.sourceIfMatch === undefined
-              ? {}
-              : { "x-amz-copy-source-if-match": options.sourceIfMatch }),
+        const what = `UploadPartCopy ${key}`;
+        const answer = await ask(
+          what,
+          "PUT",
+          key,
+          {
+            query: { partNumber: String(part), uploadId },
+            headers: {
+              "x-amz-copy-source": `/${target.bucket}/${tempKey}`,
+              "x-amz-copy-source-range": `bytes=${start}-${end}`,
+              ...(options?.sourceIfMatch === undefined
+                ? {}
+                : { "x-amz-copy-source-if-match": options.sourceIfMatch }),
+            },
           },
-        });
-        const body = await response.text();
+          (end - start + 1) / COPY_PART,
+        );
         // THE SOURCE IS NOT WHAT IT WAS. Nothing is kept: the upload is
         // aborted below and the caller is told which refusal this is.
-        if (response.status === 412) {
+        if (answer.status === 412) {
           await abort(key, uploadId);
           return "source_changed";
         }
-        const etag = response.ok ? xmlValue(body, "ETag") : null;
-        if (etag === null) throw new S3Failure(`UploadPartCopy ${key}`, response.status, body);
+        const etag = answer.ok ? xmlValue(answer.text, "ETag") : null;
+        if (etag === null) throw new S3Failure(what, answer.status, answer.text);
         etags.push(etag);
       }
       const decided = await complete(key, uploadId, etags, true);
@@ -604,18 +762,24 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
       if (refused !== null) return refused;
       // The bytes are in hand, so a `409` is answered by sending them again.
       const decided = await untilDecided(async () => {
-        const response = await call("PUT", key, {
-          headers: {
-            "if-none-match": "*",
-            "content-length": String(filled),
-            ...metaOf(facts),
-            ...headersOf(options),
+        const what = `PUT ${key}`;
+        const answer = await ask(
+          what,
+          "PUT",
+          key,
+          {
+            headers: {
+              "if-none-match": "*",
+              "content-length": String(filled),
+              ...metaOf(facts),
+              ...headersOf(options),
+            },
+            body: first as Uint8Array<ArrayBuffer>,
           },
-          body: first as Uint8Array<ArrayBuffer>,
-        });
-        const text = await response.text();
-        const decided = decidedBy(response);
-        if (decided === "stored" && !response.ok) throw new S3Failure(`PUT ${key}`, response.status, text);
+          filled / partSize,
+        );
+        const decided = decidedBy(answer.status);
+        if (decided === "stored" && !answer.ok) throw new S3Failure(what, answer.status, answer.text);
         return decided;
       });
       if (decided === "conflict") return conflicted(key, CONFLICT_TRIES);
@@ -642,15 +806,21 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
     let failed: { error: unknown } | null = null;
     const send = (number: number, bytes: Uint8Array, owner: Uint8Array<ArrayBuffer>): void => {
       const tracked: Promise<void> = (async () => {
-        const response = await call("PUT", uploadKey, {
-          query: { partNumber: String(number), uploadId },
-          headers: { "content-length": String(bytes.length) },
-          body: bytes as Uint8Array<ArrayBuffer>,
-          signal: control.signal,
-        });
-        const text = await response.text();
-        const etag = response.headers.get("etag");
-        if (!response.ok || etag === null) throw new S3Failure(`UploadPart ${uploadKey}`, response.status, text);
+        const what = `UploadPart ${uploadKey}`;
+        const answer = await ask(
+          what,
+          "PUT",
+          uploadKey,
+          {
+            query: { partNumber: String(number), uploadId },
+            headers: { "content-length": String(bytes.length) },
+            body: bytes as Uint8Array<ArrayBuffer>,
+            signal: control.signal,
+          },
+          bytes.length / partSize,
+        );
+        const etag = answer.headers.get("etag");
+        if (!answer.ok || etag === null) throw new S3Failure(what, answer.status, answer.text);
         etags[number - 1] = etag;
       })().then(
         () => {
@@ -727,7 +897,7 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
     signal: AbortSignal,
     version?: string,
   ): Promise<Response> =>
-    call("GET", key, {
+    open(`GET ${key} (a window)`, key, {
       headers: { range: `bytes=${from}-${to}`, ...(version === undefined ? {} : { "if-match": version }) },
       signal,
     });
@@ -872,11 +1042,12 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
     const out: { key: string; uploadId: string; initiated: number }[] = [];
     let marker: Record<string, string> = {};
     for (;;) {
-      const response = await call("GET", "", {
+      const what = `ListMultipartUploads ${prefix}`;
+      const answer = await ask(what, "GET", "", {
         query: { uploads: "", "max-uploads": String(pageSize), ...(prefix === "" ? {} : { prefix }), ...marker },
       });
-      const body = await response.text();
-      if (!response.ok) throw new S3Failure(`ListMultipartUploads ${prefix}`, response.status, body);
+      if (!answer.ok) throw new S3Failure(what, answer.status, answer.text);
+      const body = answer.text;
       for (const [, upload] of body.matchAll(/<Upload>([\s\S]*?)<\/Upload>/g)) {
         const key = xmlValue(upload as string, "Key");
         const uploadId = xmlValue(upload as string, "UploadId");
@@ -983,7 +1154,11 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
       const start = range?.start ?? 0;
       const control = new AbortController();
       const firstTo = Math.min(start + READ_WINDOW, range === undefined ? Infinity : range.end + 1) - 1;
-      const first = await fetchWindow(safeKey(key), start, firstTo, control.signal);
+      const what = `GET ${key}`;
+      const first = await open(what, safeKey(key), {
+        headers: { range: `bytes=${start}-${firstTo}` },
+        signal: control.signal,
+      });
       if (first.status === 404) {
         await first.body?.cancel().catch(() => {});
         return null;
@@ -997,7 +1172,7 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
       }
       if (first.status !== 206 || spans === null || spans.last === null) {
         const body = await first.text().catch(() => "");
-        throw new S3Failure(`GET ${key}`, first.status, body);
+        throw new S3Failure(what, first.status, body);
       }
       const end = Math.min(range?.end ?? spans.size - 1, spans.size - 1);
       return {
