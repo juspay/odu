@@ -75,6 +75,14 @@ let rewriteNextTempRead = false;
 /** The keys the proxy rewrote, in order — the witness that it fired. */
 const rewritten: string[] = [];
 let gatewayTarget: S3Target;
+/** Server-side copies still to be answered `502` before one is forwarded. */
+let failNextCopies = 0;
+/** Hold the next copy unanswered until the client gives up. */
+let holdNextCopy = false;
+/** What R2 answered the copy the pod lost, in the shape the store quotes. */
+const COPY_502 =
+  '<?xml version="1.0" encoding="UTF-8"?><Error><Code>InternalError</Code>' +
+  "<Message>We encountered an internal connectivity issue. Please try again.</Message></Error>";
 
 /** The bytes a rewritten temp key is left holding: shorter than it was, and a
  *  different object, so the read in flight meets both halves of "it changed". */
@@ -84,11 +92,32 @@ function startStoreProxy(upstream: string): { port: number; stop: () => void } {
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
+    // A HELD COPY MUST OUTLIVE THE SERVER'S OWN PATIENCE: the default closes
+    // an idle connection after 10 s, which a client would meet as a reset
+    // rather than the silence this proxies.
+    idleTimeout: 0,
     async fetch(request) {
       const url = new URL(request.url);
       url.port = upstream;
       const body =
         request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer();
+      // THE COPY'S TWO FAULTS (issue 196), armed per case and never rewritten
+      // behind odu's back: a `502` is what R2 answered the pod, and a held
+      // answer is a service that did not answer until the client gave up.
+      if (request.method === "PUT" && request.headers.get("x-amz-copy-source") !== null) {
+        if (failNextCopies > 0) {
+          failNextCopies -= 1;
+          return new Response(COPY_502, { status: 502 });
+        }
+        if (holdNextCopy) {
+          holdNextCopy = false;
+          const { promise, resolve } = Promise.withResolvers<Response>();
+          const stop = () => resolve(new Response(null, { status: 204 }));
+          if (request.signal.aborted) stop();
+          else request.signal.addEventListener("abort", stop, { once: true });
+          return promise;
+        }
+      }
       const answer = await fetch(url, {
         method: request.method,
         headers: request.headers,
@@ -486,6 +515,33 @@ function verifyFailed(bucket: string): VerifyFailed[] {
     }
   }
   return lines;
+}
+
+/** Every structured line the daemon wrote, parsed in order. The daemon's log
+ *  is JSON per line on stderr, collected into a file by the world's harness;
+ *  this is where a case reads an event it did not put on the wire. */
+function daemonLog(): Record<string, unknown>[] {
+  let text: string;
+  try {
+    text = readFileSync(world.logPath, "utf-8");
+  } catch {
+    return [];
+  }
+  const lines: Record<string, unknown>[] = [];
+  for (const line of text.split("\n")) {
+    if (!line.startsWith("{")) continue;
+    try {
+      lines.push(JSON.parse(line) as Record<string, unknown>);
+    } catch {
+      // A partial last line: the daemon is still writing it.
+    }
+  }
+  return lines;
+}
+
+/** Every line of one cache event, in order. */
+function cacheEvent(event: string): Record<string, unknown>[] {
+  return daemonLog().filter((line) => line.msg === `odu cache: ${event}`);
 }
 
 let main: Bucket;
@@ -1218,6 +1274,166 @@ describe("odu serves a Nix binary cache", () => {
       headers: { authorization: `Bearer ${token}` },
     });
     expect(narinfo.status).toBe(404);
+  }, 300_000);
+
+  it("pushes a path through six failed copies, and reports the store's 503 on the way", async () => {
+    // THE POD'S STORY, with the built program: a store that answers 502 to
+    // server-side copies. Six of them is one whole ask-again loop (five) and
+    // one try of the pusher's second attempt, so the first attempt is answered
+    // 503 and the second lands.
+    // CREATED THROUGH THE ASYNC FACE: creating a bucket writes `nix-cache-info`
+    // into its store, and this process is the proxy that store is reached
+    // through.
+    const created = await surfaceAsync("bucket_create", {
+      rootToken: ROOT_TOKEN,
+      name: "copies",
+      public: false,
+      retentionDays: 90,
+      store: RACE_STORE,
+    });
+    expect({ status: created.status, stderr: created.stderr }).toMatchObject({ status: 0 });
+    const copies = JSON.parse(created.stdout) as Bucket;
+    const minted = await surfaceAsync("token_mint", {
+      rootToken: ROOT_TOKEN,
+      bucket: "copies",
+      scope: "write",
+    });
+    expect(minted.status).toBe(0);
+    const token = (JSON.parse(minted.stdout) as { token: string }).token;
+    const blip = storeFile("odu-cache-e2e-blip", 1 << 20);
+
+    const askedBefore = cacheEvent("cache.store.asked_again").length;
+    failNextCopies = 6;
+    holdNextCopy = false;
+    const pushed = await cliAsync(["cache", "push", "copies", blip], {
+      ODU_CACHE_TOKEN: token,
+      NIX_REMOTE: builderStore,
+    });
+    await until(
+      "the path a store blipped on to be recorded",
+      () => cacheEvent("cache.import.recorded").find((line) => line.path === blip) ?? null,
+      30_000,
+    );
+    expect({ status: pushed.status, stderr: pushed.stderr }).toMatchObject({ status: 0 });
+    expect(pushed.stderr).toContain(`✅ ${blip} stored`);
+    expect(pushed.stderr).toContain("✅");
+
+    // SIX LINES, ONE PER TRY THE STORE DID NOT ANSWER — and the retry line
+    // carries the cache's own sentence to the person running the push.
+    const asked = cacheEvent("cache.store.asked_again")
+      .slice(askedBefore)
+      .filter((line) => typeof line.call === "string" && line.call.startsWith("UploadPartCopy"));
+    expect(asked).toHaveLength(6);
+    const retried = pushed.stderr.split("\n").find((line) => line.startsWith("↻"));
+    expect(retried).toContain("answered 503");
+    expect(retried).toContain("502 InternalError");
+
+    const failed = cacheEvent("cache.object.put_failed").filter(
+      (line) => line.bucket === "copies" && line.path === blip,
+    );
+    expect(failed).toHaveLength(1);
+    expect(failed[0]?.tries).toBe(5);
+    const refused = cacheEvent("cache.request.refused").filter(
+      (line) => line.status === 503 && String(line.path).includes("/copies/"),
+    );
+    expect(refused).toHaveLength(1);
+    // THE REFUSAL CAME FIRST, AND THEN THE SAME PATH WAS RECORDED.
+    const all = daemonLog();
+    const refusedAt = all.findIndex(
+      (line) =>
+        line.msg === "odu cache: cache.request.refused" &&
+        line.status === 503 &&
+        String(line.path).includes("/copies/"),
+    );
+    const recordedAt = all.findIndex(
+      (line) => line.msg === "odu cache: cache.import.recorded" && line.path === blip,
+    );
+    expect(recordedAt).toBeGreaterThan(refusedAt);
+
+    const narinfo = await fetch(`${copies.url}/${hashOf(blip)}.narinfo`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(narinfo.status).toBe(200);
+    expect(await narinfo.text()).toContain(`StorePath: ${blip}`);
+  }, 300_000);
+
+  it("waits the answer limit for a silent copy, then lands the path on the next attempt", async () => {
+    // THE 300 s LIMIT THE POD MET CANNOT BE SEEN HERE BY WAITING: the old wait
+    // was Bun's own 300 s, and this proves the 60 s one with the built program.
+    // The proxy holds the copy until odu gives up, so what is measured is the
+    // store's answer limit and nothing else.
+    const created = await surfaceAsync("bucket_create", {
+      rootToken: ROOT_TOKEN,
+      name: "silent",
+      public: false,
+      retentionDays: 90,
+      store: RACE_STORE,
+    });
+    expect({ status: created.status, stderr: created.stderr }).toMatchObject({ status: 0 });
+    const silentBucket = JSON.parse(created.stdout) as Bucket;
+    const minted = await surfaceAsync("token_mint", {
+      rootToken: ROOT_TOKEN,
+      bucket: "silent",
+      scope: "write",
+    });
+    expect(minted.status).toBe(0);
+    const token = (JSON.parse(minted.stdout) as { token: string }).token;
+    const quiet = storeFile("odu-cache-e2e-silent", 1 << 20);
+
+    holdNextCopy = true;
+    failNextCopies = 0;
+    const began = Date.now();
+    const pushed = await cliAsync(["cache", "push", "silent", quiet], {
+      ODU_CACHE_TOKEN: token,
+      NIX_REMOTE: builderStore,
+    });
+    const waited = Date.now() - began;
+    await until(
+      "the path a silent store was asked about to be recorded",
+      () => cacheEvent("cache.import.recorded").find((line) => line.path === quiet) ?? null,
+      30_000,
+    );
+    expect({ status: pushed.status, stderr: pushed.stderr }).toMatchObject({ status: 0 });
+    // LONGER THAN A BLIP AND FAR SHORTER THAN THE OLD 300 s.
+    expect(waited).toBeGreaterThan(55_000);
+    expect(waited).toBeLessThan(150_000);
+    const retried = pushed.stderr.split("\n").find((line) => line.startsWith("↻"));
+    expect(retried).toContain("answered 503");
+    expect(retried).toContain("nothing answered in 6");
+
+    const asked = cacheEvent("cache.store.asked_again").filter(
+      (line) =>
+        typeof line.call === "string" &&
+        line.call.startsWith("UploadPartCopy") &&
+        /^nothing answered in 6\d s \(TimeoutError\)$/.test(String(line.said)),
+    );
+    expect(asked).toHaveLength(1);
+    expect(asked[0]?.tries).toBe(1);
+    const failed = cacheEvent("cache.object.put_failed").filter(
+      (line) => line.bucket === "silent" && line.path === quiet,
+    );
+    expect(failed).toHaveLength(1);
+    expect(failed[0]?.tries).toBe(1);
+    const refused = cacheEvent("cache.request.refused").filter(
+      (line) => line.status === 503 && String(line.path).includes("/silent/"),
+    );
+    expect(refused).toHaveLength(1);
+    const all = daemonLog();
+    const refusedAt = all.findIndex(
+      (line) =>
+        line.msg === "odu cache: cache.request.refused" &&
+        line.status === 503 &&
+        String(line.path).includes("/silent/"),
+    );
+    const recordedAt = all.findIndex(
+      (line) => line.msg === "odu cache: cache.import.recorded" && line.path === quiet,
+    );
+    expect(recordedAt).toBeGreaterThan(refusedAt);
+
+    const narinfo = await fetch(`${silentBucket.url}/${hashOf(quiet)}.narinfo`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(narinfo.status).toBe(200);
   }, 300_000);
 
   it("pushes a two-path closure in dependency order, and substitutes the top path cold", () => {
