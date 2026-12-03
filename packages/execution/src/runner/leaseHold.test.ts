@@ -1,5 +1,13 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, unlinkSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, jest } from "bun:test";
@@ -223,5 +231,85 @@ describe.skipIf(!flockAvailable)("claimLocal / probeLocal", () => {
     for (const t of [...timers]) t.cb();
     expect(self).toHaveBeenCalledWith("max-hold");
     await new Promise((r) => setTimeout(r, 200));
+  });
+});
+
+/**
+ * A LOCK NOBODY HOLDS AND NOBODY CAN TAKE IS NOT A BUSY ONE.
+ *
+ * `busy` tells a run to wait, because whoever holds the lock will let go. A
+ * lock file flock(1) cannot even open is held by nobody, so waiting on it never
+ * ends: the run queues behind a venue no run could take, and nothing says why.
+ * flock(1) reports the two differently — its conflict status (1 unless `-E`
+ * names another) for a held lock, a <sysexits.h> status and a sentence on
+ * stderr for everything else — and these hold the agent to that difference.
+ */
+describe.skipIf(!flockAvailable)("a venue lock that cannot be taken", () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  function scratch(): string {
+    const dir = mkdtempSync(join(tmpdir(), "odu-lease-test-"));
+    dirs.push(dir);
+    return dir;
+  }
+
+  const identity = { holder: "t@h", run: null };
+  const hold = { maxHoldMs: 0, deadManMs: 60_000 };
+  const isRoot = process.getuid?.() === 0;
+
+  // The shape that was reported: the lock file exists and this account may not
+  // open it. Root opens anything, so the case cannot be staged as root.
+  it.skipIf(isRoot)("probe: a lock file this account may not open is an error, not busy", () => {
+    const lock = join(scratch(), "odu.lease");
+    writeFileSync(lock, "");
+    chmodSync(lock, 0o000);
+
+    const probe = probeLocal(lock);
+    expect(probe.state).toBe("error");
+    if (probe.state !== "error") return;
+    expect(probe.error).toContain(lock);
+    expect(probe.error).toContain("Permission denied");
+  });
+
+  // The same failure, staged so that it holds for every account: the lock's
+  // directory does not exist, and flock(1) does not create directories.
+  it("probe: a lock file that cannot be created is an error, not busy", () => {
+    const lock = join(scratch(), "missing", "odu.lease");
+
+    const probe = probeLocal(lock);
+    expect(probe.state).toBe("error");
+    if (probe.state !== "error") return;
+    expect(probe.error).toContain(lock);
+    expect(probe.error).toContain("No such file or directory");
+  });
+
+  it("claim: a lock file that cannot be created is an error, not busy", async () => {
+    const lock = join(scratch(), "missing", "odu.lease");
+
+    const claim = await claimLocal(lock, identity, hold);
+    if (claim.status === "held") claim.hold.release();
+    expect(claim.status).toBe("error");
+    if (claim.status !== "error") return;
+    expect(claim.error).toContain(lock);
+    expect(claim.error).toContain("No such file or directory");
+  });
+
+  // The lock itself is free here. What fails is the command flock(1) runs once
+  // it has the lock, and flock passes that command's status through — a plain 1
+  // from the shell, which is also flock's own default status for "held".
+  it("claim: a holder file that cannot be written is an error, not busy", async () => {
+    const lock = join(scratch(), "odu.lease");
+    mkdirSync(`${lock}.holder`);
+
+    const claim = await claimLocal(lock, identity, hold);
+    if (claim.status === "held") claim.hold.release();
+    expect(claim.status).toBe("error");
+    // Nothing is left holding it: the claim's flock exited with its command.
+    expect(probeLocal(lock).state).toBe("free");
   });
 });
