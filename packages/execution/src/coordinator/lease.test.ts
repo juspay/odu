@@ -14,24 +14,16 @@ import {
   leaseLanes,
   parseHolderBody,
   settleLeaseHandoff,
-  slotLockPath,
   type ClaimResult,
   type LeaseIdentity,
 } from "./lease";
 
 const id: LeaseIdentity = { holder: "me@desk", run: "abc1234#1" };
 
-it("keeps slot zero's lock identity stable when declared capacity changes", () => {
-  expect(slotLockPath("/tmp/odu.lock", { host: "ci", slot: 0, slots: 1 })).toBe(
-    "/tmp/odu.lock",
-  );
-  expect(slotLockPath("/tmp/odu.lock", { host: "ci", slot: 0, slots: 4 })).toBe(
-    "/tmp/odu.lock",
-  );
-  expect(slotLockPath("/tmp/odu.lock", { host: "ci", slot: 2, slots: 4 })).toBe(
-    "/tmp/odu.lock.2",
-  );
-});
+/** The agent's sentence when flock cannot take the lock. Asserted whole where
+ *  it matters: the point of this change is that it survives every hop. */
+const LOCK_SENTENCE =
+  "cannot take venue lock /home/ci/.cache/odu/venue.lease: Permission denied";
 
 it("verifies the lock belongs to this run, not merely that it is busy", () => {
   expect(
@@ -226,6 +218,34 @@ describe("acquireFromPool", () => {
     ).rejects.toThrow(/every host for aarch64-darwin is busy/);
   });
 
+  it("--no-wait names the unopenable host instead of calling the pool all-busy", async () => {
+    const claim = jest.fn(async (host: string): Promise<ClaimResult> =>
+      host === "ci-1"
+        ? { kind: "busy", heldBy: null }
+        : {
+            kind: "error",
+            error: LOCK_SENTENCE,
+          },
+    );
+    const failure = await acquireFromPool({
+      platform: "x86_64-linux",
+      pool: ["ci-1", "ci-2"],
+      identity: id,
+      noWait: true,
+      source: null,
+      claim,
+      rotateBy: 0,
+    }).catch((e: Error) => e);
+    expect(failure).toBeInstanceOf(Error);
+    const message = (failure as Error).message;
+    // "every host is busy" is false here, and it is the same misreport the
+    // waiting path no longer makes.
+    expect(message).not.toContain("every host");
+    expect(message).toContain("ci-1 (busy)");
+    expect(message).toContain("ci-2: cannot take venue lock");
+    expect(message).toContain("Permission denied");
+  });
+
   it("waits and retries when a host frees (no --no-wait)", async () => {
     let attempt = 0;
     const claim = jest.fn(async (host: string): Promise<ClaimResult> => {
@@ -265,7 +285,67 @@ describe("acquireFromPool", () => {
         claim,
         rotateBy: 0,
       }),
-    ).rejects.toThrow(/no reachable host/);
+    ).rejects.toThrow(/no usable host/);
+  });
+
+  it("fails at once when no host is busy and one cannot take its lock, naming the reason", async () => {
+    const sleep = jest.fn(async () => {});
+    const claim = jest.fn(
+      async (): Promise<ClaimResult> => ({
+        kind: "error",
+        error: LOCK_SENTENCE,
+      }),
+    );
+    await expect(
+      acquireFromPool({
+        platform: "x86_64-linux",
+        pool: ["ci-1"],
+        identity: id,
+        noWait: false,
+        source: null,
+        claim,
+        sleep,
+        rotateBy: 0,
+      }),
+    ).rejects.toThrow(
+      /no usable host in x86_64-linux pool \(ci-1: cannot take venue lock .*Permission denied\)/,
+    );
+    // Nobody holds it, so waiting would never end.
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it("waits on a busy host and names the unopenable one, with its reason, once", async () => {
+    const lines: string[] = [];
+    let pass = 0;
+    const claim = jest.fn(async (host: string): Promise<ClaimResult> => {
+      if (host === "ci-1") {
+        pass += 1;
+        return pass === 1 ? { kind: "busy", heldBy: null } : held(host);
+      }
+      return {
+        kind: "error",
+        error: LOCK_SENTENCE,
+      };
+    });
+    const sleep = jest.fn(async () => {});
+    const r = await acquireFromPool({
+      platform: "x86_64-linux",
+      pool: ["ci-1", "ci-2"],
+      identity: id,
+      noWait: false,
+      source: null,
+      claim,
+      sleep,
+      onLine: (m) => lines.push(m),
+      rotateBy: 0,
+    });
+    expect(r.host).toBe("ci-1");
+    expect(sleep).toHaveBeenCalledTimes(1);
+    expect(lines[0]).toMatch(/waiting — ci-1/);
+    expect(lines[0]).toContain("ci-2: cannot take venue lock");
+    expect(lines[0]).toContain("Permission denied");
+    // Said on the first line only: the reason cannot change while waiting.
+    expect(lines.filter((l) => l.includes("Permission denied"))).toHaveLength(1);
   });
 
   it("empty pool is a loud error", async () => {
@@ -368,6 +448,34 @@ describe("leaseBurstSlots", () => {
 
     expect(leases.map(({ host }) => host)).toEqual(["ci-good"]);
     expect(release).not.toHaveBeenCalled();
+  });
+
+  it("says why an unopenable slot was skipped, once", async () => {
+    const lines: string[] = [];
+    const leases = await leaseBurstSlots({
+      platform: "x86_64-linux",
+      pool: ["ci-free", "ci-locked"],
+      identity: id,
+      limit: 2,
+      onLine: (line) => lines.push(line),
+      claim: async (host) => {
+        if (host === "ci-locked") {
+          return {
+            kind: "error" as const,
+            error: LOCK_SENTENCE,
+          };
+        }
+        return {
+          kind: "held" as const,
+          lease: { host, release: jest.fn() },
+        };
+      },
+    });
+
+    expect(leases.map(({ host }) => host)).toEqual(["ci-free"]);
+    expect(lines).toContain(
+      `x86_64-linux: skipped burst slot ci-locked#1: ${LOCK_SENTENCE}`,
+    );
   });
 });
 
@@ -494,7 +602,7 @@ describe("leaseLanes", () => {
         noWait: true,
         claim,
       }),
-    ).rejects.toThrow(/no reachable host/);
+    ).rejects.toThrow(/no usable host/);
     expect(releaseDarwin).toHaveBeenCalled();
   });
 

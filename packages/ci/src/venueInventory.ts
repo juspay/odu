@@ -27,18 +27,40 @@ import type {
 } from "@odu/service/ports";
 
 /**
- * The wire says `unreachable`; the port says `down`.
+ * A PROBE AS THE ROW A PERSON READS — the state and the reason, decided
+ * together so they cannot disagree.
  *
- * This rename is not new — `odu ci hosts` has printed `down` since it had a
- * STATE column, because the column is five characters wide and an operator
- * reading an inventory wants the machine's condition, not the verb for what the
- * failed to do. Carrying it here rather than at each face is what keeps the
- * browser, the terminal and an agent from choosing three different words for
- * one state; `error` on the same row is where the probe's own sentence lives,
- * so nothing is lost by the shorter label.
+ * The wire says `unreachable`; the port says `down`. That rename is not new —
+ * `odu ci hosts` has printed `down` since it had a STATE column, because the
+ * column is five characters wide and an operator reading an inventory wants
+ * the machine's condition, not the verb for what it failed to do. Carrying it
+ * here rather than at each face is what keeps the browser, the terminal and an
+ * agent from choosing three different words for one state.
+ *
+ * `error` stays `error` and keeps its sentence: the venue answered and its
+ * lock cannot be taken, and nobody holds it. That row must not lose the reason
+ * — a state name alone sends a reader to the network for a machine that
+ * answered. The two arms that carry a sentence are the two ways a machine
+ * cannot be used, and `down` and `error` are the two ways a person fixes it.
+ *
+ * Exported for the port's test: this is the only seam between the agent and
+ * every face where a reason could be dropped, and the type alone cannot say
+ * that the state and the sentence travel together.
  */
-function venueState(probe: ProbeResult): VenueRowFacts["state"] {
-  return probe.state === "unreachable" ? "down" : probe.state;
+export function venueVerdict(probe: ProbeResult): {
+  state: VenueRowFacts["state"];
+  error: string | null;
+} {
+  switch (probe.state) {
+    case "unreachable":
+      return { state: "down", error: probe.error };
+    case "error":
+      return { state: "error", error: probe.error };
+    case "free":
+    case "busy":
+    case "local":
+      return { state: probe.state, error: null };
+  }
 }
 
 function rowFacts(platform: string, probe: ProbeResult): VenueRowFacts {
@@ -47,7 +69,7 @@ function rowFacts(platform: string, probe: ProbeResult): VenueRowFacts {
     host: probe.host,
     slot: probe.slot,
     slots: probe.slots,
-    state: venueState(probe),
+    ...venueVerdict(probe),
     // Structurally `LeaseHolder` — `{ holder, run, sinceMs }` — spelled out so
     // the compiler proves the engine's shape and the port's are still the same
     // one, at the seam that is the only place both are in scope.
@@ -59,7 +81,6 @@ function rowFacts(platform: string, probe: ProbeResult): VenueRowFacts {
             run: probe.heldBy.run,
             sinceMs: probe.heldBy.sinceMs,
           },
-    error: probe.state === "unreachable" ? probe.error : null,
   };
 }
 

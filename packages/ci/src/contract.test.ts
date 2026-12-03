@@ -15,6 +15,7 @@
  */
 
 import { describe, expect, it } from "bun:test";
+import { Result, Schema } from "effect";
 import { type ContractLedger, contractLedgerMismatch, rowShape, surfaceFingerprint } from "@odu/cordis/contract";
 import { CI_CONTRACT_VERSION, oduServiceSurface } from "@odu/service-client/surface";
 import { ODU_SERVICE_EXPOSE } from "@odu/service-client/verbs";
@@ -65,6 +66,16 @@ const LEDGER: ContractLedger = {
   // refusing a clone that is not already on the commit — the answer a caller
   // gets without the field, never a run against the wrong one.
   "2.7": "3cf445349a1994c0",
+  // 2.8 — `venue_probe`'s row `state` gained `error`: a machine that answered
+  // and whose venue lock cannot be taken (an unopenable lock file, a failed
+  // holder write). `busy` will free itself; `error` is held by nobody and will
+  // not, so it is the state a caller must not wait behind. One more literal in
+  // an output union; MINOR. The cost is decoding: a 2.7 reader decodes five
+  // literals, so one `error` row fails the whole answer to decode even though
+  // admission compares majors only — pinned by the test below, "a 2.7 reader's
+  // five literals refuse an error row". A 2.8 reader on a 2.7 daemon never sees
+  // the value. Same shape as `probing` in 2.6.
+  "2.8": "1622fab2fb9d5ef0",
 };
 
 describe("the ci row's contract", () => {
@@ -75,5 +86,16 @@ describe("the ci row's contract", () => {
     };
     const mismatch = contractLedgerMismatch("the ci row", "CI_CONTRACT_VERSION", current, LEDGER);
     expect(mismatch, mismatch ?? "").toBeNull();
+  });
+
+  it("a 2.7 reader's five literals refuse an error row", () => {
+    // THE EVIDENCE FOR THE 2.8 SKEW NOTE. A row state a reader's union does
+    // not contain is not an excess property to ignore: `Schema.Literals`
+    // fails the decode, so ONE `error` row fails the whole `venue_probe`
+    // answer — while admission (which compares majors) lets the call through.
+    const v27 = Schema.Literals(["probing", "free", "busy", "local", "down"]);
+    expect(Result.isFailure(Schema.decodeUnknownResult(v27)("error"))).toBe(
+      true,
+    );
   });
 });

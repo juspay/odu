@@ -26,7 +26,6 @@ import {
   type SshProv,
 } from "@kolu/surface-remote";
 import {
-  DEFAULT_LEASE_LOCK,
   type LaneClient,
   laneSurface,
   type LeaseHolder,
@@ -48,13 +47,6 @@ import {
 } from "./surfaceRemoteOpts";
 
 export type HolderInfo = LeaseHolder;
-
-export function leaseLockPath(): string {
-  const fromEnv = process.env.ODU_LEASE_LOCK;
-  return fromEnv !== undefined && fromEnv !== ""
-    ? fromEnv
-    : DEFAULT_LEASE_LOCK;
-}
 
 /**
  * Parse a non-negative env override. Empty / non-finite / below `min` fall back
@@ -207,11 +199,18 @@ export async function settleLeaseHandoff(
   return { primary: nextPrimary, extras: held.slice(1) };
 }
 
-/** Outcome of one non-blocking claim attempt against a *remote* host. */
+/** Outcome of one non-blocking claim attempt against a *remote* host.
+ *
+ *  `unreachable` is a dial or an RPC that never answered — a cold box, a dead
+ *  sshd, a timeout (the `catch` arms). `error` is the venue answering and its
+ *  lock being impossible to take: a lock file flock cannot open, a holder
+ *  write that failed. Nobody holds that lock, so waiting for it to free never
+ *  ends; it needs the person who owns the account or the lock file. */
 export type ClaimResult =
   | { kind: "held"; lease: LeaseHandle }
   | { kind: "busy"; heldBy: HolderInfo | null }
-  | { kind: "unreachable"; error: string };
+  | { kind: "unreachable"; error: string }
+  | { kind: "error"; error: string };
 
 interface ProbeVenue {
   host: string;
@@ -224,7 +223,11 @@ export type ProbeResult = ProbeVenue &
     | { state: "free"; heldBy: null }
     | { state: "busy"; heldBy: HolderInfo | null }
     | { state: "local"; heldBy: null }
+    /** Dial or RPC failure: no answer at all. */
     | { state: "unreachable"; heldBy: null; error: string }
+    /** The venue answered and its lock cannot be taken. `heldBy` is null
+     *  because nobody holds it; `error` is the agent's sentence. */
+    | { state: "error"; heldBy: null; error: string }
   );
 
 /** Who *this* process is for holder identity — `user@short-hostname`. */
@@ -270,17 +273,35 @@ export function parseHolderBody(body: string): HolderInfo | null {
 
 export type LaneAgentClient = LaneClient;
 
-/** Spread the lock-path override in only when there IS one.
+/** The slot and base override a lease RPC carries.
  *
- *  `lockPath` is `Schema.optionalKey` on both lease inputs (PLAN #17), which
- *  REJECTS a present-but-undefined key — zod.s `.optional()` tolerated it. An
- *  `AgentDialOpts` with no override would otherwise spell `lockPath: undefined`
- *  and fail its first round-trip with `Expected string, got undefined`, which is
- *  not the "use the agent default" request the caller means. The default path
- *  is the AGENT.s to choose (`ODU_LEASE_LOCK` / DEFAULT_LEASE_LOCK), so the key
- *  must be absent, not null and not guessed here. */
-const lockPathKey = (lockPath: string | undefined): { lockPath?: string } =>
-  lockPath === undefined ? {} : { lockPath };
+ *  `slot` is ALWAYS sent (`opts.slot?.slot ?? 0`): it is a required key on
+ *  both lease inputs, because an absent slot and slot 0 must not mean the same
+ *  thing to the agent — a caller that forgot it would silently take slot 0's
+ *  lock on a multi-slot machine.
+ *
+ *  `lockPath` is `Schema.optionalKey`, which REJECTS a present-but-undefined
+ *  key — zod's `.optional()` tolerated it. A caller with no override must
+ *  therefore OMIT the key, not spell it `undefined`: "use the agent default"
+ *  is an absent key. The base is this coordinator's own `ODU_LEASE_LOCK` or a
+ *  call-site override, when either is set; otherwise the AGENT chooses the
+ *  file, which is where the default (`~/.cache/odu/venue.lease`) and the slot
+ *  suffix live. `tests/evidence/venue-pools-demo.sh` exports `ODU_LEASE_LOCK`
+ *  in the shell that starts odu, so that demo's private lock is sent by THIS
+ *  coordinator as the override; the agent's own `ODU_LEASE_LOCK` applies when
+ *  the coordinator sets none. */
+function venueKey(opts: {
+  slot?: HostSlot;
+  lockPath?: string;
+}): { slot: number; lockPath?: string } {
+  // `||` and not `??`: an empty override means "no override", the same rule
+  // the lease inputs keep for an absent `lockPath`.
+  const override = opts.lockPath || process.env.ODU_LEASE_LOCK || undefined;
+  return {
+    slot: opts.slot?.slot ?? 0,
+    ...(override === undefined ? {} : { lockPath: override }),
+  };
+}
 
 export interface AgentDialOpts {
   resolveDrvPath: ResolveRunnerDrv;
@@ -292,15 +313,9 @@ export interface AgentDialOpts {
   failFastDisconnect?: boolean;
   /** Optional lock path override (tests / multi-tenant). */
   lockPath?: string;
-  /** Capacity slot being claimed. Multi-slot hosts use a distinct lock path;
-   *  single-slot/legacy hosts retain the historical lock path byte-for-byte. */
+  /** Capacity slot being claimed. The agent names the slot's lock file; this
+   *  is the number it needs, not a path computed here. */
   slot?: HostSlot;
-}
-
-export function slotLockPath(base: string, slot: HostSlot): string {
-  // Slot zero is the historic single-capacity venue. Its identity must not
-  // change when an operator raises or lowers the declared capacity.
-  return slot.slot === 0 ? base : `${base}.${slot.slot}`;
 }
 
 /** `/nix/store/<hash>-git-2.55.0-doc` → `git-2.55.0-doc`; anything else
@@ -498,16 +513,13 @@ export async function tryClaim(
       sink.pin,
     ).finally(sink.done);
 
-    const lockPath =
-      opts.slot === undefined
-        ? opts.lockPath
-        : slotLockPath(opts.lockPath ?? leaseLockPath(), opts.slot);
+    const leaseKey = venueKey(opts);
     const result = await withTimeout(
       runUnary(
         client.surface.lease.claim({
           holder: identity.holder,
           run: identity.run,
-          ...lockPathKey(lockPath),
+          ...leaseKey,
         }),
       ),
       timeoutMs,
@@ -520,7 +532,8 @@ export async function tryClaim(
     }
     if (result.status === "error") {
       session.destroy();
-      return { kind: "unreachable", error: result.error };
+      // The venue answered: its lock cannot be taken, and nobody holds it.
+      return { kind: "error", error: result.error };
     }
 
     // Held — keep session; mark connected so the connect watchdog stands down.
@@ -550,7 +563,7 @@ export async function tryClaim(
       operation: string,
     ): Promise<boolean> => {
       const probe = await withTimeout(
-        runUnary(client.surface.lease.probe(lockPathKey(lockPath))),
+        runUnary(client.surface.lease.probe(leaseKey)),
         timeoutMs,
         `${operation} ${shortHost(host)}`,
       );
@@ -645,28 +658,26 @@ export async function probeHost(
       sink.pin,
     ).finally(sink.done);
     session.markConnected();
-    const lockPath =
-      opts.slot === undefined
-        ? opts.lockPath
-        : slotLockPath(opts.lockPath ?? leaseLockPath(), opts.slot);
     const result = await withTimeout(
-      runUnary(client.surface.lease.probe(lockPathKey(lockPath))),
+      runUnary(client.surface.lease.probe(venueKey(opts))),
       timeoutMs,
       `lease probe ${shortHost(host)}`,
     );
     session.destroy();
-    if (result.state === "free") {
-      return { ...venue, state: "free", heldBy: null };
+    switch (result.state) {
+      case "free":
+        return { ...venue, state: "free", heldBy: null };
+      case "busy":
+        return { ...venue, state: "busy", heldBy: result.heldBy };
+      case "error":
+        // The venue answered; its lock cannot be taken, and nobody holds it.
+        return {
+          ...venue,
+          state: "error",
+          heldBy: null,
+          error: result.error,
+        };
     }
-    if (result.state === "busy") {
-      return { ...venue, state: "busy", heldBy: result.heldBy };
-    }
-    return {
-      ...venue,
-      state: "unreachable",
-      heldBy: null,
-      error: result.error,
-    };
   } catch (e) {
     session.destroy();
     return {
@@ -736,16 +747,29 @@ function defaultSleep(ms: number): Promise<void> {
   });
 }
 
+/** A host the scan could not use, and why.
+ *
+ *  `unreachable` is a dial or an RPC that never answered. `error` is a venue
+ *  that answered and whose lock cannot be taken: nobody holds it, so waiting
+ *  for it to free never ends — a person has to fix the lock file or the
+ *  account. One list rather than two so neither kind can be dropped from an
+ *  error message or a waiting line. */
+interface UnusableHost {
+  host: string;
+  kind: "error" | "unreachable";
+  error: string;
+}
+
 type ScanOnce =
   | { status: "ok"; venue: HostSlot; lease: LeaseHandle | null }
   | {
       status: "busy";
       busy: { host: string; heldBy: HolderInfo | null }[];
-      unreachable: { host: string; error: string }[];
+      unusable: UnusableHost[];
     }
   | {
-      status: "unreachable";
-      unreachable: { host: string; error: string }[];
+      status: "unusable";
+      unusable: UnusableHost[];
     };
 
 function formatBusyDesc(
@@ -761,15 +785,29 @@ function formatBusyDesc(
     .join(", ");
 }
 
-function unreachableError(
-  platform: string,
-  unreachable: { host: string; error: string }[],
-): Error {
-  const detail = unreachable
-    .map((u) => `${shortHost(u.host)}: ${u.error}`)
+/** Each unusable host with its kind and sentence, for a failure or a waiting
+ *  line. The `error` sentence already says what could not be taken, so only
+ *  `unreachable` needs its kind spelled out. */
+function describeUnusable(unusable: readonly UnusableHost[]): string {
+  return unusable
+    .map((u) =>
+      u.kind === "unreachable"
+        ? `${shortHost(u.host)} unreachable: ${u.error}`
+        : `${shortHost(u.host)}: ${u.error}`,
+    )
     .join("; ");
+}
+
+function unusableError(
+  platform: string,
+  unusable: UnusableHost[],
+): Error {
+  const detail = describeUnusable(unusable);
   return new Error(
-    `odu: no reachable host in ${platform} pool` +
+    // "no usable host", not "no reachable host": a host that answered and
+    // refused its lock was reachable, and saying otherwise sends the person
+    // looking at the network instead of the lock file.
+    `odu: no usable host in ${platform} pool` +
       (detail !== "" ? ` (${detail})` : ""),
   );
 }
@@ -777,28 +815,37 @@ function unreachableError(
 function busyError(
   platform: string,
   busy: { host: string; heldBy: HolderInfo | null }[],
+  unusable: UnusableHost[],
   nowMs: number,
 ): Error {
+  const busyDesc = formatBusyDesc(busy, nowMs);
+  // With a host that cannot take its lock in the pool, "every host is busy"
+  // is false, and it is the same misreport this change removes from the
+  // waiting path — --no-wait must not get its own copy of it.
+  const detail =
+    unusable.length > 0
+      ? `no usable host for ${platform} — busy: ${busyDesc}; ${describeUnusable(unusable)}`
+      : `every host for ${platform} is busy — ${busyDesc}`;
   return new Error(
-    `odu: every host for ${platform} is busy — ${formatBusyDesc(busy, nowMs)}` +
-      " (pass without --no-wait to wait in line)",
+    `odu: ${detail} (pass without --no-wait to wait in line)`,
   );
 }
 
 function waitLineNote(
   busy: { host: string; heldBy: HolderInfo | null }[],
-  unreachable: { host: string; error: string }[],
+  unusable: UnusableHost[],
   nowMs: number,
   still: boolean,
 ): string {
   const busyDesc = formatBusyDesc(busy, nowMs);
-  const unreach =
-    unreachable.length > 0
-      ? `; ${unreachable.map((u) => shortHost(u.host)).join(", ")} unreachable`
-      : "";
+  // Said once, on the first line: a host that cannot take its lock is not
+  // going to free it while the run waits, and repeating the reason every
+  // poll buries the busy hosts that actually change.
+  const unusableDesc =
+    unusable.length > 0 ? `; ${describeUnusable(unusable)}` : "";
   return still
     ? `still waiting — ${busyDesc}`
-    : `waiting — ${busyDesc}${unreach}`;
+    : `waiting — ${busyDesc}${unusableDesc}`;
 }
 
 function releaseAll(leases: readonly LeaseHandle[]): void {
@@ -838,7 +885,7 @@ async function scanPoolOnce(opts: {
 
   const order = rotatePool(pool, rotateBy);
   const busy: { host: string; heldBy: HolderInfo | null }[] = [];
-  const unreachable: { host: string; error: string }[] = [];
+  const unusable: UnusableHost[] = [];
 
   for (const entry of order) {
     const venue = asHostSlot(entry);
@@ -862,13 +909,13 @@ async function scanPoolOnce(opts: {
       busy.push({ host, heldBy: result.heldBy });
       continue;
     }
-    unreachable.push({ host, error: result.error });
+    unusable.push({ host, kind: result.kind, error: result.error });
   }
 
   if (busy.length === 0) {
-    return { status: "unreachable", unreachable };
+    return { status: "unusable", unusable };
   }
-  return { status: "busy", busy, unreachable };
+  return { status: "busy", busy, unusable };
 }
 
 /**
@@ -924,16 +971,16 @@ export async function acquireFromPool(
         lease: scan.lease,
       };
     }
-    if (scan.status === "unreachable") {
-      throw unreachableError(platform, scan.unreachable);
+    if (scan.status === "unusable") {
+      throw unusableError(platform, scan.unusable);
     }
 
     if (noWait) {
-      throw busyError(platform, scan.busy, now());
+      throw busyError(platform, scan.busy, scan.unusable, now());
     }
 
     onLine?.(
-      `${platform}: ${waitLineNote(scan.busy, scan.unreachable, now(), waited)}`,
+      `${platform}: ${waitLineNote(scan.busy, scan.unusable, now(), waited)}`,
     );
     waited = true;
     await sleep(WAIT_POLL_MS);
@@ -989,10 +1036,12 @@ export function hostSlotKey(host: string, slot: number): string {
   return `${host.trim().toLowerCase()}#${slot}`;
 }
 
-/** Opportunistically claim bounded burst capacity. Busy and unreachable
- *  slots reduce the shard total instead of blocking the whole CI run; every
- *  returned handle is a real lease and therefore participates in fail-closed
- *  lease-loss handling. Pool order is already physical-host-first. */
+/** Opportunistically claim bounded burst capacity. Busy, unreachable and
+ *  unopenable slots reduce the shard total instead of blocking the whole CI
+ *  run — an unopenable one is reported on `onLine` first, because waiting will
+ *  never free it; every returned handle is a real lease and therefore
+ *  participates in fail-closed lease-loss handling. Pool order is already
+ *  physical-host-first. */
 export async function leaseBurstSlots(
   opts: BurstLeaseOpts,
 ): Promise<LeaseHandle[]> {
@@ -1091,7 +1140,18 @@ export async function leaseBurstSlots(
         }),
       );
       for (const { slot, result } of verified) {
-        if (result.kind !== "held") continue;
+        if (result.kind !== "held") {
+          // A slot whose lock cannot be taken gets one line: it will not free
+          // during this run, and a silent shard-total reduction hides a venue
+          // that needs a person. Unreachable slots stay quiet — cold boxes are
+          // routine and burst capacity is opportunistic.
+          if (result.kind === "error") {
+            opts.onLine?.(
+              `${opts.platform}: skipped burst slot ${shortHost(slot.host)}#${slot.slot + 1}: ${result.error}`,
+            );
+          }
+          continue;
+        }
         leases.push(result.lease);
         occupied.add(slot.host.trim().toLowerCase());
         opts.onLine?.(
@@ -1275,7 +1335,7 @@ export async function leaseLanes(opts: LeaseLanesOpts): Promise<LeasedLanes> {
       | {
           platform: string;
           busy: { host: string; heldBy: HolderInfo | null }[];
-          unreachable: { host: string; error: string }[];
+          unusable: UnusableHost[];
         }
       | null = null;
     let hardFail: Error | null = null;
@@ -1299,14 +1359,14 @@ export async function leaseLanes(opts: LeaseLanesOpts): Promise<LeasedLanes> {
           if (scan.lease !== null) leases.push(scan.lease);
           continue;
         }
-        if (scan.status === "unreachable") {
-          hardFail = unreachableError(platform, scan.unreachable);
+        if (scan.status === "unusable") {
+          hardFail = unusableError(platform, scan.unusable);
           break;
         }
         blocked = {
           platform,
           busy: scan.busy,
-          unreachable: scan.unreachable,
+          unusable: scan.unusable,
         };
         break;
       }
@@ -1327,12 +1387,12 @@ export async function leaseLanes(opts: LeaseLanesOpts): Promise<LeasedLanes> {
     releaseAll(leases);
 
     if (opts.noWait) {
-      throw busyError(blocked.platform, blocked.busy, now());
+      throw busyError(blocked.platform, blocked.busy, blocked.unusable, now());
     }
 
     const note = waitLineNote(
       blocked.busy,
-      blocked.unreachable,
+      blocked.unusable,
       now(),
       waited,
     );

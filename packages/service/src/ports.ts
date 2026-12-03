@@ -436,8 +436,13 @@ export interface VenueRowFacts {
   readonly slots: number;
   /** `probing` is a host that has been DIALLED and has not answered yet — a
    *  row that exists before its state does, which is the only way a page can
-   *  show the fleet while an unreachable box burns its ssh timeout. */
-  readonly state: "probing" | "free" | "busy" | "local" | "down";
+   *  show the fleet while an unreachable box burns its ssh timeout.
+   *
+   *  `down` is no answer at all (a dial or RPC failure); `error` is a venue
+   *  that ANSWERED and whose lock cannot be taken — an unopenable lock file or
+   *  a failed holder write. Nobody holds an `error` venue's lock, so it will
+   *  not become free on its own; `error` on the row says why. */
+  readonly state: "probing" | "free" | "busy" | "local" | "down" | "error";
   readonly heldBy: VenueHolderFacts | null;
   readonly error: string | null;
 }

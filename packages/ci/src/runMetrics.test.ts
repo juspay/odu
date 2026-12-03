@@ -252,6 +252,32 @@ describe("the runs' metrics reading", () => {
     expect(valueFor(reading, "odu_lane_held", { host: "box" })).toBe(0);
   });
 
+  it("reads a venue whose lock cannot be taken as reachable, because it answered", () => {
+    const w = world();
+    const reading = runMetricsReader({
+      catalog: w.catalogRoot,
+      venues: () =>
+        probed([
+          venueRow({
+            host: "box",
+            state: "error",
+            error:
+              "cannot take venue lock /home/ci/.cache/odu/venue.lease: Permission denied",
+          }),
+        ]),
+    })();
+
+    // The machine answered; only its lock is unusable. Counting it as
+    // unreachable would send an operator to the network instead of the lock.
+    expect(
+      valueFor(reading, "odu_lane_reachable", {
+        host: "box",
+        platform: "x86_64-linux",
+      }),
+    ).toBe(1);
+    expect(valueFor(reading, "odu_lane_held", { host: "box" })).toBe(0);
+  });
+
   it("reads at most `limit` runs, newest first", () => {
     const w = world();
     finishedRun(w, { outcome: "passed", tookMs: 1_000 });

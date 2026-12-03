@@ -40,7 +40,7 @@ printf '{"%s":["%s"]}' "$SYS" "$VENUE" > "$ODU_HOSTS"
 # for, and the run would sail straight past the hold this demo is built on.
 # Hold the real one. Safe because this is the same machine, the hold is seconds,
 # and `release_venue` runs from an EXIT trap.
-LOCK="/tmp/odu.lease"
+LOCK="$HOME/.cache/odu/venue.lease"
 
 drop_lock() {
   ssh -o BatchMode=yes -o ConnectTimeout=5 "$VENUE" \
@@ -71,7 +71,7 @@ hold_venue() {
   since_ms=$(($(date +%s) * 1000))
   holder_body="ci@builder|a1b2c3d#7|${since_ms}"
   ssh -o BatchMode=yes -o ConnectTimeout=5 "$VENUE" \
-    "exec 9>$(printf %q "$LOCK") && flock -n 9 && \\
+    "mkdir -p $(printf %q "${LOCK%/*}") && exec 9>$(printf %q "$LOCK") && flock -n 9 && \\
      printf '%s\\n' $(printf %q "$holder_body") >$(printf %q "$LOCK.holder") && \\
      sleep 300" >/dev/null 2>&1 &
   HOLD_PID=$!

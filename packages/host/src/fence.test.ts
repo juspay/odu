@@ -149,6 +149,10 @@ const declaration = {
       // them is the module that parses them — which is what keeps the count in
       // one file and not two.
       "packages/execution/src/runner/pushResults.ts": 6,
+      // The venue lock's account-local home: `~/.cache/odu` is the XDG
+      // directory every account has, not the cache row. One spelling, and it
+      // is the path's segment — the lock names no bucket, verb or package.
+      "packages/execution/src/runner/leaseHold.ts": 1,
       // The service's own sentence for a run that pushes nowhere.
       "packages/service/src/start.ts": 1,
       // THE RUNS' OWN WORDS ABOUT WHERE A RUN PUSHES (PLAN 4.1): one line of

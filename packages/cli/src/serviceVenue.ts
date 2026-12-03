@@ -98,9 +98,12 @@ function heldColumn(row: VenueRow, nowMs: number): string {
       ? `${who.holder} (${held})`
       : `${who.holder} · ${who.run} (${held})`;
   }
-  // A `down` row's error IS the held-by column's content: the question a reader
-  // has about an unreachable box is why, and there is nothing else to put here.
-  return row.state === "down" ? (row.error ?? "unreachable") : "";
+  // A row that cannot be used says why here. For `down` that is the ssh
+  // sentence; for `error` it is why the lock cannot be taken. Nothing holds
+  // an `error` lock, so there is no holder to show instead.
+  if (row.state === "down") return row.error ?? "unreachable";
+  if (row.state === "error") return row.error ?? "lock cannot be taken";
+  return "";
 }
 
 export function renderVenues(rows: readonly VenueRow[], nowMs: number): string {

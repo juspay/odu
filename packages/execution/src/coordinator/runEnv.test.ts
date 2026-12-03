@@ -102,6 +102,22 @@ describe("claimVenues", () => {
     expect(outcome.error.message).toContain("x86_64-linux");
   });
 
+  it("reports a venue whose lock cannot be taken with its reason, not as a wait", async () => {
+    const repoRoot = repo();
+    const outcome = await claimVenues({
+      ...base(repoRoot),
+      claim: async (): Promise<ClaimResult> => ({
+        kind: "error",
+        error:
+          "cannot take venue lock /home/ci/.cache/odu/venue.lease: Permission denied",
+      }),
+    });
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.error.message).toContain("no usable host");
+    expect(outcome.error.message).toContain("Permission denied");
+  });
+
   it("holds the observable waiting rows for exactly the claim, on both exits", async () => {
     // One scope, one `finally`: `odu ci hosts` sees the run waiting while it
     // waits, and never after — including when the claim fails.
