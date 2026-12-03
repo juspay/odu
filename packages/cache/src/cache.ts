@@ -90,6 +90,7 @@ import {
   type DirectComplete,
   type DirectPart,
   type NarinfoOutcome,
+  type Unavailable,
   type Upload,
   type UploadMode,
   type UploadPlan,
@@ -566,7 +567,7 @@ export interface Cache {
    * peek at a store: what a bucket can do is the row's business, and the only
    * thing the protocol sees is the plan it is handed.
    */
-  beginDirect(bucket: BucketRow, file: string, floor: number | null): Promise<UploadPlan>;
+  beginDirect(bucket: BucketRow, file: string, floor: number | null): Promise<UploadPlan | Unavailable>;
   /** The presigned URL for one part (0-based) of an upload in flight. */
   directPart(bucket: BucketRow, file: string, upload: string, index: number): Promise<DirectPart>;
   /** The client is done sending: join the parts, and confirm the object. */

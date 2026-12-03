@@ -30,7 +30,7 @@ import { nixCacheInfo } from "./staging";
 import { cacheRoutes } from "./routes";
 import { FakeStore, hashOf } from "../test/fakeStore";
 import { type Gateway, startGateway } from "@odu/objects/testing";
-import { type ObjectStore, s3ObjectStore } from "@odu/objects";
+import { type ObjectStore, s3ObjectStore, StoreUnavailable } from "@odu/objects";
 
 /** THE S3 GATEWAY the NAR-serving cases also run against: one per file. */
 let gateway: Gateway;
@@ -52,6 +52,50 @@ const ON_S3: Where = {
   name: "s3",
   store: async () => s3ObjectStore({ target: await gateway.bucket() }),
 };
+
+/** What R2 answered the copy that failed in the pod — the answer a pusher
+ *  must never see an endpoint or an XML document in. */
+const R2_INTERNAL_ERROR =
+  '<?xml version="1.0" encoding="UTF-8"?><Error><Code>InternalError</Code>' +
+  "<Message>We encountered an internal connectivity issue. Please try again.</Message></Error>";
+
+/** The gateway's S3 store with one member replaced or wrapped — what the
+ *  cache does when the store hands it an answer no gateway gives. */
+function s3With(patch: (store: ObjectStore) => Partial<ObjectStore>): Where {
+  return {
+    name: "s3",
+    store: async () => {
+      const store = await (ON_S3.store as () => Promise<ObjectStore>)();
+      return { ...store, ...patch(store) };
+    },
+  };
+}
+
+/** An S3 store that refuses every NAR's put as a facts mismatch, once armed —
+ *  creating the bucket's `nix-cache-info` must still land, so the fixture seeds
+ *  with the flag off. */
+function refusingNarPuts(): { where: Where; arm: () => void } {
+  let armed = false;
+  return {
+    where: s3With((store) => ({
+      put: async (key, body, expected, options) =>
+        armed && key.includes("/nar/")
+          ? {
+              ok: false,
+              refusal: {
+                kind: "facts_mismatch",
+                key,
+                expected: expected ?? { size: 0, sha256: "" },
+                actual: { size: 1, sha256: "f".repeat(64) },
+              },
+            }
+          : store.put(key, body, expected, options),
+    })),
+    arm: () => {
+      armed = true;
+    },
+  };
+}
 
 const ROOT = "root-token-please";
 const NOW = 1_700_000_000_000;
@@ -2106,6 +2150,242 @@ describe("a direct upload", () => {
     });
     expect(complete.status).toBe(200);
     expect((await upload(h.fetch, h.tokens.write, GLIBC, payload, { skipNar: true })).status).toBe(200);
+    await h.dispose();
+  });
+
+  it("asks a copy again through the real store when the store answers 502 once", async () => {
+    let copies = 0;
+    const send = (async (url: string | URL | Request, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      if (init?.method === "PUT" && headers.has("x-amz-copy-source")) {
+        copies += 1;
+        if (copies === 1) return new Response(R2_INTERNAL_ERROR, { status: 502 });
+      }
+      return fetch(url as string | URL, init);
+    }) as typeof fetch;
+    const h = await harness(true, "https://odu.example.org", undefined, {
+      name: "s3",
+      store: async () => s3ObjectStore({ target: await gateway.bucket(), send }),
+    });
+    const payload = nar("a NAR that met a blip on its way into place");
+    const file = `${payload.narHash.replace(/^sha256:/, "")}.nar.zst`;
+    expect((await direct(h, file, payload.bytes)).complete.status).toBe(200);
+    const landed = await upload(h.fetch, h.tokens.write, GLIBC, payload, { skipNar: true });
+    expect(landed.status).toBe(200);
+    expect(copies).toBe(2);
+    expect(h.cache.narinfoText(h.cache.bucket("main") as never, storePathHash(GLIBC))).not.toBeNull();
+    await h.dispose();
+  }, 30_000);
+
+  it("answers 503 with the store's words when a copy cannot reach it, and keeps nothing", async () => {
+    const lost = new StoreUnavailable(
+      "UploadPartCopy main/nar/x.nar.zst",
+      "502 InternalError (We encountered an internal connectivity issue. Please try again.)",
+      5,
+    );
+    const events: { event: string; fields: Record<string, unknown> }[] = [];
+    const h = await harness(
+      true,
+      "https://odu.example.org",
+      (event, fields) => events.push({ event, fields }),
+      s3With(() => ({
+        copy: async () => {
+          throw lost;
+        },
+      })),
+    );
+    const payload = nar("bytes whose copy never reached the store");
+    const file = `${payload.narHash.replace(/^sha256:/, "")}.nar.zst`;
+    expect((await direct(h, file, payload.bytes)).complete.status).toBe(200);
+    const answered = await upload(h.fetch, h.tokens.write, GLIBC, payload, { skipNar: true });
+    expect(answered.status).toBe(503);
+    const body = await answered.text();
+    expect(body).toContain(lost.message);
+    expect(body).toContain("send it again");
+    expect(body).not.toContain("refused");
+    expect(events.find((line) => line.event === "cache.object.put_failed")?.fields).toMatchObject({
+      bucket: "main",
+      path: GLIBC,
+      tries: 5,
+    });
+    expect(events.find((line) => line.event === "cache.request.refused")?.fields).toMatchObject({
+      status: 503,
+    });
+    expect(h.cache.narinfoText(h.cache.bucket("main") as never, storePathHash(GLIBC))).toBeNull();
+    await h.dispose();
+  }, 30_000);
+
+  it("answers 503 when the store cannot join the parts", async () => {
+    const lost = new StoreUnavailable(
+      "CompleteMultipartUpload main/nar/.tmp-x",
+      "nothing answered in 60 s (TimeoutError)",
+      1,
+    );
+    const h = await harness(
+      true,
+      "https://odu.example.org",
+      undefined,
+      s3With(() => ({
+        completeUpload: async () => {
+          throw lost;
+        },
+      })),
+    );
+    const begun = await h.fetch("/main/nar/whatever.nar.zst/upload", {
+      ...bearer(h.tokens.write),
+      method: "POST",
+      body: "",
+    });
+    const plan = (await begun.json()) as { upload: string };
+    const complete = await h.fetch(`/main/nar/whatever.nar.zst/upload/${plan.upload}/complete`, {
+      ...bearer(h.tokens.write),
+      method: "POST",
+      body: JSON.stringify({ parts: [{ index: 0, etag: '"x"' }] }),
+    });
+    expect(complete.status).toBe(503);
+    expect(await complete.text()).toContain(lost.message);
+    await h.dispose();
+  });
+
+  it("answers 503 when the store cannot confirm the upload landed", async () => {
+    const lost = new StoreUnavailable(
+      "HEAD main/nar/.tmp-x",
+      "nothing answered in 60 s (TimeoutError)",
+      1,
+    );
+    const h = await harness(
+      true,
+      "https://odu.example.org",
+      undefined,
+      s3With((store) => ({
+        head: async (key) => {
+          if (key.includes("/.tmp-")) throw lost;
+          return store.head(key);
+        },
+      })),
+    );
+    const begun = await h.fetch("/main/nar/whatever.nar.zst/upload", {
+      ...bearer(h.tokens.write),
+      method: "POST",
+      body: "",
+    });
+    const plan = (await begun.json()) as { upload: string; part: string };
+    const put = await fetch(plan.part, {
+      method: "PUT",
+      body: body(new TextEncoder().encode("one part")),
+    });
+    expect(put.status).toBe(200);
+    const complete = await h.fetch(`/main/nar/whatever.nar.zst/upload/${plan.upload}/complete`, {
+      ...bearer(h.tokens.write),
+      method: "POST",
+      body: JSON.stringify({ parts: [{ index: 0, etag: put.headers.get("etag") }] }),
+    });
+    expect(complete.status).toBe(503);
+    expect(await complete.text()).toContain(lost.message);
+    await h.dispose();
+  });
+
+  it("answers 503 when the store cannot open a direct upload", async () => {
+    const lost = new StoreUnavailable(
+      "CreateMultipartUpload main/nar/.tmp-x",
+      "nothing answered in 60 s (TimeoutError)",
+      1,
+    );
+    const h = await harness(
+      true,
+      "https://odu.example.org",
+      undefined,
+      s3With((store) => ({
+        createUpload: async (key) => {
+          if (key.includes("/.tmp-")) throw lost;
+          if (store.createUpload === undefined) throw new Error("the gateway store opens uploads");
+          return store.createUpload(key);
+        },
+      })),
+    );
+    const begun = await h.fetch("/main/nar/whatever.nar.zst/upload", {
+      ...bearer(h.tokens.write),
+      method: "POST",
+      body: "",
+    });
+    expect(begun.status).toBe(503);
+    expect(await begun.text()).toContain(lost.message);
+    await h.dispose();
+  });
+
+  it("answers 503 when the store cannot deliver the readback, and logs no verdict", async () => {
+    const lost = new StoreUnavailable(
+      "GET main/nar/.tmp-x",
+      "nothing answered in 60 s (TimeoutError)",
+      1,
+    );
+    const events: { event: string; fields: Record<string, unknown> }[] = [];
+    const h = await harness(
+      true,
+      "https://odu.example.org",
+      (event, fields) => events.push({ event, fields }),
+      s3With((store) => ({
+        get: async (key, range) => {
+          if (key.includes("/.tmp-")) throw lost;
+          return store.get(key, range);
+        },
+      })),
+    );
+    const payload = nar("bytes odu could not read back");
+    const file = `${payload.narHash.replace(/^sha256:/, "")}.nar.zst`;
+    expect((await direct(h, file, payload.bytes)).complete.status).toBe(200);
+    const answered = await upload(h.fetch, h.tokens.write, GLIBC, payload, { skipNar: true });
+    expect(answered.status).toBe(503);
+    expect(await answered.text()).toContain(lost.message);
+    expect(events.some((line) => line.event === "cache.nar.verify_failed")).toBe(false);
+    expect(h.cache.narinfoText(h.cache.bucket("main") as never, storePathHash(GLIBC))).toBeNull();
+    await h.dispose();
+  }, 30_000);
+
+  it("still answers 400 when the store refuses the copy, and adds no tries to the line", async () => {
+    const failure = new Error("UploadPartCopy main/nar/x: 403 AccessDenied");
+    const events: { event: string; fields: Record<string, unknown> }[] = [];
+    const h = await harness(
+      true,
+      "https://odu.example.org",
+      (event, fields) => events.push({ event, fields }),
+      s3With(() => ({
+        copy: async () => {
+          throw failure;
+        },
+      })),
+    );
+    const payload = nar("bytes the store refuses to copy");
+    const file = `${payload.narHash.replace(/^sha256:/, "")}.nar.zst`;
+    expect((await direct(h, file, payload.bytes)).complete.status).toBe(200);
+    const answered = await upload(h.fetch, h.tokens.write, GLIBC, payload, { skipNar: true });
+    expect(answered.status).toBe(400);
+    expect(await answered.text()).toContain(`${GLIBC} could not be stored: the object store refused it`);
+    const line = events.find((entry) => entry.event === "cache.object.put_failed");
+    expect(line?.fields).toMatchObject({ bucket: "main", path: GLIBC, reason: failure.message });
+    expect(line?.fields).not.toHaveProperty("tries");
+    await h.dispose();
+  }, 30_000);
+
+  it("still answers 400 when the store refuses the put, and names the refusal", async () => {
+    const { where, arm } = refusingNarPuts();
+    const events: { event: string; fields: Record<string, unknown> }[] = [];
+    const h = await harness(
+      true,
+      "https://odu.example.org",
+      (event, fields) => events.push({ event, fields }),
+      where,
+    );
+    arm();
+    const payload = nar("bytes the store refuses to keep");
+    const answered = await upload(h.fetch, h.tokens.write, GLIBC, payload);
+    expect(answered.status).toBe(400);
+    expect(await answered.text()).toContain("could not be stored: the object store refused it");
+    expect(events.find((line) => line.event === "cache.object.put_failed")?.fields).toMatchObject({
+      bucket: "main",
+      path: GLIBC,
+      reason: "facts_mismatch",
+    });
     await h.dispose();
   });
 });
