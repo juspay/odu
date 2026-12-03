@@ -115,13 +115,21 @@ const VENUE_HUE: Record<VenueRow["state"], "green" | "amber" | "grey" | "red"> =
  * sentence as long as ssh wants it — so it is a note UNDER the row, clipped to
  * one line with the whole of it in the cell's `title`.
  *
+ * A machine in `error` gets the same treatment: it answered, and the sentence
+ * says why its lock cannot be taken (a lock file it may not open, a failed
+ * holder write). `down` is the absence of an answer; `error` is an answer that
+ * no amount of waiting improves.
+ *
  * The age is NOT here: it is a column now, which is where a fact every row
  * has belongs. `null` for a machine that answered — a note under every row
  * would bury the ones that matter.
  */
 export function venueNote(row: VenueRow): string | null {
-  if (row.state !== "down") return null;
-  return row.error ?? "did not answer, and the probe gave no reason";
+  if (row.state !== "down" && row.state !== "error") return null;
+  if (row.error !== null && row.error !== "") return row.error;
+  return row.state === "error"
+    ? "the venue answered, and its lock cannot be taken"
+    : "did not answer, and the probe gave no reason";
 }
 
 /**
@@ -150,9 +158,10 @@ export function venueSource(source: string | null): { label: string; title: stri
  * for the length of an ssh timeout. The count is the one a reader can check
  * against the rows under it.
  *
- * ONCE IT HAS ANSWERED, a machine that is `down` is the only one work cannot
- * land on, so that is what the count is drawn at; busy is a machine doing
- * exactly what it is for.
+ * ONCE IT HAS ANSWERED, a machine that is `down` is the only one no answer
+ * came from, and an `error` machine answered but cannot take its lock; those
+ * are the two work cannot land on. Busy is a machine doing exactly what it is
+ * for.
  *
  * The slice clause is the correction. A probe narrowed by the Platforms field
  * REPLACES the kept reading, so after one narrowed probe this page drew two
@@ -180,8 +189,18 @@ export function fleetLine(reading: VenueReading | undefined): string | undefined
   if (waiting > 0) {
     return `probing ${waiting} host${waiting === 1 ? "" : "s"}…${slice}`;
   }
-  const up = reading.rows.filter((row) => row.state !== "down").length;
-  return `${up} of ${reading.rows.length} up${slice}`;
+  // `error` is not up: the machine answered, but no work can land on it. It
+  // gets its own count rather than being folded into either side, because
+  // "down" sends a reader to the network and "up" would send them nowhere.
+  const errored = reading.rows.filter((row) => row.state === "error").length;
+  const up = reading.rows.filter(
+    (row) => row.state !== "down" && row.state !== "error",
+  ).length;
+  const lockNote =
+    errored === 0
+      ? ""
+      : ` · ${errored} lock${errored === 1 ? "" : "s"} cannot be taken`;
+  return `${up} of ${reading.rows.length} up${lockNote}${slice}`;
 }
 
 /**

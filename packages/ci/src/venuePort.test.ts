@@ -153,7 +153,9 @@ describe("probeVenues", () => {
     // The rename `odu ci hosts` has always made, carried into the port rather
     // repeated at each face — three faces choosing three words for one state is
     // how a vocabulary stops being shared. Nothing is lost by the shorter
-    // label: `error` on the same row is where the reason lives.
+    // label: the row's own `error` field is where the reason lives. (`error`
+    // as a STATE is the other fact — the venue answered and its lock cannot be
+    // taken — and it is not this rename.)
     hosts({ "x86_64-linux": "nope.invalid" });
     const outcome = await probeVenues({ platforms: [], caller: { hostsFile: null, principal: LOCAL_OWNER } });
     if (!outcome.ok) throw new Error(outcome.message);

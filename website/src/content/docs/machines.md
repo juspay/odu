@@ -59,6 +59,19 @@ odu ci release x86_64-linux
 - A lease belongs to the checkout and outlives the shell that took it, so release it when you are finished.
 - `lease` reports `held`, `already` or `waiting`.
 
+Each row's `STATE` says what the machine can take right now:
+
+| State | What it means |
+| --- | --- |
+| `free` | A run can take its lock. |
+| `busy` | Another run holds the lock. A waiting run takes it when it frees. |
+| `error` | The machine answered and its lock cannot be taken. Nothing holds it, so waiting will not free it. |
+| `down` | The machine did not answer. `HELD BY` carries the reason. |
+| `local` | A localhost lane, which takes no remote lock. |
+| `probing` | The service has dialled the machine and is waiting for an answer. |
+
+An `error` row's `HELD BY` carries the reason. Fix the lock file or its directory on that machine, then probe again.
+
 ## Which hosts file a run reads
 
 | Caller | Hosts file the service uses |

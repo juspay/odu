@@ -289,7 +289,10 @@ function foldCatalog(state: Accumulated, catalog: string, limit: number): void {
  *
  *   - `odu_lane_reachable{host,platform}` is 1 when ANY slot of that host on
  *     that platform is in a state other than `down`. A host is reachable if odu
- *     can reach it at all; `busy` is reachable, and so is `local`.
+ *     can reach it at all; `busy` is reachable, and so is `local` — and so is
+ *     `error`, where the machine answered and only its lock is unusable.
+ *     Unreachable is the absence of an answer, not the absence of usable
+ *     capacity.
  *   - `odu_lane_held{host}` is 1 when ANY slot of that host has a holder. A
  *     hold is what blocks other work from landing, and one held slot is enough
  *     for an operator to want to know who has it.

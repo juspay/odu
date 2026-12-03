@@ -63,6 +63,26 @@ describe("an unreachable machine's row", () => {
     expect(venueNote(machine({ state: "busy" }))).toBeNull();
     expect(venueNote(machine({ state: "local" }))).toBeNull();
   });
+
+  it("carries why a lock cannot be taken, for a machine that did answer", () => {
+    expect(
+      venueNote(
+        machine({
+          state: "error",
+          error:
+            "cannot take venue lock /home/ci/.cache/odu/venue.lease: Permission denied",
+        }),
+      ),
+    ).toBe(
+      "cannot take venue lock /home/ci/.cache/odu/venue.lease: Permission denied",
+    );
+  });
+
+  it("still says something when an error row carries no sentence", () => {
+    expect(venueNote(machine({ state: "error" }))).toContain(
+      "cannot be taken",
+    );
+  });
 });
 
 describe("the hosts file in the toolbar", () => {
@@ -96,6 +116,26 @@ describe("the fleet line", () => {
     });
     // Busy is a machine doing exactly what it is for.
     expect(line).toBe("2 of 3 up");
+  });
+
+  it("counts an unopenable lock apart from up, because it cannot take work", () => {
+    const line = fleetLine({
+      at: NOW,
+      platforms: [],
+      source: null,
+      warnings: [],
+      rows: [
+        machine({ host: "a" }),
+        machine({ host: "b", state: "busy" }),
+        machine({
+          host: "c",
+          state: "error",
+          error:
+            "cannot take venue lock /home/ci/.cache/odu/venue.lease: Permission denied",
+        }),
+      ],
+    });
+    expect(line).toBe("2 of 3 up · 1 lock cannot be taken");
   });
 
   it("says what a probe is still waiting on, and how many", () => {
