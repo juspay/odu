@@ -265,7 +265,69 @@ describe("acquireFromPool", () => {
         claim,
         rotateBy: 0,
       }),
-    ).rejects.toThrow(/no reachable host/);
+    ).rejects.toThrow(/no usable host/);
+  });
+
+  it("fails at once when no host is busy and one cannot take its lock, naming the reason", async () => {
+    const sleep = jest.fn(async () => {});
+    const claim = jest.fn(
+      async (): Promise<ClaimResult> => ({
+        kind: "error",
+        error:
+          "cannot take venue lock /home/ci/.cache/odu/venue.lease: Permission denied",
+      }),
+    );
+    await expect(
+      acquireFromPool({
+        platform: "x86_64-linux",
+        pool: ["ci-1"],
+        identity: id,
+        noWait: false,
+        source: null,
+        claim,
+        sleep,
+        rotateBy: 0,
+      }),
+    ).rejects.toThrow(
+      /no usable host in x86_64-linux pool \(ci-1: cannot take venue lock .*Permission denied\)/,
+    );
+    // Nobody holds it, so waiting would never end.
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it("waits on a busy host and names the unopenable one, with its reason, once", async () => {
+    const lines: string[] = [];
+    let pass = 0;
+    const claim = jest.fn(async (host: string): Promise<ClaimResult> => {
+      if (host === "ci-1") {
+        pass += 1;
+        return pass === 1 ? { kind: "busy", heldBy: null } : held(host);
+      }
+      return {
+        kind: "error",
+        error:
+          "cannot take venue lock /home/ci/.cache/odu/venue.lease: Permission denied",
+      };
+    });
+    const sleep = jest.fn(async () => {});
+    const r = await acquireFromPool({
+      platform: "x86_64-linux",
+      pool: ["ci-1", "ci-2"],
+      identity: id,
+      noWait: false,
+      source: null,
+      claim,
+      sleep,
+      onLine: (m) => lines.push(m),
+      rotateBy: 0,
+    });
+    expect(r.host).toBe("ci-1");
+    expect(sleep).toHaveBeenCalledTimes(1);
+    expect(lines[0]).toMatch(/waiting — ci-1/);
+    expect(lines[0]).toContain("ci-2: cannot take venue lock");
+    expect(lines[0]).toContain("Permission denied");
+    // Said on the first line only: the reason cannot change while waiting.
+    expect(lines.filter((l) => l.includes("Permission denied"))).toHaveLength(1);
   });
 
   it("empty pool is a loud error", async () => {
@@ -368,6 +430,35 @@ describe("leaseBurstSlots", () => {
 
     expect(leases.map(({ host }) => host)).toEqual(["ci-good"]);
     expect(release).not.toHaveBeenCalled();
+  });
+
+  it("says why an unopenable slot was skipped, once", async () => {
+    const lines: string[] = [];
+    const leases = await leaseBurstSlots({
+      platform: "x86_64-linux",
+      pool: ["ci-free", "ci-locked"],
+      identity: id,
+      limit: 2,
+      onLine: (line) => lines.push(line),
+      claim: async (host) => {
+        if (host === "ci-locked") {
+          return {
+            kind: "error" as const,
+            error:
+              "cannot take venue lock /home/ci/.cache/odu/venue.lease: Permission denied",
+          };
+        }
+        return {
+          kind: "held" as const,
+          lease: { host, release: jest.fn() },
+        };
+      },
+    });
+
+    expect(leases.map(({ host }) => host)).toEqual(["ci-free"]);
+    expect(lines).toContain(
+      "x86_64-linux: skipped burst slot ci-locked#1: cannot take venue lock /home/ci/.cache/odu/venue.lease: Permission denied",
+    );
   });
 });
 
@@ -494,7 +585,7 @@ describe("leaseLanes", () => {
         noWait: true,
         claim,
       }),
-    ).rejects.toThrow(/no reachable host/);
+    ).rejects.toThrow(/no usable host/);
     expect(releaseDarwin).toHaveBeenCalled();
   });
 

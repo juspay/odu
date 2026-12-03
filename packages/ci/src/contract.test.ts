@@ -65,6 +65,15 @@ const LEDGER: ContractLedger = {
   // refusing a clone that is not already on the commit — the answer a caller
   // gets without the field, never a run against the wrong one.
   "2.7": "3cf445349a1994c0",
+  // 2.8 — `venue_probe`'s row `state` gained `error`: a machine that answered
+  // and whose venue lock cannot be taken (an unopenable lock file, a failed
+  // holder write). `busy` will free itself; `error` is held by nobody and will
+  // not, so it is the state a caller must not wait behind. One more literal in
+  // an output union; MINOR. The cost is decoding: a 2.7 reader decodes five
+  // literals, so one `error` row fails the whole answer to decode even though
+  // admission compares majors only. A 2.8 reader on a 2.7 daemon never sees
+  // the value. Same shape as `probing` in 2.6.
+  "2.8": "1622fab2fb9d5ef0",
 };
 
 describe("the ci row's contract", () => {

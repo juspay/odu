@@ -218,8 +218,19 @@ export const HOST_CONTRACT_VERSION = "2.5";
  *      moved — the answer a caller gets without the field at all, and the
  *      reason this needs no `*_SINCE` constant: the skew shows up as the
  *      refusal it always was, not as a run against the wrong commit.
+ * 2.8: `venue_probe`'s row `state` gained `error` — a machine that ANSWERED
+ *      and whose venue lock cannot be taken (an unopenable lock file, a failed
+ *      holder write). `busy` will free itself; `error` is held by nobody and
+ *      will not, so it is the state a caller must not wait behind. MINOR: the
+ *      union only grows. The skew costs decoding, not an excess property: a
+ *      2.7 reader decodes `VenueRowSchema` against five literals, so ONE
+ *      `error` row makes the whole `venue_probe` answer fail to decode, while
+ *      admission (which compares majors) lets the call through. A 2.7 reader
+ *      on a 2.8 daemon therefore reads the fleet only while every machine can
+ *      take its lock; a 2.8 reader on a 2.7 daemon never sees the value. The
+ *      same answer as `probing` in 2.6: update the reader.
  */
-export const CI_CONTRACT_VERSION = "2.7";
+export const CI_CONTRACT_VERSION = "2.8";
 
 /**
  * THE RUNS' VERSION THAT INTRODUCED `log_read`'s `stream`, named because one
@@ -1782,10 +1793,13 @@ export const VenueRowSchema = Schema.Struct({
    *  localhost lane, which takes no remote lock at all. `probing` is a host
    *  that has been DIALLED and has not answered yet: the kept reading is
    *  republished as the probe runs, so the fleet is on screen while an
-   *  unreachable box burns its ssh timeout rather than after it. */
-  state: Schema.Literals(["probing", "free", "busy", "local", "down"]),
+   *  unreachable box burns its ssh timeout rather than after it. `error` is a
+   *  venue that ANSWERED and whose lock cannot be taken — an unopenable lock
+   *  file or a failed holder write. Nobody holds that lock, so it will not
+   *  free itself the way a `busy` one will. */
+  state: Schema.Literals(["probing", "free", "busy", "local", "down", "error"]),
   heldBy: Schema.NullOr(VenueHolderSchema),
-  /** Why the probe failed, for a `down` row. Null otherwise. */
+  /** Why the probe failed, for a `down` or `error` row. Null otherwise. */
   error: Schema.NullOr(Schema.String),
 });
 export type VenueRow = typeof VenueRowSchema.Type;

@@ -103,6 +103,7 @@ const VENUE_HUE: Record<VenueRow["state"], "green" | "amber" | "grey" | "red"> =
   local: "green",
   busy: "amber",
   down: "red",
+  error: "red",
 };
 
 /**

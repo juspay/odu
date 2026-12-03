@@ -59,7 +59,10 @@ function rowFacts(platform: string, probe: ProbeResult): VenueRowFacts {
             run: probe.heldBy.run,
             sinceMs: probe.heldBy.sinceMs,
           },
-    error: probe.state === "unreachable" ? probe.error : null,
+    error:
+      probe.state === "unreachable" || probe.state === "error"
+        ? probe.error
+        : null,
   };
 }
 
