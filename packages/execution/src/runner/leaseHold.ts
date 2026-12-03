@@ -149,15 +149,21 @@ export interface FlockExit {
   stderr: string;
 }
 
-/** What a flock(1) exit means. ONE function decides, for probe and claim. */
-export type FlockVerdict = "free" | "held" | "error";
+/** What a flock(1) exit means. ONE function decides, for probe and claim.
+ *
+ *  `taken` is exit 0: flock took the lock, and the command it ran ended. A
+ *  probe's command is `true`, so a taken probe means the lock is free; a
+ *  claim's command holds the lock, so a taken claim means the hold ended
+ *  before READY. The verdict names the EXIT, not one caller's reading of it —
+ *  naming it `free` made the claim read a taken exit as a contradiction. */
+export type FlockVerdict = "taken" | "held" | "error";
 
 export function classifyFlockExit(exit: {
   status: number | null;
   signal: string | null;
 }): FlockVerdict {
   if (exit.signal !== null) return "error";
-  if (exit.status === 0) return "free";
+  if (exit.status === 0) return "taken";
   return exit.status === FLOCK_HELD_STATUS ? "held" : "error";
 }
 
@@ -245,7 +251,7 @@ export function probeLocal(
     stderr: r.stderr ?? "",
   };
   switch (classifyFlockExit(exit)) {
-    case "free":
+    case "taken":
       return { state: "free", heldBy: null };
     case "held":
       return { state: "busy", heldBy: readHolderFile(lockPath) };
@@ -436,7 +442,7 @@ export async function claimLocal(
     switch (classifyFlockExit(settle.exit)) {
       case "held":
         return { status: "busy", heldBy: readHolderFile(lockPath) };
-      case "free":
+      case "taken":
         return {
           status: "error",
           error: "flock hold exited before READY",

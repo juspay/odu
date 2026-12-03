@@ -275,25 +275,31 @@ export type LaneAgentClient = LaneClient;
 
 /** The slot and base override a lease RPC carries.
  *
- *  `lockPath` is `Schema.optionalKey` on both lease inputs (PLAN #17), which
- *  REJECTS a present-but-undefined key — zod's `.optional()` tolerated it. A
- *  caller with no override must therefore OMIT the key, not spell it
- *  `undefined`: "use the agent default" is an absent key. The base is this
- *  coordinator's own `ODU_LEASE_LOCK` or a call-site override, when either is
- *  set; otherwise the AGENT chooses the file, which is where the default
- *  (`~/.cache/odu/venue.lease`) and the slot suffix live.
- *  `tests/evidence/venue-pools-demo.sh` relies on that: it sets only the
- *  agent-side lock and the coordinator must not send a path of its own. */
+ *  `slot` is ALWAYS sent (`opts.slot?.slot ?? 0`): it is a required key on
+ *  both lease inputs, because an absent slot and slot 0 must not mean the same
+ *  thing to the agent — a caller that forgot it would silently take slot 0's
+ *  lock on a multi-slot machine.
+ *
+ *  `lockPath` is `Schema.optionalKey`, which REJECTS a present-but-undefined
+ *  key — zod's `.optional()` tolerated it. A caller with no override must
+ *  therefore OMIT the key, not spell it `undefined`: "use the agent default"
+ *  is an absent key. The base is this coordinator's own `ODU_LEASE_LOCK` or a
+ *  call-site override, when either is set; otherwise the AGENT chooses the
+ *  file, which is where the default (`~/.cache/odu/venue.lease`) and the slot
+ *  suffix live. `tests/evidence/venue-pools-demo.sh` exports `ODU_LEASE_LOCK`
+ *  in the shell that starts odu, so that demo's private lock is sent by THIS
+ *  coordinator as the override; the agent's own `ODU_LEASE_LOCK` applies when
+ *  the coordinator sets none. */
 function venueKey(opts: {
   slot?: HostSlot;
   lockPath?: string;
-}): { slot?: number; lockPath?: string } {
+}): { slot: number; lockPath?: string } {
   const fromEnv = process.env.ODU_LEASE_LOCK;
   const override =
     opts.lockPath ??
     (fromEnv !== undefined && fromEnv !== "" ? fromEnv : undefined);
   return {
-    ...(opts.slot === undefined ? {} : { slot: opts.slot.slot }),
+    slot: opts.slot?.slot ?? 0,
     ...(override === undefined ? {} : { lockPath: override }),
   };
 }
@@ -810,11 +816,22 @@ function unusableError(
 function busyError(
   platform: string,
   busy: { host: string; heldBy: HolderInfo | null }[],
+  unusable: UnusableHost[],
   nowMs: number,
 ): Error {
+  const suffix = " (pass without --no-wait to wait in line)";
+  // With a host that cannot take its lock in the pool, "every host is busy"
+  // is false, and it is the same misreport this change removes from the
+  // waiting path — --no-wait must not get its own copy of it.
+  if (unusable.length > 0) {
+    return new Error(
+      `odu: no usable host for ${platform} — ` +
+        `busy: ${formatBusyDesc(busy, nowMs)}; ` +
+        `${describeUnusable(unusable)}${suffix}`,
+    );
+  }
   return new Error(
-    `odu: every host for ${platform} is busy — ${formatBusyDesc(busy, nowMs)}` +
-      " (pass without --no-wait to wait in line)",
+    `odu: every host for ${platform} is busy — ${formatBusyDesc(busy, nowMs)}${suffix}`,
   );
 }
 
@@ -963,7 +980,7 @@ export async function acquireFromPool(
     }
 
     if (noWait) {
-      throw busyError(platform, scan.busy, now());
+      throw busyError(platform, scan.busy, scan.unusable, now());
     }
 
     onLine?.(
@@ -1374,7 +1391,7 @@ export async function leaseLanes(opts: LeaseLanesOpts): Promise<LeasedLanes> {
     releaseAll(leases);
 
     if (opts.noWait) {
-      throw busyError(blocked.platform, blocked.busy, now());
+      throw busyError(blocked.platform, blocked.busy, blocked.unusable, now());
     }
 
     const note = waitLineNote(

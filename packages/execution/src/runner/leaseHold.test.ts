@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   rmSync,
+  symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -71,13 +72,13 @@ describe("classifyFlockExit", () => {
     expect([0, 1, 2, 126, 127, 128]).not.toContain(FLOCK_HELD_STATUS);
   });
 
-  it("reads 0 as free, the named status as held, everything else as error", () => {
+  it("reads 0 as taken, the named status as held, everything else as error", () => {
     const cases: Array<{
       status: number | null;
       signal: string | null;
       verdict: FlockVerdict;
     }> = [
-      { status: 0, signal: null, verdict: "free" },
+      { status: 0, signal: null, verdict: "taken" },
       { status: FLOCK_HELD_STATUS, signal: null, verdict: "held" },
       { status: 66, signal: null, verdict: "error" },
       { status: 73, signal: null, verdict: "error" },
@@ -353,6 +354,18 @@ describe.skipIf(!flockAvailable)("a venue lock that cannot be taken", () => {
     return dir;
   }
 
+  /** A lock path flock itself must open and cannot: a symlink into a directory
+   *  that does not exist. The symlink's OWN directory does, so the agent's
+   *  directory pre-check passes and the failure is flock's — `open` follows
+   *  the link, gets ENOENT, and exits 66 with its own sentence. This is the
+   *  staging that reaches the classifier under every uid. */
+  function danglingLock(): string {
+    const dir = scratch();
+    const lock = join(dir, "odu.lease");
+    symlinkSync(join(dir, "gone", "target"), lock);
+    return lock;
+  }
+
   const identity = { holder: "t@h", run: null };
   const hold = { maxHoldMs: 0, deadManMs: 60_000 };
   const isRoot = process.getuid?.() === 0;
@@ -397,6 +410,27 @@ describe.skipIf(!flockAvailable)("a venue lock that cannot be taken", () => {
     if (claim.status !== "error") return;
     expect(claim.error).toContain(lock);
     expect(claim.error).toContain("EEXIST");
+  });
+
+  it("probe: a lock file flock cannot open is an error, with flock's own reason", () => {
+    const lock = danglingLock();
+
+    const probe = probeLocal(lock);
+    expect(probe.state).toBe("error");
+    if (probe.state !== "error") return;
+    expect(probe.error).toContain(lock);
+    expect(probe.error).toContain("No such file or directory");
+  });
+
+  it("claim: a lock file flock cannot open is an error, with flock's own reason", async () => {
+    const lock = danglingLock();
+
+    const claim = await claimLocal(lock, identity, hold);
+    if (claim.status === "held") claim.hold.release();
+    expect(claim.status).toBe("error");
+    if (claim.status !== "error") return;
+    expect(claim.error).toContain(lock);
+    expect(claim.error).toContain("No such file or directory");
   });
 
   // The lock itself is free here. What fails is the command flock(1) runs once

@@ -98,8 +98,10 @@ const LeaseClaimInputSchema = Schema.Struct({
   run: Schema.NullOr(Schema.String),
   /** Capacity slot on the agent. The AGENT turns it into a file, so the
    *  naming rule lives in one place (`slotLockPath`) rather than being
-   *  recomputed by every caller. Absent means slot 0. */
-  slot: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+   *  recomputed by every caller. REQUIRED: an absent slot and slot 0 must not
+   *  decode to the same thing, or a caller that forgot the key silently takes
+   *  slot 0's lock on a multi-slot machine. */
+  slot: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   /** Override of the lock's BASE path on the agent host; the agent appends the
    *  slot suffix. Omit → the agent's own `ODU_LEASE_LOCK`, then
    *  `~/.cache/odu/venue.lease`. `optionalKey`, so a caller with no override
@@ -120,7 +122,7 @@ export const LeaseClaimOutputSchema = Schema.Union([
 export type LeaseClaimOutput = typeof LeaseClaimOutputSchema.Type;
 
 const LeaseProbeInputSchema = Schema.Struct({
-  slot: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  slot: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   /** Base path override; see {@link LeaseClaimInputSchema}. */
   lockPath: Schema.optionalKey(Schema.String),
 });

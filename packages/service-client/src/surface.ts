@@ -225,10 +225,12 @@ export const HOST_CONTRACT_VERSION = "2.5";
  *      union only grows. The skew costs decoding, not an excess property: a
  *      2.7 reader decodes `VenueRowSchema` against five literals, so ONE
  *      `error` row makes the whole `venue_probe` answer fail to decode, while
- *      admission (which compares majors) lets the call through. A 2.7 reader
- *      on a 2.8 daemon therefore reads the fleet only while every machine can
- *      take its lock; a 2.8 reader on a 2.7 daemon never sees the value. The
- *      same answer as `probing` in 2.6: update the reader.
+ *      admission (which compares majors) lets the call through. That decode
+ *      failure is pinned by "a 2.7 reader's five literals refuse an error
+ *      row" in `packages/ci/src/contract.test.ts`. A reader on a 2.8 daemon
+ *      therefore reads the fleet only while every machine can take its lock;
+ *      a 2.8 reader on a 2.7 daemon never sees the value. The same answer as
+ *      `probing` in 2.6: update the reader.
  */
 export const CI_CONTRACT_VERSION = "2.8";
 

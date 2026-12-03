@@ -213,6 +213,35 @@ describe("acquireFromPool", () => {
     ).rejects.toThrow(/every host for aarch64-darwin is busy/);
   });
 
+  it("--no-wait names the unopenable host instead of calling the pool all-busy", async () => {
+    const claim = jest.fn(async (host: string): Promise<ClaimResult> =>
+      host === "ci-1"
+        ? { kind: "busy", heldBy: null }
+        : {
+            kind: "error",
+            error:
+              "cannot take venue lock /home/ci/.cache/odu/venue.lease: Permission denied",
+          },
+    );
+    const failure = await acquireFromPool({
+      platform: "x86_64-linux",
+      pool: ["ci-1", "ci-2"],
+      identity: id,
+      noWait: true,
+      source: null,
+      claim,
+      rotateBy: 0,
+    }).catch((e: Error) => e);
+    expect(failure).toBeInstanceOf(Error);
+    const message = (failure as Error).message;
+    // "every host is busy" is false here, and it is the same misreport the
+    // waiting path no longer makes.
+    expect(message).not.toContain("every host");
+    expect(message).toContain("ci-1 (busy)");
+    expect(message).toContain("ci-2: cannot take venue lock");
+    expect(message).toContain("Permission denied");
+  });
+
   it("waits and retries when a host frees (no --no-wait)", async () => {
     let attempt = 0;
     const claim = jest.fn(async (host: string): Promise<ClaimResult> => {

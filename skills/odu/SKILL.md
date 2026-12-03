@@ -791,6 +791,13 @@ defaulted to `localhost`. `hostPins` (`"P=ADDR"`) pins one box for one run;
 `venue_probe` shows the inventory from any face; `odu ci hosts [platform…]` is its
 terminal spelling.
 
+Each row's `state` is one of `free`, `busy`, `local`, `down`, `probing` or
+`error`. `busy` frees itself, so a run can wait for it. `error` does not: the
+machine answered and its lock cannot be taken, so read the row's `error`
+sentence and fix the lock file or its directory on that machine before
+retrying. `down` means the machine did not answer, and `probing` means the
+probe is still dialling it.
+
 **`$ODU_HOSTS` belongs to the caller, and travels with the request.** The
 service is a per-user singleton, so the process that starts your coordinator is
 not the one a person typed into. Every verb that resolves a host inventory —
