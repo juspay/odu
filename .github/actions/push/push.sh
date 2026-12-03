@@ -43,8 +43,8 @@
 # `odu` is built from `$repo_root#odu`, where the repo root is derived from this
 # script's own path — `action_path/../../..`. A repository that pins the action
 # to a commit therefore pushes with that commit's odu, and odu's own workflow
-# (`uses: ./.github/actions/push`) pushes with the odu it just built. There is
-# no release to download and no version to drift.
+# (`uses: $/.github/actions/push`) pushes with the odu of the commit it runs
+# from. There is no release to download and no version to drift.
 #
 # THAT BUILD IS ODU'S OWN FLAKE AND NOTHING ELSE — `--accept-flake-config`, so
 # odu's `nixConfig` (which names odu's cache) applies on a Nix that trusts it,
