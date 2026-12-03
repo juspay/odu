@@ -18,3 +18,4 @@ Find the symptom, then the next step. Each next step links to the page that expl
 | CI passed but GitHub is waiting | Check what the run still owes GitHub (`odu ci status`), and the service's `gh` credentials. |
 | A node is red but its recipe passed | Its push failed. See [When a push fails](/docs/daily-workflow/#when-a-push-fails). |
 | A run says `no usable host` and a machine shows `error` | The machine answered and its lock cannot be taken, so waiting will not free it. Fix its lock file or directory, then run `odu ci hosts`. See [See and hold the machines](/docs/machines/#see-and-hold-the-machines). |
+| A NAR download stops at the same byte count on two machines | It is the edge in front of the store's public URL, not the store. A purge clears it until the next slow reader. Add the rule in [Let NARs bypass the edge](/docs/cache/s3/#let-nars-bypass-the-edge). |
