@@ -1099,6 +1099,43 @@ describe("s3 object store: a service that is failing", () => {
     }
   });
 
+  it("reports no status for an answer cut after its headers", async () => {
+    const slow: { what: string; ms: number; limitMs: number; status: number | null }[] = [];
+    // A COPY WHOSE HEADERS ARRIVE 200 AND WHOSE BODY NEVER ENDS: the limit cuts
+    // the answer, so the store never answered it — the trial must not count it
+    // as an answer that came late.
+    const fake = memoryS3(({ op, signal }) => {
+      if (op !== "UploadPartCopy") return null;
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("<CopyPartResult>"));
+            const stop = () => controller.error(signal?.reason);
+            if (signal?.aborted === true) stop();
+            else signal?.addEventListener("abort", stop, { once: true });
+          },
+        }),
+        { status: 200, headers: { etag: '"cut"' } },
+      );
+    });
+    // PAST THE LOOP'S BUDGET, so the one cut try is all there is.
+    const jump = setTimeout(() => setSystemTime(new Date(Date.now() + 300_000)), 100);
+    try {
+      let caught: unknown;
+      await s3ObjectStore({ target, send: fake.send, answerLimitMs: 300, onSlow: (one) => slow.push(one) })
+        .copy?.("main/nar/.tmp-x", "main/nar/a", { facts: copied })
+        .catch((err: unknown) => {
+          caught = err;
+        });
+      expect(caught).toBeInstanceOf(StoreUnavailable);
+      expect(slow).toHaveLength(1);
+      expect(slow[0]).toMatchObject({ what: "UploadPartCopy main/nar/a", limitMs: 1500, status: null });
+    } finally {
+      clearTimeout(jump);
+      setSystemTime();
+    }
+  });
+
   it("reports a try cut at its limit with no status", async () => {
     const slow: { what: string; ms: number; limitMs: number; status: number | null }[] = [];
     const fake = memoryS3(({ op, signal }) => (op === "GET" ? silent(signal) : null));

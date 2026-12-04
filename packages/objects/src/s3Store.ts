@@ -428,8 +428,10 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
     let callerAborted = false;
     try {
       const response = await s3Fetch(target, method, key, { ...request, signal: limit.signal }, send);
-      status = response.status;
       const text = await response.text();
+      // THE STATUS IS THE ANSWER'S ONLY ONCE THE WHOLE SMALL ANSWER IS IN: one
+      // cut after its headers did not answer, and must report null.
+      status = response.status;
       if (!UNAVAILABLE.has(response.status)) {
         return { status: response.status, ok: response.ok, headers: response.headers, text };
       }
@@ -493,8 +495,11 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
         () => {},
       );
       const response = await Promise.race([pending, outOfTime.promise]);
-      status = response.status;
-      if (!UNAVAILABLE.has(response.status)) return response;
+      if (!UNAVAILABLE.has(response.status)) {
+        // A READABLE ANSWER IS COMPLETE AT ITS HEADERS.
+        status = response.status;
+        return response;
+      }
       // AN UNAVAILABLE ANSWER'S DOCUMENT IS READ INSIDE THE SAME LIMIT, and
       // cancelled if the limit cuts it.
       const text = await Promise.race([
@@ -511,6 +516,9 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
         })(),
         outOfTime.promise,
       ]);
+      // THE DOCUMENT WAS READ WHOLE, so the status is the answer's; a cut one
+      // threw above and left it null.
+      status = response.status;
       return pressedBy(what, response.status, text);
     } catch (err) {
       gaveUp = true;
