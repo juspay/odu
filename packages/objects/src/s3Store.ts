@@ -177,6 +177,12 @@ interface Pressed {
 const isPressed = (outcome: unknown): outcome is Pressed =>
   typeof outcome === "object" && outcome !== null && "pressed" in outcome;
 
+/** WHAT A TRY ANSWERS when the service did not judge the request: the shape
+ *  {@link underPressure} reads, carrying the service's own words. */
+const pressedBy = (what: string, status: number, body: string): Pressed => ({
+  pressed: { what, said: `${status} ${said(body)}`.trimEnd() },
+});
+
 /**
  * RUN `attempt` UNTIL THE SERVICE HAS JUDGED THE REQUEST, then answer what it
  * answered; after {@link S3_PRESSURE_TRIES} of them, or once the loop's
@@ -403,7 +409,7 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
       if (!UNAVAILABLE.has(response.status)) {
         return { status: response.status, ok: response.ok, headers: response.headers, text };
       }
-      return { pressed: { what, said: `${response.status} ${said(text)}`.trimEnd() } };
+      return pressedBy(what, response.status, text);
     } catch (err) {
       if (request.signal?.aborted === true) throw err;
       return { pressed: { what, said: silence(err, began), cause: err } };
@@ -420,13 +426,14 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
    * abortable wait that this attempt races against — never the signal the
    * request is sent with.
    *
-   * THE BODY IS THE READER'S: the timer stops at the headers of an answer that
-   * will be read, and nothing limits what the reader then takes. A request the
-   * limit gave up on does not linger: it is sent with the read's signal, which
-   * `get` and `windowed` abort when the read ends in an error, and an answer
-   * that arrives after the attempt gave up has its body cancelled. An answer
-   * in {@link UNAVAILABLE} has its error document read inside the same limit,
-   * and that document is cancelled if the limit cuts it.
+   * THE BODY IS THE READER'S: the timer stops when a readable answer is handed
+   * on, at its headers, and nothing limits what the reader then takes. A
+   * request the limit gave up on does not linger: it is sent with the read's
+   * signal, which `get` and `windowed` abort when the read ends in an error,
+   * and an answer that arrives after the attempt gave up has its body
+   * cancelled. An answer in {@link UNAVAILABLE} has its error document read
+   * inside the same limit, and that document is cancelled if the limit cuts
+   * it.
    */
   async function attemptOpen(
     what: string,
@@ -440,12 +447,10 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
       () => limit.abort(new DOMException("The operation timed out.", "TimeoutError")),
       limitFor(0),
     );
-    const giveUp = () => outOfTime.reject(limit.signal.reason);
-    if (limit.signal.aborted) giveUp();
-    else limit.signal.addEventListener("abort", giveUp, { once: true });
+    limit.signal.addEventListener("abort", () => outOfTime.reject(limit.signal.reason), { once: true });
     let gaveUp = false;
     // A MUTABLE HOLDER, because the assignment happens in the reading closure.
-    const document: { reader: ReadableStreamDefaultReader<Uint8Array> | null } = { reader: null };
+    const errorDocument: { reader: ReadableStreamDefaultReader<Uint8Array> | null } = { reader: null };
     try {
       // THE READ'S OWN SIGNAL, unchanged — and sent INSIDE the try, so a
       // throw here leaves no timer armed.
@@ -457,37 +462,34 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
         () => {},
       );
       const response = await Promise.race([pending, outOfTime.promise]);
-      if (!UNAVAILABLE.has(response.status)) {
-        // THE BODY IS THE READER'S: the limit stops at the headers of an
-        // answer that will be read.
-        clearTimeout(timer);
-        return response;
-      }
+      if (!UNAVAILABLE.has(response.status)) return response;
       // AN UNAVAILABLE ANSWER'S DOCUMENT IS READ INSIDE THE SAME LIMIT, and
       // cancelled if the limit cuts it.
       const text = await Promise.race([
         (async () => {
           if (response.body === null) return "";
-          document.reader = response.body.getReader();
+          errorDocument.reader = response.body.getReader();
           const decoder = new TextDecoder();
           let read = "";
           for (;;) {
-            const next = await document.reader.read();
+            const next = await errorDocument.reader.read();
             if (next.done) return read + decoder.decode();
             read += decoder.decode(next.value, { stream: true });
           }
         })(),
         outOfTime.promise,
       ]);
-      clearTimeout(timer);
-      return { pressed: { what, said: `${response.status} ${said(text)}`.trimEnd() } };
+      return pressedBy(what, response.status, text);
     } catch (err) {
       gaveUp = true;
-      clearTimeout(timer);
       // THE DOCUMENT THE LIMIT CUT IS CANCELLED, never left for the collector.
-      await document.reader?.cancel(limit.signal.reason).catch(() => {});
+      await errorDocument.reader?.cancel(limit.signal.reason).catch(() => {});
       if (request.signal?.aborted === true) throw err;
       return { pressed: { what, said: silence(err, began), cause: err } };
+    } finally {
+      // THE LIMIT STOPS ON EVERY EXIT: at the return of a readable answer, and
+      // after an unavailable answer's document was read or cut.
+      clearTimeout(timer);
     }
   }
 
@@ -624,7 +626,7 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
         }
         if (refused.length === 0) return null;
         pending = refused.map((one) => one.key);
-        return { pressed: { what, said: `${answer.status} ${said(answer.text)}`.trimEnd() } };
+        return pressedBy(what, answer.status, answer.text);
       },
       options.onPressure,
     );
@@ -1217,18 +1219,15 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
       const control = new AbortController();
       const firstTo = Math.min(start + READ_WINDOW, range === undefined ? Infinity : range.end + 1) - 1;
       const what = `GET ${key}`;
-      let first: Response;
-      try {
-        first = await open(what, safeKey(key), {
-          headers: { range: `bytes=${start}-${firstTo}` },
-          signal: control.signal,
-        });
-      } catch (err) {
+      const first = await open(what, safeKey(key), {
+        headers: { range: `bytes=${start}-${firstTo}` },
+        signal: control.signal,
+      }).catch((err: unknown) => {
         // THE READ ENDED IN AN ERROR, so the request given up on is aborted:
         // its answer must not arrive into a body nobody will read.
         control.abort(err);
         throw err;
-      }
+      });
       if (first.status === 404) {
         await first.body?.cancel().catch(() => {});
         return null;
