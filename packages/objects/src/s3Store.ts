@@ -51,6 +51,13 @@ export interface S3ObjectStoreOptions {
    *  before its pause — a store that is struggling, not one the loop has
    *  given up on. `tries` is how many have been made so far. */
   onPressure?: (pressed: { what: string; said: string; tries: number }) => void;
+  /** Called when ONE TRY took at least a sixth of `answerLimitMs` (10 s in
+   *  production): `ms` is the time the limit covers — request and whole small
+   *  answer, or for a GET up to its headers plus an unavailable answer's error
+   *  document; `limitMs` is that try's own limit; `status` is what the store
+   *  answered, or `null` when nothing answered. A try the CALLER aborted is
+   *  not reported. */
+  onSlow?: (slow: { what: string; ms: number; limitMs: number; status: number | null }) => void;
 }
 
 /** The metadata names `put` writes and `facts` reads. */
@@ -366,6 +373,16 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
   const limitFor = (share: number): number =>
     answerLimitMs * (1 + 4 * Math.min(1, Math.max(0, share)));
 
+  /** HOW LONG A TRY MUST TAKE to be worth a `slow_call` line: a sixth of the
+   *  base limit — far above any normal answer, and far enough below the limit
+   *  to show one getting close to it. */
+  const SLOW_MS = answerLimitMs / 6;
+
+  /** ONE LINE PER TRY THAT TOOK LONG, with what the store answered. */
+  const reportSlow = (what: string, ms: number, limitMs: number, status: number | null): void => {
+    if (ms >= SLOW_MS) options.onSlow?.({ what, ms, limitMs, status });
+  };
+
   /** The signal one non-GET attempt is given: the caller's and the limit's
    *  together, and the timer always cleared. A request that can be sent again
    *  gets its own limit this way; a GET does not — every window of a read
@@ -395,7 +412,8 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
   /** ONE SIGNED REQUEST, ITS SMALL ANSWER READ, and how it came back. An
    *  answer in {@link UNAVAILABLE} is `Pressed`, and so is a throw — unless
    *  the CALLER aborted (a sibling part failed, or a reader cancelled), which
-   *  is not the store's silence and is rethrown as it is. */
+   *  is not the store's silence and is rethrown as it is. A caller's abort
+   *  reports nothing to {@link S3ObjectStoreOptions.onSlow}. */
   async function attempt(
     what: string,
     method: string,
@@ -404,19 +422,27 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
     share = 0,
   ): Promise<Answer | Pressed> {
     const began = Date.now();
+    const limitMs = limitFor(share);
     const limit = limited(request.signal, share);
+    let status: number | null = null;
+    let callerAborted = false;
     try {
       const response = await s3Fetch(target, method, key, { ...request, signal: limit.signal }, send);
+      status = response.status;
       const text = await response.text();
       if (!UNAVAILABLE.has(response.status)) {
         return { status: response.status, ok: response.ok, headers: response.headers, text };
       }
       return pressedBy(what, response.status, text);
     } catch (err) {
-      if (request.signal?.aborted === true) throw err;
+      if (request.signal?.aborted === true) {
+        callerAborted = true;
+        throw err;
+      }
       return { pressed: { what, said: silence(err, began), cause: err } };
     } finally {
       limit.clear();
+      if (!callerAborted) reportSlow(what, Date.now() - began, limitMs, status);
     }
   }
 
@@ -443,14 +469,17 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
     request: Omit<S3Request, "body">,
   ): Promise<Response | Pressed> {
     const began = Date.now();
+    const limitMs = limitFor(0);
     const limit = new AbortController();
     const outOfTime = Promise.withResolvers<never>();
     const timer = setTimeout(
       () => limit.abort(new DOMException("The operation timed out.", "TimeoutError")),
-      limitFor(0),
+      limitMs,
     );
     limit.signal.addEventListener("abort", () => outOfTime.reject(limit.signal.reason), { once: true });
     let gaveUp = false;
+    let status: number | null = null;
+    let callerAborted = false;
     // A MUTABLE HOLDER, because the assignment happens in the reading closure.
     const errorDocument: { reader: ReadableStreamDefaultReader<Uint8Array> | null } = { reader: null };
     try {
@@ -464,6 +493,7 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
         () => {},
       );
       const response = await Promise.race([pending, outOfTime.promise]);
+      status = response.status;
       if (!UNAVAILABLE.has(response.status)) return response;
       // AN UNAVAILABLE ANSWER'S DOCUMENT IS READ INSIDE THE SAME LIMIT, and
       // cancelled if the limit cuts it.
@@ -486,12 +516,16 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
       gaveUp = true;
       // THE DOCUMENT THE LIMIT CUT IS CANCELLED, never left for the collector.
       await errorDocument.reader?.cancel(limit.signal.reason).catch(() => {});
-      if (request.signal?.aborted === true) throw err;
+      if (request.signal?.aborted === true) {
+        callerAborted = true;
+        throw err;
+      }
       return { pressed: { what, said: silence(err, began), cause: err } };
     } finally {
       // THE LIMIT STOPS ON EVERY EXIT: at the return of a readable answer, and
       // after an unavailable answer's document was read or cut.
       clearTimeout(timer);
+      if (!callerAborted) reportSlow(what, Date.now() - began, limitMs, status);
     }
   }
 
@@ -770,7 +804,10 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
                 : { "x-amz-copy-source-if-match": options.sourceIfMatch }),
             },
           },
-          (end - start + 1) / COPY_PART,
+          // THE COPY'S LIMIT IS BEING MEASURED (the trial): until the log
+          // says what a copy costs, a copy waits its full 300 s — as long as
+          // it did before there was a limit. Every other call keeps its own.
+          1,
         );
         // THE SOURCE IS NOT WHAT IT WAS. Nothing is kept: the upload is
         // aborted below and the caller is told which refusal this is.

@@ -110,9 +110,10 @@ export function objectStores(
       name,
       s3ObjectStore({
         target: declaration.target,
-        // ONE LINE PER TRY THE STORE DID NOT ANSWER, so an operator can see a
-        // store struggling before a push fails — `tries` says it was asked
-        // again, and `said` carries the store's own words.
+        // TWO LINES FOR A STORE THAT IS STRUGGLING: a try that another try
+        // follows (`asked_again`, with the store's words and the tries), and
+        // any one try that took a sixth of the limit (`slow_call`, with how
+        // long and what answered).
         ...(log === undefined
           ? {}
           : {
@@ -122,6 +123,14 @@ export function objectStores(
                   call: pressed.what,
                   said: pressed.said,
                   tries: pressed.tries,
+                }),
+              onSlow: (slow) =>
+                log("cache.store.slow_call", {
+                  store: name,
+                  call: slow.what,
+                  ms: slow.ms,
+                  limitMs: slow.limitMs,
+                  status: slow.status,
                 }),
             }),
       }),

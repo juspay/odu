@@ -950,11 +950,10 @@ describe("s3 object store: a service that is failing", () => {
     expect(pressure[0]?.said.startsWith("nothing answered")).toBe(true);
   });
 
-  it("grows the limit with the work a request carries", async () => {
-    // REAL TIME, on purpose: the limit is the store's own real timer, and a
-    // fake clock would not cut an answer that the store is actually waiting
-    // for. Both waits are under half a second and the store's own default is
-    // scaled down to 100 ms by `answerLimitMs`.
+  it("gives a server-side copy its full limit, whatever its size", async () => {
+    // REAL TIME, on purpose: the limit is the store's own real timer. Both
+    // waits are under half a second and the store's default is scaled down to
+    // 100 ms by `answerLimitMs`.
     const later = (ms: number, signal: AbortSignal | undefined): Promise<Response> => {
       const { promise, resolve, reject } = Promise.withResolvers<Response>();
       const timer = setTimeout(
@@ -969,31 +968,184 @@ describe("s3 object store: a service that is failing", () => {
       else signal?.addEventListener("abort", stop, { once: true });
       return promise;
     };
-    const copyOf = async (size: number) => {
-      const pressure: { what: string; said: string; tries: number }[] = [];
-      const fake = memoryS3(({ op, nth, signal }) =>
-        op === "UploadPartCopy" && nth === 1 ? later(250, signal) : null,
-      );
-      const store = s3ObjectStore({
+    const pressure: { what: string; said: string; tries: number }[] = [];
+    const fake = memoryS3(({ op, nth, signal }) =>
+      op === "UploadPartCopy" && nth === 1 ? later(250, signal) : null,
+    );
+    // 16 MiB IS A SIXTEENTH OF COPY_PART: the old scaling gave it 106 ms. A
+    // copy now waits its full 500 ms (100 × 5) while the trial measures it,
+    // so the same 250 ms is an answer.
+    expect(
+      await s3ObjectStore({
         target,
         send: fake.send,
         answerLimitMs: 100,
         onPressure: (pressed) => pressure.push(pressed),
+      }).copy?.("main/nar/.tmp-x", "main/nar/a", {
+        facts: { size: 16 * 1024 * 1024, sha256: "0".repeat(64) },
+      }),
+    ).toBe("stored");
+    expect(pressure).toEqual([]);
+  });
+
+  it("grows the limit with the work a one-part put carries", async () => {
+    // THE ONE-PART PUT STILL SCALES: a body near `partSize` gets about 500 ms
+    // at this base, and a 1 KiB body gets the base 100 ms.
+    const later = (ms: number, signal: AbortSignal | undefined): Promise<Response> => {
+      const { promise, resolve, reject } = Promise.withResolvers<Response>();
+      const timer = setTimeout(
+        () => resolve(new Response("", { status: 200, headers: { etag: '"put"' } })),
+        ms,
+      );
+      const stop = () => {
+        clearTimeout(timer);
+        reject(signal?.reason);
+      };
+      if (signal?.aborted === true) stop();
+      else signal?.addEventListener("abort", stop, { once: true });
+      return promise;
+    };
+    const putting = async (size: number) => {
+      const pressure: { what: string; said: string; tries: number }[] = [];
+      const bytes = new Uint8Array(size).fill(7);
+      const fake = memoryS3(({ op, nth, signal }) =>
+        op === "PUT" && nth === 1 ? later(250, signal) : null,
+      );
+      const store = s3ObjectStore({
+        target,
+        send: fake.send,
+        partSize: PART,
+        answerLimitMs: 100,
+        onPressure: (pressed) => pressure.push(pressed),
       });
-      const outcome = await store.copy?.("main/nar/.tmp-x", "main/nar/a", {
-        facts: { size, sha256: "0".repeat(64) },
-      });
+      const outcome = await store.put("main/nar/p.nar.zst", new Blob([bytes]), factsOf(bytes));
       return { outcome, pressure };
     };
-    // ONE FULL PART: 100 ms × (1 + 4) = 500 ms, so 250 ms is an answer.
-    const large = await copyOf(1024 ** 3);
-    expect(large.outcome).toBe("stored");
+    // A BODY NEARLY A FULL PART: its limit is nearly 500 ms, so 250 ms lands.
+    const large = await putting(PART - 1);
+    expect(large.outcome.ok).toBe(true);
     expect(large.pressure).toEqual([]);
-    // A SIXTEENTH OF A PART: about 106 ms, so the same 250 ms is a silence.
-    const small = await copyOf(16 * 1024 * 1024);
-    expect(small.outcome).toBe("stored");
+    // A KIBIBYTE: about 100 ms, so the first 250 ms answer is cut, the retry
+    // lands at once, and one try was asked again.
+    const small = await putting(1024);
+    expect(small.outcome.ok).toBe(true);
     expect(small.pressure).toHaveLength(1);
     expect(small.pressure[0]?.said.startsWith("nothing answered")).toBe(true);
+  });
+
+  it("reports a slow try with its status and limit", async () => {
+    const slow: { what: string; ms: number; limitMs: number; status: number | null }[] = [];
+    const facts = { size: 10, sha256: "a".repeat(64) };
+    const fake = memoryS3(({ op, nth }) => {
+      if (op !== "HEAD" || nth !== 1) return null;
+      return (async () => {
+        await Bun.sleep(100);
+        return new Response(null, {
+          status: 200,
+          headers: {
+            "content-length": String(facts.size),
+            "x-amz-meta-odu-size": String(facts.size),
+            "x-amz-meta-odu-sha256": facts.sha256,
+            etag: '"h"',
+          },
+        });
+      })();
+    });
+    const store = s3ObjectStore({
+      target,
+      send: fake.send,
+      answerLimitMs: 300,
+      onSlow: (one) => slow.push(one),
+    });
+    expect(await store.facts("main/nar/slow")).toEqual(facts);
+    expect(slow).toHaveLength(1);
+    expect(slow[0]).toMatchObject({ what: "HEAD main/nar/slow", limitMs: 300, status: 200 });
+    expect(slow[0]?.ms).toBeGreaterThanOrEqual(100);
+    expect(slow[0]?.ms).toBeLessThan(300);
+  });
+
+  it("does not report a fast try", async () => {
+    const slow: { what: string; ms: number; limitMs: number; status: number | null }[] = [];
+    const fake = memoryS3();
+    fake.objects.set("main/nar/fast", { bytes: new Uint8Array(4), etag: '"f"', sha256: null });
+    const store = s3ObjectStore({
+      target,
+      send: fake.send,
+      answerLimitMs: 300,
+      onSlow: (one) => slow.push(one),
+    });
+    expect(await store.head("main/nar/fast")).toBe(4);
+    expect(slow).toEqual([]);
+  });
+
+  it("reports a slow answer that failed, with the store's status", async () => {
+    const slow: { what: string; ms: number; limitMs: number; status: number | null }[] = [];
+    const fake = memoryS3(({ op }) => {
+      if (op !== "GET") return null;
+      return (async () => {
+        await Bun.sleep(100);
+        setSystemTime(new Date(Date.now() + 300_000));
+        return new Response("<Error><Code>InternalError</Code></Error>", { status: 502 });
+      })();
+    });
+    try {
+      await s3ObjectStore({ target, send: fake.send, answerLimitMs: 300, onSlow: (one) => slow.push(one) })
+        .get("main/nar/x")
+        .catch(() => {});
+      expect(slow).toHaveLength(1);
+      expect(slow[0]).toMatchObject({ what: "GET main/nar/x", limitMs: 300, status: 502 });
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  it("reports a try cut at its limit with no status", async () => {
+    const slow: { what: string; ms: number; limitMs: number; status: number | null }[] = [];
+    const fake = memoryS3(({ op, signal }) => (op === "GET" ? silent(signal) : null));
+    // PAST THE LOOP'S BUDGET, so the one cut try is all there is.
+    const jump = setTimeout(() => setSystemTime(new Date(Date.now() + 300_000)), 100);
+    try {
+      await s3ObjectStore({ target, send: fake.send, answerLimitMs: 300, onSlow: (one) => slow.push(one) })
+        .get("main/nar/x")
+        .catch(() => {});
+      expect(slow).toHaveLength(1);
+      expect(slow[0]).toMatchObject({ what: "GET main/nar/x", limitMs: 300, status: null });
+      expect(slow[0]?.ms).toBeGreaterThanOrEqual(300_000);
+    } finally {
+      clearTimeout(jump);
+      setSystemTime();
+    }
+  });
+
+  it("reports nothing for a try the caller aborted", async () => {
+    const slow: { what: string; ms: number; limitMs: number; status: number | null }[] = [];
+    const held = (signal: AbortSignal | undefined): Promise<Response> => {
+      const { promise, reject } = Promise.withResolvers<Response>();
+      const stop = () => reject(signal?.reason);
+      if (signal?.aborted === true) stop();
+      else signal?.addEventListener("abort", stop, { once: true });
+      return promise;
+    };
+    const bytes = new Uint8Array(4 * 1024 * 1024).map((_, at) => at % 251);
+    const fake = memoryS3(({ op, headers, signal }) => {
+      if (op !== "GET") return null;
+      return (headers["range"] ?? "").startsWith("bytes=0-") ? null : held(signal);
+    });
+    fake.objects.set("main/nar/w", { bytes, etag: '"w"', sha256: null });
+    const store = s3ObjectStore({
+      target,
+      send: fake.send,
+      answerLimitMs: 300,
+      onSlow: (one) => slow.push(one),
+    });
+    const got = await store.get("main/nar/w");
+    const reader = (got?.stream as ReadableStream<Uint8Array>).getReader();
+    await reader.read();
+    // PAST THE SLOW THRESHOLD (a sixth of 300 ms), then cancelled while the
+    // prefetch is still in flight.
+    await Bun.sleep(100);
+    await reader.cancel("enough");
+    expect(slow).toEqual([]);
   });
 
   it("lets the reader own a GET's body once its headers are in", async () => {
