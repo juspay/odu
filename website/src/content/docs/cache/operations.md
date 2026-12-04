@@ -83,6 +83,7 @@ A service in the foreground (`odu web`) prints these lines, and keeps its other 
 | `cache.import.recorded`, `cache.request.refused` | — | A path recorded, and a request refused. |
 | `cache.object.put_failed` | `bucket`, `path`, `reason`, `tries` | An object that could not be written. `tries` is there when the store did not answer. |
 | `cache.store.asked_again` | `store`, `call`, `said`, `tries` | An S3 store failed one request, and odu is asking again. |
+| `cache.store.slow_call` | `store`, `call`, `ms`, `limitMs`, `status` | One try of a store request took ten seconds or more; `status` is empty when nothing answered. |
 | [`cache.nar.verify_failed`](#cachenarverify_failed) | `bucket`, `path`, `file`, `mode`, `reason` | An upload odu would not vouch for, refused with 400. |
 | `cache.gc` | `evicted`, `kept`, `orphans`, `bytes`, `stopped` | One line per collection, scheduled or asked for. `kept` counts paths whose bytes a twin still names. `stopped` appears when the store refused a delete. |
 | `cache.gc.purge` | per bucket | How many URLs a collection announced to the edge. |
