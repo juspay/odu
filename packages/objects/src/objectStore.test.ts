@@ -713,7 +713,8 @@ describe("s3 object store: a service that is failing", () => {
     "gives up after five tries with a StoreUnavailable a pusher may be shown",
     async () => {
       const fake = memoryS3(({ op }) => (op === "UploadPartCopy" ? new Response(R2_502, { status: 502 }) : null));
-      const store = s3ObjectStore({ target, send: fake.send });
+      const pressure: { what: string; said: string; tries: number }[] = [];
+      const store = s3ObjectStore({ target, send: fake.send, onPressure: (pressed) => pressure.push(pressed) });
       let caught: unknown;
       await store.copy?.("main/nar/.tmp-x", "main/nar/a.nar.zst", { facts: copied }).catch((err: unknown) => {
         caught = err;
@@ -725,6 +726,9 @@ describe("s3 object store: a service that is failing", () => {
       expect(refused?.message).toBe(
         "UploadPartCopy main/nar/a.nar.zst: " + R2_SAID + " after 5 tries",
       );
+      // FOUR, NOT FIVE: the last try ends the loop and is reported by the
+      // failure above, with its sentence and tries.
+      expect(pressure.map((pressed) => pressed.tries)).toEqual([1, 2, 3, 4]);
       expect(fake.heard.filter((heard) => heard.op === "UploadPartCopy")).toHaveLength(5);
       expect(fake.heard.filter((heard) => heard.op === "AbortMultipartUpload")).toHaveLength(1);
     },
@@ -826,8 +830,9 @@ describe("s3 object store: a service that is failing", () => {
       throw new DOMException("The operation timed out.", "TimeoutError");
     });
     try {
+      const pressure: { what: string; said: string; tries: number }[] = [];
       let caught: unknown;
-      await s3ObjectStore({ target, send: fake.send })
+      await s3ObjectStore({ target, send: fake.send, onPressure: (pressed) => pressure.push(pressed) })
         .copy?.("main/nar/.tmp-x", "main/nar/a.nar.zst", { facts: copied })
         .catch((err: unknown) => {
           caught = err;
@@ -838,6 +843,8 @@ describe("s3 object store: a service that is failing", () => {
       expect(refused?.message).toBe(
         "UploadPartCopy main/nar/a.nar.zst: nothing answered in 300 s (TimeoutError)",
       );
+      // NOTHING WAS ASKED AGAIN, so nothing is reported as if it were.
+      expect(pressure).toEqual([]);
       expect(fake.heard.filter((heard) => heard.op === "UploadPartCopy")).toHaveLength(1);
     } finally {
       setSystemTime();

@@ -47,9 +47,9 @@ export interface S3ObjectStoreOptions {
    *  moves bytes gets longer, up to five times this — see `share` in
    *  `s3ObjectStore`. The suite's, like `send`: a test cannot wait 60 s. */
   answerLimitMs?: number;
-  /** Called once for every try that came back unavailable, before the pause
-   *  that follows it — the operator's one view of a store that is struggling.
-   *  `tries` is how many have been made so far. */
+  /** Called for a try that came back unavailable when ANOTHER TRY FOLLOWS,
+   *  before its pause — a store that is struggling, not one the loop has
+   *  given up on. `tries` is how many have been made so far. */
   onPressure?: (pressed: { what: string; said: string; tries: number }) => void;
 }
 
@@ -191,7 +191,9 @@ const pressedBy = (what: string, status: number, body: string): Pressed => ({
  *
  * Every verb may use it: what an attempt sends is bytes or a string this
  * process already holds (see `ask`), so it can be sent again. Backoff is
- * plain `sleep`, and the last try is still reported to the observer.
+ * plain `sleep`, and the observer hears only of a try that another try
+ * follows: a try that ends the loop is already reported by its caller's own
+ * failure line, with the sentence and the tries.
  */
 async function underPressure<T>(
   attempt: () => Promise<T | Pressed>,
@@ -202,11 +204,11 @@ async function underPressure<T>(
     const outcome = await attempt();
     if (!isPressed(outcome)) return outcome;
     const { what, said, cause } = outcome.pressed;
-    onPressure?.({ what, said, tries });
     const pause = PRESSURE_BACKOFF_MS[tries - 1];
     if (pause === undefined || Date.now() - began >= PRESSURE_BUDGET_MS) {
       throw new StoreUnavailable(what, said, tries, cause === undefined ? undefined : { cause });
     }
+    onPressure?.({ what, said, tries });
     await Bun.sleep(pause + Math.floor(Math.random() * pause * 0.25));
   }
 }
