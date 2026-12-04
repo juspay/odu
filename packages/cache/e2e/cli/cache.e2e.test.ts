@@ -1541,11 +1541,13 @@ describe("odu serves a Nix binary cache", () => {
       hits: number;
     };
     expect(answer.buckets.map((bucket) => bucket.name).sort()).toEqual([
+      "copies",
       "everything",
       "fronted",
       "main",
       "private",
       "racy",
+      "silent",
       "thief",
     ]);
     expect(answer.objects).toBeGreaterThanOrEqual(2);
