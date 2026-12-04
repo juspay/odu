@@ -360,8 +360,9 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
 
   /** The signal one non-GET attempt is given: the caller's and the limit's
    *  together, and the timer always cleared. A request that can be sent again
-   *  gets its own limit this way; a GET does not, because a signal per window
-   *  costs a large read its memory (see `attemptOpen`). */
+   *  gets its own limit this way; a GET does not — every window of a read
+   *  keeps the read's one signal, as it did before this change (see
+   *  `attemptOpen`). */
   const limited = (caller: AbortSignal | undefined, share: number): { signal: AbortSignal; clear: () => void } => {
     const limit = new AbortController();
     const timer = setTimeout(
@@ -415,19 +416,17 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
    * ONE SIGNED GET, ITS HEADERS RACED AGAINST THE LIMIT.
    *
    * NO SIGNAL OF THIS REQUEST'S OWN. Every window of a read is sent with the
-   * read's one signal, as it always was: handing each window's `fetch` a
-   * signal of its own measured 12–19 MiB more held by a 300 MiB read (the
-   * contract's constant-memory case; see the PR). The limit is a second,
+   * read's one signal, as it was before this change. The limit is a second,
    * abortable wait that this attempt races against — never the signal the
    * request is sent with.
    *
-   * THE BODY IS THE READER'S: the timer is cleared as soon as the headers are
-   * in, and nothing limits what the reader then takes. A request the limit
-   * gave up on does not linger: it is sent with the read's signal, which
+   * THE BODY IS THE READER'S: the timer stops at the headers of an answer that
+   * will be read, and nothing limits what the reader then takes. A request the
+   * limit gave up on does not linger: it is sent with the read's signal, which
    * `get` and `windowed` abort when the read ends in an error, and an answer
    * that arrives after the attempt gave up has its body cancelled. An answer
-   * in {@link UNAVAILABLE} has its small error document read inside the
-   * limit, so it can be quoted.
+   * in {@link UNAVAILABLE} has its error document read inside the same limit,
+   * and that document is cancelled if the limit cuts it.
    */
   async function attemptOpen(
     what: string,
@@ -445,24 +444,48 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
     if (limit.signal.aborted) giveUp();
     else limit.signal.addEventListener("abort", giveUp, { once: true });
     let gaveUp = false;
-    // THE READ'S OWN SIGNAL, unchanged.
-    const pending = s3Fetch(target, "GET", key, request, send);
-    pending.then(
-      (late) => {
-        if (gaveUp) void late.body?.cancel().catch(() => {});
-      },
-      () => {},
-    );
+    // A MUTABLE HOLDER, because the assignment happens in the reading closure.
+    const document: { reader: ReadableStreamDefaultReader<Uint8Array> | null } = { reader: null };
     try {
+      // THE READ'S OWN SIGNAL, unchanged — and sent INSIDE the try, so a
+      // throw here leaves no timer armed.
+      const pending = s3Fetch(target, "GET", key, request, send);
+      pending.then(
+        (late) => {
+          if (gaveUp) void late.body?.cancel().catch(() => {});
+        },
+        () => {},
+      );
       const response = await Promise.race([pending, outOfTime.promise]);
-      clearTimeout(timer);
-      if (!UNAVAILABLE.has(response.status)) return response;
-      const text = await Promise.race([response.text(), outOfTime.promise]);
+      if (!UNAVAILABLE.has(response.status)) {
+        // THE BODY IS THE READER'S: the limit stops at the headers of an
+        // answer that will be read.
+        clearTimeout(timer);
+        return response;
+      }
+      // AN UNAVAILABLE ANSWER'S DOCUMENT IS READ INSIDE THE SAME LIMIT, and
+      // cancelled if the limit cuts it.
+      const text = await Promise.race([
+        (async () => {
+          if (response.body === null) return "";
+          document.reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          let read = "";
+          for (;;) {
+            const next = await document.reader.read();
+            if (next.done) return read + decoder.decode();
+            read += decoder.decode(next.value, { stream: true });
+          }
+        })(),
+        outOfTime.promise,
+      ]);
       clearTimeout(timer);
       return { pressed: { what, said: `${response.status} ${said(text)}`.trimEnd() } };
     } catch (err) {
       gaveUp = true;
       clearTimeout(timer);
+      // THE DOCUMENT THE LIMIT CUT IS CANCELLED, never left for the collector.
+      await document.reader?.cancel(limit.signal.reason).catch(() => {});
       if (request.signal?.aborted === true) throw err;
       return { pressed: { what, said: silence(err, began), cause: err } };
     }

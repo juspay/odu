@@ -456,8 +456,8 @@ describe("s3 object store: round trips", () => {
     // The first window, and the one prefetched behind it — never a third.
     const gets = seen.filter((one) => one.method === "GET");
     expect(gets).toHaveLength(2);
-    // ONE SIGNAL FOR EVERY WINDOW, the read's own: a signal per request
-    // measured 12–19 MiB more held by a 300 MiB read.
+    // ONE SIGNAL FOR EVERY WINDOW, the read's own — as it was before this
+    // change.
     expect(new Set(gets.map((one) => one.signal)).size).toBe(1);
     await reader.cancel("enough");
     expect(seen.every((one) => one.signal?.aborted === true)).toBe(true);
@@ -1024,6 +1024,37 @@ describe("s3 object store: a service that is failing", () => {
   });
 
   it(
+    "cuts an error document that never ends, under the same limit",
+    async () => {
+      const fake = memoryS3(({ op }) => {
+        if (op !== "GET") return null;
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode("<Error><Code>InternalError</Code>"));
+              // …and never closes: the error document has no end.
+            },
+          }),
+          { status: 502 },
+        );
+      });
+      let caught: unknown;
+      await s3ObjectStore({ target, send: fake.send, answerLimitMs: 50 })
+        .get("main/nar/x")
+        .catch((err: unknown) => {
+          caught = err;
+        });
+      expect(caught).toBeInstanceOf(StoreUnavailable);
+      const refused = caught instanceof StoreUnavailable ? caught : null;
+      expect(refused?.what).toBe("GET main/nar/x");
+      expect(refused?.said).toBe("nothing answered in 0 s (TimeoutError)");
+      expect(refused?.tries).toBe(5);
+      expect(fake.heard.filter((heard) => heard.op === "GET")).toHaveLength(5);
+    },
+    20_000,
+  );
+
+  it(
     "cuts a GET whose headers never come at the limit, and names the GET",
     async () => {
       const fake = memoryS3(({ op, signal }) => (op === "GET" ? silent(signal) : null));
@@ -1050,7 +1081,8 @@ describe("s3 object store: a service that is failing", () => {
         .get("main/nar/silent")
         .catch(() => {});
       const gets = fake.heard.filter((heard) => heard.op === "GET");
-      // ONE SIGNAL, THE READ'S OWN: not one per request.
+      // ONE SIGNAL, THE READ'S OWN — as before this change, not one per
+      // request.
       expect(new Set(gets.map((heard) => heard.signal)).size).toBe(1);
       expect(gets.every((heard) => heard.signal?.aborted === true)).toBe(true);
     },

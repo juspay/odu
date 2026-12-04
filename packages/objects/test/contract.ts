@@ -750,6 +750,12 @@ export function objectStoreContract(name: string, make: () => Promise<ContractSu
       // garbage of the tests before it.
       const { memorySpec, dispose } = await make();
       const child = Bun.spawn([process.execPath, join(import.meta.dirname, "storeMemory.ts"), JSON.stringify(memorySpec)], {
+        // BUN'S TRANSPILER CACHE OFF, because the case measures the STORE and
+        // not how Bun loaded its modules: with the cache on, the same store
+        // code read over 55 MiB in 21 of 56 runs after only a comment was
+        // added to its source, against 6 of 56 without it; with the cache
+        // off, every build reads alike. The 64 MiB bound is unchanged.
+        env: { ...process.env, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" },
         stdout: "pipe",
         stderr: "pipe",
       });

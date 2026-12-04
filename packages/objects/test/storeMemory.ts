@@ -5,6 +5,13 @@
  * Bun frees at its next collection) read as growth that was only lag. A fresh
  * process measures the store and nothing else.
  *
+ * THE CHILD RUNS WITH BUN'S TRANSPILER CACHE OFF, which `contract.ts` sets in
+ * its environment (`BUN_RUNTIME_TRANSPILER_CACHE_PATH=0`): with the cache on,
+ * the same store code read over 55 MiB in 21 of 56 runs after only a comment
+ * was added to its source, against 6 of 56 without it; with the cache off,
+ * every build reads alike. A fresh process is not enough if what Bun loaded it
+ * from is measured too.
+ *
  * `bun test/storeMemory.ts '<spec json>'` puts 300 MiB, reads it back with a
  * slow reader, and prints `{"put":<bytes>,"get":<bytes>}` of peak RSS growth.
  */
