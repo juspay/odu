@@ -15,6 +15,7 @@ export {
   type PutOptions,
   type PutOutcome,
   sameFacts,
+  StoreUnavailable,
   type StoredObject,
   /** The prefix a key that is not an object yet carries — what a direct
    *  upload writes to before anybody has proved its bytes — and the question

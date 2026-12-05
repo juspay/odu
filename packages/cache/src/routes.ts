@@ -718,6 +718,7 @@ function cacheLayer(cache: Cache, urlFor: (name: string) => string) {
         return refused(cache, request, "partSize is a whole number of bytes, at least 1");
       }
       const plan = yield* Effect.promise(() => cache.beginDirect(admitted.bucket, file, floor));
+      if ("ok" in plan) return refused(cache, request, plan.message, plan.status);
       return HttpServerResponse.jsonUnsafe(plan);
     });
 
@@ -858,8 +859,10 @@ function cacheLayer(cache: Cache, urlFor: (name: string) => string) {
      * The narinfo that completes an upload.
      *
      * The answer is the OUTCOME, not an acknowledgement: 200 when the path is
-     * recorded, and 400 with Nix's own sentence otherwise — including a NAR
-     * that was never uploaded. References are names, so there is no ordering
+     * recorded, 400 with Nix's own sentence when the push could not be proved
+     * — including a NAR that was never uploaded — and 503 when the bucket's
+     * store could not answer, in which case nothing was kept and the same
+     * path may be sent again. References are names, so there is no ordering
      * hold; a 200 for a path nobody recorded is how a push reports success for
      * bytes the cache does not have.
      */

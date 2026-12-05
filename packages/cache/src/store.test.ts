@@ -24,7 +24,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
-import { s3ObjectStore } from "@odu/objects";
+import { s3ObjectStore, StoreUnavailable } from "@odu/objects";
 import { type Gateway, shortWindowFrom, startGateway } from "@odu/objects/testing";
 import { fifoStream } from "./fifo";
 import { base32 } from "./narinfo";
@@ -484,4 +484,22 @@ describe("a readback whose window comes up short", () => {
       message: expect.stringContaining("changed while it was being read"),
     });
   }, 30_000);
+
+  it("reports a store that did not answer as unjudged, in the store's own words", async () => {
+    const lost = new StoreUnavailable(
+      "GET main/nar/x.nar.zst (a window)",
+      "nothing answered in 60 s (TimeoutError)",
+      1,
+    );
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(lost);
+      },
+    });
+    expect(await verifyNarStream({ stream, size: 1024 }, "none")).toEqual({
+      ok: false,
+      why: "unavailable",
+      message: lost.message,
+    });
+  });
 });

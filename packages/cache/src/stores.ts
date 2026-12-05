@@ -102,10 +102,39 @@ export function readCacheStores(
 export function objectStores(
   declared: StoreDeclarations,
   dir: string,
+  log?: (event: string, fields: Record<string, unknown>) => void,
 ): ReadonlyMap<string, ObjectStore> {
   return new Map<string, ObjectStore>([
     [LOCAL_STORE, diskObjectStore({ dir })],
-    ...[...declared].map(([name, declaration]) => [name, s3ObjectStore({ target: declaration.target })] as const),
+    ...[...declared].map(([name, declaration]) => [
+      name,
+      s3ObjectStore({
+        target: declaration.target,
+        // TWO LINES FOR A STORE THAT IS STRUGGLING: a try that another try
+        // follows (`asked_again`, with the store's words and the tries), and
+        // any one try that took a sixth of the limit (`slow_call`, with how
+        // long and what answered).
+        ...(log === undefined
+          ? {}
+          : {
+              onPressure: (pressed) =>
+                log("cache.store.asked_again", {
+                  store: name,
+                  call: pressed.what,
+                  said: pressed.said,
+                  tries: pressed.tries,
+                }),
+              onSlow: (slow) =>
+                log("cache.store.slow_call", {
+                  store: name,
+                  call: slow.what,
+                  ms: slow.ms,
+                  limitMs: slow.limitMs,
+                  status: slow.status,
+                }),
+            }),
+      }),
+    ] as const),
   ]);
 }
 

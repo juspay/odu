@@ -1091,7 +1091,7 @@ export const cacheRow = (declared: StoreDeclarations) => definePlugin({
       publicOrigin: publicOrigin ?? boundOrigin,
       // THE STORES AS VALUES, built once from what the operator declared: the
       // cache holds them by name and never asks what kind they are.
-      stores: objectStores(declared, join(stateDir, "cache")),
+      stores: objectStores(declared, join(stateDir, "cache"), say),
       // AND WHICH OF THEM THE WORLD READS DIRECTLY: a private bucket may not
       // be created on, or moved onto, a store with a bound domain.
       frontedStores: new Set(

@@ -40,6 +40,13 @@ const HELLO = "/nix/store/pa6rydwgjxxmmvdxap7qk9c85h8jbimy-hello-2.12.3";
 const GLIBC = "/nix/store/pqyiidz5mi73wv5f91d48s9plcqyj5bz-glibc-2.44-57";
 const LIBC = "/nix/store/00fs4zz9c0jjcvs62wg39b91dydz7zqb-libidn2-2.3.8";
 
+/** What the cache answers when its store could not answer — the sentence the
+ *  pusher must carry into its retry line unchanged. */
+const STORE_SENTENCE =
+  "the bucket's store failed and nothing was kept: UploadPartCopy main/nar/x.nar.zst: " +
+  "502 InternalError (We encountered an internal connectivity issue. Please try again.). " +
+  "What you sent is fine; send it again.";
+
 /** A distinct nar hash per path, so an upload's file name identifies its path —
  *  which is how the assertions below read the order off the wire. */
 function entry(storePath: string, references: readonly string[] = []): ClosureEntry {
@@ -92,6 +99,9 @@ interface Server {
   completed: { file: string; total: number }[];
   /** How many joins answer 500 before one succeeds. */
   completeFailures: number;
+  /** How many narinfo PUTs answer 503 with the store's sentence before one
+   *  succeeds — a store that did not answer while the path was being kept. */
+  narinfoFailures: number;
   /** How many `/missing` calls still answer the current list; `undefined`
    *  means every call does. */
   missingCalls: number;
@@ -138,6 +148,7 @@ function startServer(): Server {
     partFailures: new Map(),
     completed: [],
     completeFailures: 0,
+    narinfoFailures: 0,
     missingCalls: 0,
     missingOnlyFor: undefined,
     missingStatus: undefined,
@@ -274,6 +285,10 @@ function startServer(): Server {
       }
       if (request.method === "PUT" && url.pathname.endsWith(".narinfo")) {
         const hash = url.pathname.slice(url.pathname.lastIndexOf("/") + 1, -".narinfo".length);
+        if (state.narinfoFailures > 0) {
+          state.narinfoFailures -= 1;
+          return new Response(STORE_SENTENCE, { status: 503 });
+        }
         if (state.answer202.has(hash)) {
           return new Response(
             `waiting for 1 reference that is neither here nor upstream: ${GLIBC}`,
@@ -934,6 +949,62 @@ describe("pushing a closure", () => {
       expect(failure?.attempts).toHaveLength(3);
       expect(failure?.message).toContain("attempt 1/3");
       expect(failure?.message).toContain("attempt 3/3");
+    } finally {
+      server.stop();
+    }
+  });
+
+  it("keeps a direct path whose narinfo meets the store's 503 once, and narrates the retry", async () => {
+    const server = startServer();
+    try {
+      server.missing = [LIBC];
+      server.directPartSize = 1000;
+      server.narinfoFailures = 1;
+      const lines: string[] = [];
+      const summary = await pushToCache({
+        bucket: `${server.origin}/main`,
+        paths: ["."],
+        env: envOf({ ODU_CACHE_TOKEN: "t" }),
+        platform: dumping("a NAR whose path met a blip while it was kept"),
+        onLine: (line) => lines.push(line),
+      });
+      expect(summary).toMatchObject({ pushed: 1, failed: 0, mode: "direct" });
+      expect(summary.failures).toEqual([]);
+      // A DIRECT RETRY BEGINS AGAIN, so the store writes a second upload.
+      const narName = `${narHashBase32(entry(LIBC).narHash)}.nar.zst`;
+      expect(server.begun).toEqual([narName, narName]);
+      const retried = lines.find((line) => line.startsWith(`↻ ${LIBC}`));
+      expect(retried).toContain("attempt 2/3");
+      expect(retried).toContain("after narinfo upload");
+      expect(retried).toContain("answered 503");
+      expect(retried).toContain(STORE_SENTENCE);
+      expect(lines).toContain(`✅ ${LIBC} stored`);
+    } finally {
+      server.stop();
+    }
+  });
+
+  it("gives up after three tries when the store never answers, and carries every sentence", async () => {
+    const server = startServer();
+    try {
+      server.missing = [LIBC];
+      server.directPartSize = 1000;
+      server.narinfoFailures = 99;
+      const summary = await pushToCache({
+        bucket: `${server.origin}/main`,
+        paths: ["."],
+        env: envOf({ ODU_CACHE_TOKEN: "t" }),
+        platform: dumping("a NAR the store never answers for"),
+        attempts: 3,
+      });
+      expect(summary).toMatchObject({ pushed: 0, failed: 1 });
+      const failure = summary.failures[0];
+      expect(failure?.attempts).toHaveLength(3);
+      for (const attempt of ["attempt 1/3", "attempt 2/3", "attempt 3/3"]) {
+        expect(failure?.message).toContain(attempt);
+      }
+      // THE STORE'S OWN SENTENCE EVERY TIME, never only the last attempt's.
+      expect(failure?.message.split(STORE_SENTENCE)).toHaveLength(4);
     } finally {
       server.stop();
     }

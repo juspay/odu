@@ -9,9 +9,9 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime } from "bun:test";
 import { createCache, mountRefusalMessage } from "./cache";
-import { readCacheStores, storeConfigMessage, storeFacts } from "./stores";
+import { objectStores, readCacheStores, storeConfigMessage, storeFacts } from "./stores";
 import { asRoot, localStores } from "./testlib";
 
 const R2 = {
@@ -88,6 +88,107 @@ describe("reading the declarations", () => {
       kind: "refused",
       refusal: { kind: "unreadable", file: "/nope" },
     });
+  });
+});
+
+describe("a store that is asked again", () => {
+  it("writes one line per try the store did not answer, and still answers", async () => {
+    let answered = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        // THE FIRST HEAD IS THE SILENCE, the second is the service's own
+        // answer — a blip in the one call the store cannot avoid.
+        if (request.method === "HEAD" && answered === 0) {
+          answered += 1;
+          return new Response(null, { status: 503 });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    const dir = mkdtempSync(join(tmpdir(), "odu-stores-head-"));
+    try {
+      const events: { event: string; fields: Record<string, unknown> }[] = [];
+      const stores = objectStores(
+        new Map([
+          [
+            "r2",
+            {
+              kind: "s3" as const,
+              target: {
+                endpoint: new URL(`http://127.0.0.1:${server.port}`),
+                bucket: "b",
+                region: "auto",
+                accessKeyId: "k",
+                secretAccessKey: "s",
+              },
+            },
+          ],
+        ]),
+        dir,
+        (event, fields) => events.push({ event, fields }),
+      );
+      expect(await stores.get("r2")?.head("main/k")).toBeNull();
+      expect(events).toContainEqual({
+        event: "cache.store.asked_again",
+        fields: { store: "r2", call: "HEAD main/k", said: "503", tries: 1 },
+      });
+    } finally {
+      server.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("writes one line for a try that took ten seconds or more", async () => {
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        if (request.method === "HEAD") {
+          // THE CLOCK, ONCE: past the store's ten-second threshold without a
+          // real ten-second wait. The store measures with `Date.now()`.
+          setSystemTime(new Date(Date.now() + 10_500));
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    const dir = mkdtempSync(join(tmpdir(), "odu-stores-slow-"));
+    try {
+      const events: { event: string; fields: Record<string, unknown> }[] = [];
+      const stores = objectStores(
+        new Map([
+          [
+            "r2",
+            {
+              kind: "s3" as const,
+              target: {
+                endpoint: new URL(`http://127.0.0.1:${server.port}`),
+                bucket: "b",
+                region: "auto",
+                accessKeyId: "k",
+                secretAccessKey: "s",
+              },
+            },
+          ],
+        ]),
+        dir,
+        (event, fields) => events.push({ event, fields }),
+      );
+      expect(await stores.get("r2")?.head("main/k")).toBeNull();
+      const slow = events.find((entry) => entry.event === "cache.store.slow_call");
+      expect(slow?.fields).toMatchObject({
+        store: "r2",
+        call: "HEAD main/k",
+        limitMs: 60_000,
+        status: 404,
+      });
+      expect(slow?.fields.ms as number).toBeGreaterThanOrEqual(10_000);
+    } finally {
+      server.stop(true);
+      setSystemTime();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

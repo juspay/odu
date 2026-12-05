@@ -80,7 +80,7 @@ Collection runs once a day over every bucket, so a cache nobody administers stil
 
 A collection deletes in batches of five hundred paths, one request per thousand objects where the store allows it. Each batch deletes its objects before it forgets its paths, so nothing is forgotten before its bytes are gone.
 
-When the store refuses a delete, odu asks again five times, backing off. R2 returns `429` when asked too fast. If it still fails, the collection ends with `stopped`: one sentence, shown in red in the **Garbage collection** panel. What was evicted is on the report beside it, everything not deleted is still recorded, and **Run GC** carries on from there.
+When the store does not take a delete, odu asks again (see [what else to know about a store](/docs/cache/s3/#what-else-to-know-about-a-store)). R2 returns `429` when asked too fast. If the store still does not take it, the collection ends with `stopped`: one sentence, shown in red in the **Garbage collection** panel. What was evicted is on the report beside it, everything not deleted is still recorded, and **Run GC** carries on from there.
 
 A push lands while a collection runs, without waiting for it.
 

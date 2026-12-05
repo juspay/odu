@@ -49,7 +49,7 @@ import { createReadStream, createWriteStream } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { basename, join, relative } from "node:path";
-import { type DirectStore, directUploads, type ObjectStore, TEMP, type UploadedPart } from "@odu/objects";
+import { type DirectStore, directUploads, type ObjectStore, StoreUnavailable, TEMP, type UploadedPart } from "@odu/objects";
 import { type KeptFile, keptFileOf, objectFactsOf } from "./fileHash";
 import { writeAll } from "./sink";
 import { verifyNarFile, verifyNarStream } from "./store";
@@ -90,8 +90,10 @@ export type NarinfoOutcome =
       ok: false;
       /** 400 for a proof this push could not make; 404 for a bucket that
        *  stopped existing while the push was being verified — the answer
-       *  `admit` gives every request that arrives one moment later. */
-      status: 400 | 404;
+       *  `admit` gives every request that arrives one moment later; 503 when
+       *  the bucket's store could not answer — nothing was kept, the request
+       *  was fine, and the same path may be sent again. */
+      status: 400 | 404 | 503;
       message: string;
       /** What the refusal knew, for the server's own log. */
       detail?: {
@@ -117,6 +119,21 @@ export type NarinfoOutcome =
 export type UploadWrite = "ok" | "too-large";
 
 type Refusal = Extract<NarinfoOutcome, { ok: false }>;
+
+/**
+ * THE BUCKET'S STORE COULD NOT ANSWER — not a refusal of the request. Nothing
+ * was kept and the request was fine, so a client sends the same path again
+ * and a pusher's next attempt is what succeeds.
+ */
+export type Unavailable = { ok: false; status: 503; message: string };
+
+/** The one sentence a client is told when the store could not answer, with
+ *  the store's own words (never its endpoint) carried through. */
+const unavailable = (sentence: string): Unavailable => ({
+  ok: false,
+  status: 503,
+  message: `the bucket's store failed and nothing was kept: ${sentence}. What you sent is fine; send it again.`,
+});
 
 /** What `completeUpload` came to: every part present, or which indexes are not. */
 export type CompleteUpload =
@@ -148,10 +165,12 @@ export type DirectPart =
   | { ok: false; status: 400 | 404; message: string };
 
 /** What a direct upload's completion came to: the object is in the store
- *  under its temp key, this long, in this many parts. */
+ *  under its temp key, this long, in this many parts. A `503` is the store
+ *  that could not answer: nothing was kept, and the upload may be begun
+ *  again. */
 export type DirectComplete =
   | { ok: true; parts: number; bytes: number }
-  | { ok: false; status: 400 | 404; message: string };
+  | { ok: false; status: 400 | 404 | 503; message: string };
 
 /**
  * What a client reads first from a bucket.
@@ -329,9 +348,11 @@ export interface Staging {
    * BEGIN ONE NAR'S UPLOAD. On a staged bucket it answers `{mode:"staged"}`
    * and holds nothing; on a direct one it reserves a temp key and hands back
    * the URLs that write it. `floor` is the client's own `--part-size`, which
-   * in direct mode raises the part size rather than capping it.
+   * in direct mode raises the part size rather than capping it. A `503` is
+   * the store that could not open the upload: nothing was kept, and asking
+   * again is what succeeds.
    */
-  beginDirect(bucket: BucketRow, file: string, floor: number | null): Promise<UploadPlan>;
+  beginDirect(bucket: BucketRow, file: string, floor: number | null): Promise<UploadPlan | Unavailable>;
   /** The URL that writes part `index` (0-based) of an upload this daemon
    *  holds. The store's multipart upload is opened here, on the first part
    *  asked for — a one-part NAR never opens one. */
@@ -385,6 +406,20 @@ export function createStaging(deps: StagingDeps): Staging {
   /** Bytes/parts of a completed chunked upload, for a refusal's log line. */
   const joined = new Map<string, { parts: number; bytes: number; session: string | null }>();
   let lastSweep = 0;
+
+  /**
+   * RUN A DOOR'S WORK, and answer the one status a client can act on when the
+   * bucket's store could not answer. Any other throw is not the store's and
+   * goes on up unchanged.
+   */
+  async function withStore<T>(work: () => Promise<T>): Promise<T | Unavailable> {
+    try {
+      return await work();
+    } catch (err) {
+      if (err instanceof StoreUnavailable) return unavailable(err.message);
+      throw err;
+    }
+  }
 
   // ── THE DIRECT UPLOAD (PLAN 2.9) ──────────────────────────────────────
   //
@@ -547,6 +582,10 @@ export function createStaging(deps: StagingDeps): Staging {
       // Odu refuses rather than guessing, and the sentence carries the key,
       // the counts and the ETag the read was bound to.
       if (!checked.ok) {
+        // NOT JUDGED: the store stopped delivering the object, so nothing is
+        // known about these bytes and the same path may be sent again. No
+        // `cache.nar.verify_failed` line either — nothing was verified.
+        if (checked.why === "unavailable") return unavailable(checked.message);
         return await refuse(
           `${info.url}: ${checked.message}`,
           checked.why === "changed" ? "short_read" : "unreadable",
@@ -853,7 +892,11 @@ export function createStaging(deps: StagingDeps): Staging {
         bucket: bucket.name,
         path: info.storePath,
         reason: String((err as Error).message ?? err),
+        ...(err instanceof StoreUnavailable ? { tries: err.tries } : {}),
       });
+      // THE STORE DID NOT ANSWER: nothing was judged, so this is not the
+      // refusal above — the door turns it into a 503 the client may retry.
+      if (err instanceof StoreUnavailable) throw err;
       return refused;
     }
   }
@@ -979,7 +1022,11 @@ export function createStaging(deps: StagingDeps): Staging {
         bucket: bucket.name,
         path: info.storePath,
         reason: String((err as Error).message ?? err),
+        ...(err instanceof StoreUnavailable ? { tries: err.tries } : {}),
       });
+      // THE STORE DID NOT ANSWER: nothing was judged, so this is not the
+      // refusal above — the door turns it into a 503 the client may retry.
+      if (err instanceof StoreUnavailable) throw err;
       return refused;
     }
   }
@@ -1053,6 +1100,120 @@ export function createStaging(deps: StagingDeps): Staging {
     });
   }
 
+  /** The work behind {@link Staging.beginDirect}, so the door above can
+   *  translate a store that could not open the upload into one answer. */
+  async function beginDirectNow(
+    bucket: BucketRow,
+    file: string,
+    floor: number | null,
+  ): Promise<UploadPlan | Unavailable> {
+    if (!isStagedFileName(file)) throw new Error(`"${file}" is not a NAR file name`);
+    await sweep();
+    const store = directUploads(storeOf(bucket));
+    if (store === null) return { mode: "staged" };
+    // THE PART SIZE IS THE LARGER OF TWO: the store's own — never below
+    // what S3 demands of every part but the last, which is the store's
+    // business and not this file's — and what the client asked for. In
+    // direct mode `--part-size` is a FLOOR: there is no proxy body limit
+    // to stay under, and a part too SMALL is the only one a store refuses.
+    const partSize = Math.max(store.partSize, floor ?? 0);
+    const key = `${bucket.name}/nar/${TEMP}${randomUUID()}`;
+    const direct: DirectUpload = {
+      id: randomUUID(),
+      bucket: bucket.name,
+      file,
+      key,
+      store,
+      upload: await store.createUpload(key),
+      partSize,
+      touched: now(),
+    };
+    directs.set(direct.id, direct);
+    return {
+      mode: "direct",
+      upload: direct.id,
+      partSize,
+      // PART 0 RIDES ALONG, so a NAR that fits in one part costs the three
+      // requests a plain PUT would have — and is still a PART, which is
+      // what keeps the key unwritable once the upload is completed.
+      part: store.presignPart(key, direct.upload, 0, PRESIGN_SECONDS).href,
+    };
+  }
+
+  /** The work behind {@link Staging.completeDirect}. A store that could not
+   *  confirm the join is not a refusal of the request: the upload is dropped
+   *  (as every failed join is) and the `StoreUnavailable` goes up to the door,
+   *  which answers 503. */
+  async function completeDirectNow(
+    bucket: BucketRow,
+    file: string,
+    upload: string,
+    parts: readonly UploadedPart[],
+  ): Promise<DirectComplete> {
+    const direct = heldUpload(bucket, file, upload);
+    if (direct === null) {
+      return { ok: false, status: 404, message: `no upload ${upload} for nar/${file}` };
+    }
+    // A JOIN THAT DID NOT HAPPEN ENDS THE UPLOAD. The record, the temp
+    // object and the open multipart upload go now rather than an hour from
+    // now, so the client's next `begin` — which is what it answers a
+    // refusal with — is not racing an abandoned upload on a key of its own.
+    const failed = async (message: string): Promise<DirectComplete> => {
+      await dropUpload(direct);
+      return { ok: false, status: 400, message };
+    };
+    if (parts.length < 1 || parts.length > MAX_PARTS) {
+      return await failed(`${parts.length} is not a part count for one NAR`);
+    }
+    try {
+      // The temp key is this upload's alone, so nothing can be racing for
+      // it and the completion needs no precondition.
+      const decided = await direct.store.completeUpload(direct.key, direct.upload, parts);
+      if (decided !== "stored") {
+        return await failed(`the store did not join the parts (${decided})`);
+      }
+    } catch (err) {
+      if (err instanceof StoreUnavailable) {
+        await dropUpload(direct);
+        throw err;
+      }
+      return await failed(String((err as Error).message ?? err));
+    }
+    // WHAT ODU ITSELF SAW. A completion that answers 200 means the object
+    // is in the store and this long — not that a client said so. From here
+    // the key has NO WRITER: the part URLs die with the upload they named,
+    // and odu signed nothing else for it.
+    const bytes = await direct.store.head(direct.key).catch(async (err: unknown) => {
+      // A STORE THAT DID NOT ANSWER IS DROPPED HERE, because this handler
+      // throws; any other failure falls through to the drop below and is
+      // dropped once.
+      if (err instanceof StoreUnavailable) {
+        await dropUpload(direct);
+        throw err;
+      }
+      return null;
+    });
+    if (bytes === null) {
+      await dropUpload(direct);
+      return {
+        ok: false,
+        status: 400,
+        message: `nar/${file} is not in the store: the upload never landed`,
+      };
+    }
+    landed.set(directKey(bucket.name, file), direct);
+    // The same two facts a staged join records, for the same refusal line.
+    joined.set(directKey(bucket.name, file), { parts: parts.length, bytes, session: null });
+    log?.("cache.nar.uploaded", {
+      bucket: bucket.name,
+      file,
+      mode: "direct",
+      parts: parts.length,
+      bytes,
+    });
+    return { ok: true, parts: parts.length, bytes };
+  }
+
   return {
     async close() {
       await Promise.all([...completes.values()].map((chain) => chain.tail));
@@ -1063,39 +1224,7 @@ export function createStaging(deps: StagingDeps): Staging {
       return directUploads(storeOf(bucket)) === null ? "staged" : "direct";
     },
 
-    async beginDirect(bucket, file, floor) {
-      if (!isStagedFileName(file)) throw new Error(`"${file}" is not a NAR file name`);
-      await sweep();
-      const store = directUploads(storeOf(bucket));
-      if (store === null) return { mode: "staged" };
-      // THE PART SIZE IS THE LARGER OF TWO: the store's own — never below
-      // what S3 demands of every part but the last, which is the store's
-      // business and not this file's — and what the client asked for. In
-      // direct mode `--part-size` is a FLOOR: there is no proxy body limit
-      // to stay under, and a part too SMALL is the only one a store refuses.
-      const partSize = Math.max(store.partSize, floor ?? 0);
-      const key = `${bucket.name}/nar/${TEMP}${randomUUID()}`;
-      const direct: DirectUpload = {
-        id: randomUUID(),
-        bucket: bucket.name,
-        file,
-        key,
-        store,
-        upload: await store.createUpload(key),
-        partSize,
-        touched: now(),
-      };
-      directs.set(direct.id, direct);
-      return {
-        mode: "direct",
-        upload: direct.id,
-        partSize,
-        // PART 0 RIDES ALONG, so a NAR that fits in one part costs the three
-        // requests a plain PUT would have — and is still a PART, which is
-        // what keeps the key unwritable once the upload is completed.
-        part: store.presignPart(key, direct.upload, 0, PRESIGN_SECONDS).href,
-      };
-    },
+    beginDirect: (bucket, file, floor) => withStore(() => beginDirectNow(bucket, file, floor)),
 
     async directPart(bucket, file, upload, index) {
       const direct = heldUpload(bucket, file, upload);
@@ -1114,57 +1243,8 @@ export function createStaging(deps: StagingDeps): Staging {
       };
     },
 
-    async completeDirect(bucket, file, upload, parts) {
-      const direct = heldUpload(bucket, file, upload);
-      if (direct === null) {
-        return { ok: false, status: 404, message: `no upload ${upload} for nar/${file}` };
-      }
-      // A JOIN THAT DID NOT HAPPEN ENDS THE UPLOAD. The record, the temp
-      // object and the open multipart upload go now rather than an hour from
-      // now, so the client's next `begin` — which is what it answers a
-      // refusal with — is not racing an abandoned upload on a key of its own.
-      const failed = async (message: string): Promise<DirectComplete> => {
-        await dropUpload(direct);
-        return { ok: false, status: 400, message };
-      };
-      if (parts.length < 1 || parts.length > MAX_PARTS) {
-        return await failed(`${parts.length} is not a part count for one NAR`);
-      }
-      try {
-        // The temp key is this upload's alone, so nothing can be racing for
-        // it and the completion needs no precondition.
-        const decided = await direct.store.completeUpload(direct.key, direct.upload, parts);
-        if (decided !== "stored") {
-          return await failed(`the store did not join the parts (${decided})`);
-        }
-      } catch (err) {
-        return await failed(String((err as Error).message ?? err));
-      }
-      // WHAT ODU ITSELF SAW. A completion that answers 200 means the object
-      // is in the store and this long — not that a client said so. From here
-      // the key has NO WRITER: the part URLs die with the upload they named,
-      // and odu signed nothing else for it.
-      const bytes = await direct.store.head(direct.key).catch(() => null);
-      if (bytes === null) {
-        await dropUpload(direct);
-        return {
-          ok: false,
-          status: 400,
-          message: `nar/${file} is not in the store: the upload never landed`,
-        };
-      }
-      landed.set(directKey(bucket.name, file), direct);
-      // The same two facts a staged join records, for the same refusal line.
-      joined.set(directKey(bucket.name, file), { parts: parts.length, bytes, session: null });
-      log?.("cache.nar.uploaded", {
-        bucket: bucket.name,
-        file,
-        mode: "direct",
-        parts: parts.length,
-        bytes,
-      });
-      return { ok: true, parts: parts.length, bytes };
-    },
+    completeDirect: (bucket, file, upload, parts) =>
+      withStore(() => completeDirectNow(bucket, file, upload, parts)),
 
     async beginUpload(bucket, file) {
       await sweep();
@@ -1291,7 +1371,7 @@ export function createStaging(deps: StagingDeps): Staging {
       });
       const tail = chain.tail;
       try {
-        return await proving;
+        return await withStore(() => proving);
       } finally {
         // A NAME NOBODY ELSE QUEUED ON is forgotten — on a refusal or a throw
         // as much as on success: a daemon sees every NAR name it will ever be

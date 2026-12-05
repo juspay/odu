@@ -33,7 +33,7 @@ import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createReadStream, statSync } from "node:fs";
 import { Readable } from "node:stream";
-import { ObjectChanged } from "@odu/objects";
+import { ObjectChanged, StoreUnavailable } from "@odu/objects";
 import { fifoStream } from "./fifo";
 import { describeFailure } from "./failure";
 import { base32, canonicalNarHash, NarinfoError, storePathHash } from "./narinfo";
@@ -401,13 +401,15 @@ export function narHashModuloHasher(hashPart: string): {
 /**
  * What a staged upload's bytes came to, or why they could not be read.
  *
- * A FAILURE IS AT MOST ONE OF THREE THINGS, so it carries one `why` rather
+ * A FAILURE IS AT MOST ONE OF FOUR THINGS, so it carries one `why` rather
  * than a flag each. `absent` is not a flavour of "wrong": a file that is not
  * there has not been judged, and the caller may have another way to prove the
  * same bytes. `changed` is the store not delivering the object the read was
- * promised, which is not the client's bad NAR either (issue #160). Everything
- * else — a decompressor that exited, a length that disagreed — HAS been
- * judged, and is the client's error.
+ * promised, which is not the client's bad NAR either (issue #160).
+ * `unavailable` is the store not answering at all: nothing was judged, and
+ * the same path may be sent again. Everything else — a decompressor that
+ * exited, a length that disagreed — HAS been judged, and is the client's
+ * error.
  */
 export type NarCheck =
   | {
@@ -424,8 +426,8 @@ export type NarCheck =
   | {
       ok: false;
       message: string;
-      /** Which of the two unjudged failures this was, when it was one. */
-      why?: "absent" | "changed";
+      /** Which of the unjudged failures this was, when it was one. */
+      why?: "absent" | "changed" | "unavailable";
     };
 
 /** The decompressor for a narinfo's `Compression`. `none` and an absent field
@@ -526,22 +528,28 @@ function readableOf(stream: ReadableStream<Uint8Array>): Readable {
 }
 
 /**
- * A READ THAT ENDED IN AN ERROR, CLASSIFIED — the one place the three
- * failures of {@link NarCheck} are told apart.
+ * A READ THAT ENDED IN AN ERROR, CLASSIFIED — the one place the four failures
+ * of {@link NarCheck} are told apart.
  *
  * Not named for any of its verdicts: a file that is not there (`absent`,
  * which another proof may still answer), a store that did not deliver the
- * object (`changed`), and everything else — a broken pipe, a refused
- * connection, bad bytes — which is a judgement and carries no `why`.
+ * object (`changed`), a store that did not answer at all (`unavailable`,
+ * which the same push may try again), and everything else — a broken pipe, a
+ * refused connection, bad bytes — which is a judgement and carries no `why`.
  */
 const unjudged = (err: unknown): NarCheck => ({
   ok: false,
-  message: String(err),
-  ...(err instanceof ObjectChanged
-    ? { why: "changed" as const }
-    : (err as NodeJS.ErrnoException).code === "ENOENT"
-      ? { why: "absent" as const }
-      : {}),
+  // THE STORE'S OWN WORDS for the store's silence; every other failure keeps
+  // `String(err)` and with it the error's name — `TimeoutError`, `AbortError`,
+  // `ENOENT` — which is often the fact the message is for.
+  message: err instanceof StoreUnavailable ? err.message : String(err),
+  ...(err instanceof StoreUnavailable
+    ? { why: "unavailable" as const }
+    : err instanceof ObjectChanged
+      ? { why: "changed" as const }
+      : (err as NodeJS.ErrnoException).code === "ENOENT"
+        ? { why: "absent" as const }
+        : {}),
 });
 
 /** The bytes a verify reads: opened ONCE, and the length they should have. */

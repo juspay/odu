@@ -331,6 +331,37 @@ export class ObjectChanged extends Error {
   }
 }
 
+/**
+ * THE STORE COULD NOT ANSWER — it never judged the request, so nothing was
+ * refused: a rate limit, a service fault, or no answer at all in the time
+ * one was given, after the store was asked as many times as it is asked in
+ * place.
+ *
+ * IT IS NOT A REFUSAL. A refusal says the request was wrong and sending it
+ * again would be wrong again; this says the store is having a moment, and any
+ * caller may ask again later. It is an error rather than a value because it
+ * happens in the middle of work already under way (a multipart upload's
+ * parts), and every caller above it either retries or stops.
+ *
+ * ITS MESSAGE IS SAFE TO SHOW A PUSHER: the call as the store names it, what
+ * the last try came to, and how many there were — no endpoint, no credential.
+ */
+export class StoreUnavailable extends Error {
+  readonly _tag = "StoreUnavailable";
+  constructor(
+    /** The call as the store names it: `UploadPartCopy main/nar/x.nar.zst`. */
+    readonly what: string,
+    /** What the last try came to: `502 InternalError (…)`, or `nothing
+     *  answered in 60 s (TimeoutError)`. */
+    readonly said: string,
+    /** How many times the store was asked. */
+    readonly tries: number,
+    options?: { cause?: unknown },
+  ) {
+    super(`${what}: ${said}${tries > 1 ? ` after ${tries} tries` : ""}`, options);
+  }
+}
+
 /** A key is a relative path of plain segments: no `..`, no leading slash. */
 export function safeKey(key: string): string {
   const clean = key.replaceAll("\\", "/");
