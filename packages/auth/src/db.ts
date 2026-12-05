@@ -17,7 +17,7 @@
  * this daemon's.
  */
 
-import { Database } from "bun:sqlite";
+import { Database, constants } from "bun:sqlite";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Role } from "@odu/cordis/principal";
@@ -170,6 +170,13 @@ export function openAuthRepo(path: string): AuthRepo {
   // (a CLI with `ODU_STATE_DIR` pointing at a live daemon's) must not see
   // `database is locked` as a refusal.
   db.exec("PRAGMA journal_mode = WAL");
+  // APPLE'S SQLITE KEEPS THE WAL, SO ASK IT NOT TO. On macOS Bun links the
+  // system SQLite, which turns on persistent-WAL: the `-wal` and `-shm`
+  // siblings survive a clean close that on Linux removes them. A closed
+  // database should leave its directory as it found it, and the sidecars are
+  // also the only outside sign — from a test, `odu doctor`, or an operator —
+  // that a connection was released.
+  db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
   db.exec("PRAGMA busy_timeout = 5000");
   db.exec("PRAGMA foreign_keys = ON");
   const version = (db.query("PRAGMA user_version").get() as { user_version: number }).user_version;
