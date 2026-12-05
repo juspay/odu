@@ -406,7 +406,9 @@ describe("a lane node that pushes what it built", () => {
     // from the attempt before — so without a retraction the previous
     // attempt's counts would stand for good over an attempt that pushed
     // nothing, on the board and in `run_read`.
+    let answered = 0;
     const pusher = stubPusher(async (hooks, call) => {
+      answered += 1;
       if (call > 0) return null;
       announce(hooks);
       return { stored: 2, present: 0, bytes: 20 };
@@ -418,8 +420,17 @@ describe("a lane node that pushes what it built", () => {
     await until(() => last(l).nodes.build?.push?.state === "pushed");
 
     expect(await l.rerun("build")).toEqual({ ok: true });
+    // WAIT FOR THE SECOND ATTEMPT'S ANSWER AND ITS STAMP, not just for a
+    // second call to exist. A node's state arrives as snapshots, and the
+    // rerun's `pending` one can be coalesced away on a busy host — so
+    // `calls === 2 && status === "ok"` was also true of the FIRST attempt
+    // (its `ok`, its `pushed`) while the second push was still running.
+    // Requiring the retraction makes the condition about this attempt.
     await until(
-      () => pusher.calls.length === 2 && last(l).nodes.build?.status === "ok",
+      () =>
+        answered === 2 &&
+        last(l).nodes.build?.status === "ok" &&
+        last(l).nodes.build?.push === undefined,
     );
     // The key is DROPPED, not zeroed: `{ push: undefined }` would read as
     // present to anything that asks.
