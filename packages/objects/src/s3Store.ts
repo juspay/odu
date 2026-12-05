@@ -96,9 +96,11 @@ const DELETE_KEYS = 1000;
  * gone silent. 60 s is the default wait for an answer in botocore and the AWS
  * CLI; five times it is the 300 s Bun's `fetch` waits when it is given no
  * limit (measured on Bun 1.3.13), so the largest request of each kind waits
- * exactly as long as it did before there was a limit. The growing limit rests
- * on AWS's published copy times, not on a measurement of R2: how fast R2
- * copies inside the store has not been measured.
+ * exactly as long as it did before there was a limit. On a live service with
+ * an S3 store, at least 310 server-side copies each answered in under 10 s (no
+ * `slow_call` line was written in about 15 hours); the sizes of those copies
+ * were not recorded, so the growth of the limit with a copy's bytes still
+ * rests on AWS's published copy times.
  *
  * IT IS THE ANSWER'S LIMIT, NOT THE BODY'S. A GET's headers are all this
  * covers; once they are in, the body is the reader's and a slow reader stays
@@ -812,10 +814,7 @@ export function s3ObjectStore(options: S3ObjectStoreOptions): ObjectStore {
                 : { "x-amz-copy-source-if-match": options.sourceIfMatch }),
             },
           },
-          // THE COPY'S LIMIT IS BEING MEASURED (the trial): until the log
-          // says what a copy costs, a copy waits its full 300 s — as long as
-          // it did before there was a limit. Every other call keeps its own.
-          1,
+          (end - start + 1) / COPY_PART,
         );
         // THE SOURCE IS NOT WHAT IT WAS. Nothing is kept: the upload is
         // aborted below and the caller is told which refusal this is.

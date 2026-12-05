@@ -950,7 +950,7 @@ describe("s3 object store: a service that is failing", () => {
     expect(pressure[0]?.said.startsWith("nothing answered")).toBe(true);
   });
 
-  it("gives a server-side copy its full limit, whatever its size", async () => {
+  it("grows a copy's limit with the bytes it moves", async () => {
     // REAL TIME, on purpose: the limit is the store's own real timer. Both
     // waits are under half a second and the store's default is scaled down to
     // 100 ms by `answerLimitMs`.
@@ -968,24 +968,31 @@ describe("s3 object store: a service that is failing", () => {
       else signal?.addEventListener("abort", stop, { once: true });
       return promise;
     };
-    const pressure: { what: string; said: string; tries: number }[] = [];
-    const fake = memoryS3(({ op, nth, signal }) =>
-      op === "UploadPartCopy" && nth === 1 ? later(250, signal) : null,
-    );
-    // 16 MiB IS A SIXTEENTH OF COPY_PART: the old scaling gave it 106 ms. A
-    // copy now waits its full 500 ms (100 × 5) while the trial measures it,
-    // so the same 250 ms is an answer.
-    expect(
-      await s3ObjectStore({
+    const copyOf = async (size: number) => {
+      const pressure: { what: string; said: string; tries: number }[] = [];
+      const fake = memoryS3(({ op, nth, signal }) =>
+        op === "UploadPartCopy" && nth === 1 ? later(250, signal) : null,
+      );
+      const store = s3ObjectStore({
         target,
         send: fake.send,
         answerLimitMs: 100,
         onPressure: (pressed) => pressure.push(pressed),
-      }).copy?.("main/nar/.tmp-x", "main/nar/a", {
-        facts: { size: 16 * 1024 * 1024, sha256: "0".repeat(64) },
-      }),
-    ).toBe("stored");
-    expect(pressure).toEqual([]);
+      });
+      const outcome = await store.copy?.("main/nar/.tmp-x", "main/nar/a", {
+        facts: { size, sha256: "0".repeat(64) },
+      });
+      return { outcome, pressure };
+    };
+    // ONE FULL PART: 100 ms × (1 + 4) = 500 ms, so 250 ms is an answer.
+    const large = await copyOf(1024 ** 3);
+    expect(large.outcome).toBe("stored");
+    expect(large.pressure).toEqual([]);
+    // A SIXTEENTH OF A PART: about 106 ms, so the same 250 ms is a silence.
+    const small = await copyOf(16 * 1024 * 1024);
+    expect(small.outcome).toBe("stored");
+    expect(small.pressure).toHaveLength(1);
+    expect(small.pressure[0]?.said.startsWith("nothing answered")).toBe(true);
   });
 
   it("grows the limit with the work a one-part put carries", async () => {
@@ -1129,7 +1136,9 @@ describe("s3 object store: a service that is failing", () => {
         });
       expect(caught).toBeInstanceOf(StoreUnavailable);
       expect(slow).toHaveLength(1);
-      expect(slow[0]).toMatchObject({ what: "UploadPartCopy main/nar/a", limitMs: 1500, status: null });
+      expect(slow[0]).toMatchObject({ what: "UploadPartCopy main/nar/a", status: null });
+      // A TEN-BYTE COPY IS THE BASE LIMIT: 300 ms here, to the millisecond.
+      expect(Math.abs((slow[0]?.limitMs ?? 0) - 300)).toBeLessThanOrEqual(1);
     } finally {
       clearTimeout(jump);
       setSystemTime();

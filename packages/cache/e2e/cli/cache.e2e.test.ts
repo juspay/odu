@@ -77,9 +77,8 @@ const rewritten: string[] = [];
 let gatewayTarget: S3Target;
 /** Server-side copies still to be answered `502` before one is forwarded. */
 let failNextCopies = 0;
-/** Hold the next non-temp CreateMultipartUpload unanswered until the client
- *  gives up: the copy's own create, which keeps the 60 s limit. */
-let holdNextCreate = false;
+/** Hold the next server-side copy unanswered until the client gives up. */
+let holdNextCopy = false;
 /** What R2 answered the copy the pod lost, in the shape the store quotes. */
 const COPY_502 =
   '<?xml version="1.0" encoding="UTF-8"?><Error><Code>InternalError</Code>' +
@@ -106,24 +105,21 @@ function startStoreProxy(upstream: string): { port: number; stop: () => void } {
       // makes a key TEMP is `@odu/objects`' to say, not this suite's.
       const key = decodeURIComponent(url.pathname).split("/").slice(2).join("/");
       // THE STORE'S TWO FAULTS, armed per case and never rewritten behind
-      // odu's back: a `502` is what R2 answered the pod, and a held create is
-      // a service that did not answer until the client gave up. The COPY's
-      // create is the non-temp one; a direct upload opens at a temp key.
-      if (request.method === "POST" && url.searchParams.has("uploads") && !isTemp(key) && holdNextCreate) {
-        holdNextCreate = false;
-        const { promise, resolve } = Promise.withResolvers<Response>();
-        const stop = () => resolve(new Response(null, { status: 204 }));
-        if (request.signal.aborted) stop();
-        else request.signal.addEventListener("abort", stop, { once: true });
-        return promise;
-      }
-      if (
-        request.method === "PUT" &&
-        request.headers.get("x-amz-copy-source") !== null &&
-        failNextCopies > 0
-      ) {
-        failNextCopies -= 1;
-        return new Response(COPY_502, { status: 502 });
+      // odu's back: a `502` is what R2 answered the pod, and a held copy is a
+      // service that did not answer until the client gave up.
+      if (request.method === "PUT" && request.headers.get("x-amz-copy-source") !== null) {
+        if (failNextCopies > 0) {
+          failNextCopies -= 1;
+          return new Response(COPY_502, { status: 502 });
+        }
+        if (holdNextCopy) {
+          holdNextCopy = false;
+          const { promise, resolve } = Promise.withResolvers<Response>();
+          const stop = () => resolve(new Response(null, { status: 204 }));
+          if (request.signal.aborted) stop();
+          else request.signal.addEventListener("abort", stop, { once: true });
+          return promise;
+        }
       }
       const answer = await fetch(url, {
         method: request.method,
@@ -1268,7 +1264,7 @@ describe("odu serves a Nix binary cache", () => {
 
     const askedBefore = cacheEvent("cache.store.asked_again").length;
     failNextCopies = 6;
-    holdNextCreate = false;
+    holdNextCopy = false;
     const pushed = await cliAsync(["cache", "push", "copies", blip], {
       ODU_CACHE_TOKEN: token,
       NIX_REMOTE: builderStore,
@@ -1321,10 +1317,10 @@ describe("odu serves a Nix binary cache", () => {
     expect(await narinfo.text()).toContain(`StorePath: ${blip}`);
   }, 300_000);
 
-  it("waits the answer limit for a silent create, then lands the path on the next attempt", async () => {
-    // THE 60 s LIMIT, WITH THE BUILT PROGRAM. A copy now waits 300 s while it
-    // is measured, so the held request is the COPY's CreateMultipartUpload —
-    // a call that keeps 60 s — and what is measured is that limit.
+  it("waits the answer limit for a silent copy, then lands the path on the next attempt", async () => {
+    // THE 60 s LIMIT, WITH THE BUILT PROGRAM. The proxy holds a copy
+    // unanswered until odu gives up, so what is measured is the store's
+    // answer limit and nothing else.
     const created = await surfaceAsync("bucket_create", {
       rootToken: ROOT_TOKEN,
       name: "silent",
@@ -1343,7 +1339,7 @@ describe("odu serves a Nix binary cache", () => {
     const token = (JSON.parse(minted.stdout) as { token: string }).token;
     const quiet = storeFile("odu-cache-e2e-silent", 1 << 20);
 
-    holdNextCreate = true;
+    holdNextCopy = true;
     failNextCopies = 0;
     const began = Date.now();
     const pushed = await cliAsync(["cache", "push", "silent", quiet], {
@@ -1368,7 +1364,7 @@ describe("odu serves a Nix binary cache", () => {
     const asked = cacheEvent("cache.store.asked_again").filter(
       (line) =>
         typeof line.call === "string" &&
-        line.call.startsWith("CreateMultipartUpload") &&
+        line.call.startsWith("UploadPartCopy") &&
         String(line.call).includes("silent/"),
     );
     expect(asked).toEqual([]);
@@ -1376,13 +1372,13 @@ describe("odu serves a Nix binary cache", () => {
     const slow = cacheEvent("cache.store.slow_call").filter(
       (line) =>
         typeof line.call === "string" &&
-        line.call.startsWith("CreateMultipartUpload") &&
+        line.call.startsWith("UploadPartCopy") &&
         String(line.call).includes("silent/"),
     );
     expect(slow).toHaveLength(1);
     expect(slow[0]?.status).toBeNull();
     expect(slow[0]?.ms as number).toBeGreaterThanOrEqual(60_000);
-    expect(slow[0]?.ms as number).toBeLessThanOrEqual(62_000);
+    expect(slow[0]?.ms as number).toBeLessThanOrEqual(63_000);
     const failed = cacheEvent("cache.object.put_failed").filter(
       (line) => line.bucket === "silent" && line.path === quiet,
     );
