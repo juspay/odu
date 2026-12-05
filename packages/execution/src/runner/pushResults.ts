@@ -189,7 +189,12 @@ export function resultPathsIn(workspace: string, storeDir: string = nixStoreDir(
   // green run that pushed nothing with no line anywhere saying why. The lane
   // turns this into a line on the node.
   const entries = readdirSync(workspace);
-  const prefix = storeDir.endsWith("/") ? storeDir : `${storeDir}/`;
+  // BOTH SIDES CANONICAL, because `realpath` resolves the whole path. A store
+  // under a symlinked directory — macOS's temp root, or a chroot store — would
+  // otherwise compare a resolved target against an unresolved prefix and
+  // quietly find nothing, which reads as "the recipe pushed nothing".
+  const store = canonicalDir(storeDir).replace(/\/+$/, "");
+  const prefix = `${store}/`;
   const resolved: string[] = [];
   for (const entry of entries.sort()) {
     if (!entry.startsWith("result")) continue;
@@ -205,6 +210,16 @@ export function resultPathsIn(workspace: string, storeDir: string = nixStoreDir(
     }
   }
   return resolved;
+}
+
+/** Resolve a directory's symlinks, or leave it alone when it is already gone
+ *  — a caller's spelling is still the best answer then. */
+function canonicalDir(dir: string): string {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return dir;
+  }
 }
 
 /** Where this machine keeps its Nix store. `$NIX_STORE_DIR` is Nix's own

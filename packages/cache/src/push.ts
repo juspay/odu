@@ -28,7 +28,7 @@
 
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -471,6 +471,13 @@ async function runNixEval(
   scratch: string,
   parentEnv: NodeJS.ProcessEnv,
 ): Promise<{ ok: true; json: string } | { ok: false; stderr: string }> {
+  // THE SEARCH PATH ENTRY HAS TO BE THE DIRECTORY ITSELF. Under
+  // `restrict-eval`, nix DROPS an `-I` entry that is a symlink (it warns the
+  // entry "does not exist" and then cannot find `<src/flake.nix>`), and
+  // macOS's temp directory is exactly that: `/var` is a symlink to
+  // `/private/var`. Resolve first so a checkout under a temp directory is
+  // read the same way on every platform.
+  const src = canonicalDir(dir);
   const child = spawn(
     "nix",
     [
@@ -488,7 +495,7 @@ async function runNixEval(
       "allow-import-from-derivation",
       "false",
       "-I",
-      `src=${dir}`,
+      `src=${src}`,
       "--expr",
       "(import <src/flake.nix>).nixConfig",
     ],
@@ -541,6 +548,17 @@ async function runNixEval(
     finish({ ok: false, stderr: lastLine(err) });
   });
   return promise;
+}
+
+/** Resolve a directory's symlinks, or leave it alone when it is already gone
+ *  — the evaluation will then report the missing checkout rather than throw
+ *  from here. */
+function canonicalDir(dir: string): string {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return dir;
+  }
 }
 
 /** The whole environment a `nixConfig` evaluation gets, out of the one the

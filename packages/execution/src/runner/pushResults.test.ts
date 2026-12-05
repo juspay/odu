@@ -28,7 +28,7 @@
  */
 
 import { describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PushOptions, PushSummary } from "@odu/cache/push";
@@ -54,7 +54,10 @@ interface World {
 }
 
 function world(): World {
-  const root = mkdtempSync(join(tmpdir(), "odu-push-"));
+  // RESOLVED, because this root IS the store's real location: macOS creates
+  // temp directories under `/var`, which is a symlink to `/private/var`, and
+  // the lane compares resolved targets against the store it was given.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "odu-push-")));
   const storeDir = join(root, "store");
   const workspace = join(root, "work");
   mkdirSync(storeDir);
