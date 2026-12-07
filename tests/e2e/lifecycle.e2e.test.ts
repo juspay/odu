@@ -33,7 +33,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { closeSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { BIG, buildOduBinary, cleanup } from "./harness";
@@ -152,11 +152,12 @@ describe("a server in the foreground, and the process that started it", () => {
     // shell is gone microseconds later, long before the server has loaded, so
     // the server's parent is already whoever adopted it.
     const { origin, env, stderr } = foregroundWorld();
-    const shell = spawnSync(
-      "bash",
-      ["-c", '"$0" web >/dev/null 2>"$1" & echo $!', oduBin, stderr],
-      { env: env as Record<string, string>, encoding: "utf-8" },
-    );
+    // The script is a constant and the paths reach it as variables, so no
+    // value is ever spliced into a command line.
+    const shell = spawnSync("bash", ["-c", '"$STARTER_ODU" web >/dev/null 2>"$STARTER_ERR" & echo $!'], {
+      env: { ...env, STARTER_ODU: oduBin, STARTER_ERR: stderr } as Record<string, string>,
+      encoding: "utf-8",
+    });
     const pid = Number(shell.stdout.trim());
     try {
       await until(
@@ -177,8 +178,13 @@ describe("a server in the foreground, and the process that started it", () => {
     // SIGKILL, so the starter has no handler to pass anything on: the server
     // has to notice on its own.
     const starter = Bun.spawn(
-      ["bash", "-c", '"$0" web >/dev/null 2>"$1" & echo $! >"$2"; wait', oduBin, stderr, pidFile],
-      { env, stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+      ["bash", "-c", '"$STARTER_ODU" web >/dev/null 2>"$STARTER_ERR" & echo $! >"$STARTER_PID"; wait'],
+      {
+        env: { ...env, STARTER_ODU: oduBin, STARTER_ERR: stderr, STARTER_PID: pidFile },
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+      },
     );
     let pid: number | undefined;
     try {
@@ -214,12 +220,16 @@ describe("a server in the foreground, and the process that started it", () => {
     // The NixOS module runs `odu web` in the foreground, and systemd puts each
     // unit in a session of its own. A server that leads its session was put
     // there on purpose; it must not read that as a starter that vanished.
-    const { origin, env, stderr } = foregroundWorld();
-    const log = openSync(stderr, "w");
+    const { origin, env } = foregroundWorld();
+    // stderr through a pipe, not a file read back by name afterwards.
     const server = spawn(oduBin, ["web"], {
       env,
       detached: true,
-      stdio: ["ignore", "ignore", log],
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    let said = "";
+    server.stderr.on("data", (chunk: Buffer) => {
+      said += chunk.toString();
     });
     const exited = once(server, "exit");
     try {
@@ -230,10 +240,9 @@ describe("a server in the foreground, and the process that started it", () => {
       server.kill("SIGTERM");
       const [code] = await exited;
       expect(code).toBe(0);
-      expect(readFileSync(stderr, "utf-8")).not.toContain(ENDED);
+      expect(said).not.toContain(ENDED);
     } finally {
       if (server.exitCode === null && server.signalCode === null) server.kill("SIGKILL");
-      closeSync(log);
     }
   }, 300_000);
 });
