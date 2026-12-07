@@ -6,7 +6,9 @@
  *
  *   - **`odu web`** serves in the FOREGROUND. Ctrl-C stops it, the person can
  *     see it running, and finding the gate already held is reported rather than
- *     passed off as success — they asked to serve here, and here is taken.
+ *     passed off as success — they asked to serve here, and here is taken. It
+ *     also ends when the process that started it ends: serving HERE means for
+ *     as long as here exists.
  *   - **`odu web --background`** ensures a service that outlives the shell, the
  *     way it always did: adopt one, or spawn `web-daemon` and verify it answers.
  *   - **`web-daemon`** is what that spawns. Absent from the usage text because
@@ -63,6 +65,7 @@ import {
   claimPidGate,
   daemonMain,
   type DaemonExit,
+  type DaemonLifetime,
   type Logger,
   stderrLogger,
 } from "@kolu/surface-daemon";
@@ -151,6 +154,7 @@ import {
   oduMetricsSurface,
 } from "@odu/cordis/metricsSurface";
 import { metricsFragment } from "./metricsFragment";
+import { readStarter } from "./starter";
 import { metricsRoute } from "./metricsRoute";
 import { openMetricsTokens } from "./metricsTokens";
 import { installUnhandledGuard, unhandledReading } from "./unhandled";
@@ -222,6 +226,10 @@ export interface Tenure {
    *  through the control fragment's `drain` — and a foreground server has
    *  Ctrl-C, which is the whole of its contract with the person running it. */
   stopOn?: readonly NodeJS.Signals[];
+  /** What else ends it. A daemon is `forever`: it was spawned to outlive
+   *  whoever asked for it. A foreground server is bound to the process that
+   *  started it (`./starter`). */
+  lifetime: DaemonLifetime;
 }
 
 /**
@@ -687,7 +695,7 @@ export async function serveWebService(tenure: Tenure): Promise<number> {
       readProcessIdentity,
       group: runtime.group,
       handlers: runtime.handlers,
-      lifetime: { kind: "forever" },
+      lifetime: tenure.lifetime,
       log,
       signal: controller.signal,
       onReady: ({ socketPath, pid }) => {
@@ -695,6 +703,15 @@ export async function serveWebService(tenure: Tenure): Promise<number> {
         tenure.onServing(bound, pid);
       },
     });
+    // Only a bound tenure ends this way, and nobody is left watching it: this
+    // line is for whoever reads its log afterwards.
+    if (exit.kind === "shutdown" && exit.reason === "pid-gone") {
+      log.warn(
+        {},
+        "odu web: the process that started it has ended, so it has stopped — " +
+          "`odu web --background` leaves a service running",
+      );
+    }
     return exitCodeOf(exit);
   } finally {
     for (const stop of stopHandlers) stop();
@@ -715,6 +732,7 @@ export async function webDaemonCommand(): Promise<number> {
   const log = stderrLogger();
   return serveWebService({
     log,
+    lifetime: { kind: "forever" },
     onHeld: (pid) => {
       log.info({ pid }, "odu web: a service is already running; yielding");
       return 0;
@@ -796,6 +814,17 @@ async function foregroundWeb(opts: {
   upgrade: boolean;
   json: boolean;
 }): Promise<number> {
+  // FIRST, before anything awaits (see `./starter`).
+  const starter = readStarter();
+  const log = foregroundLogger();
+  if (starter.kind === "gone") {
+    log.warn(
+      {},
+      "odu web: the process that started it has ended, so it is not serving — " +
+        "`odu web --background` leaves a service running",
+    );
+    return 0;
+  }
   const origin = serviceOrigin();
   if (opts.upgrade) {
     const running = await readService(origin);
@@ -815,8 +844,10 @@ async function foregroundWeb(opts: {
     // QUIET about the spine, VISIBLE for a row's operational facts: a cache
     // migration, a refusal and a served object are what the person watching is
     // waiting for. Warnings and faults always come through.
-    log: foregroundLogger(),
+    log,
     stopOn: ["SIGINT", "SIGTERM"],
+    lifetime:
+      starter.kind === "parent" ? { kind: "boundToPid", pid: starter.pid } : { kind: "forever" },
     onHeld: async (pid) => {
       const running = await readService(origin);
       process.stderr.write(

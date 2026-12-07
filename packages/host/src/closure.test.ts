@@ -57,6 +57,11 @@ const HYDRATED = new Set<string>([
   "@olai/effect-cordis",
 ]);
 
+/** The Bun builtins the shipped sources may reach. Named, never prefix-matched,
+ *  so the day a second one appears is a day this file changes. `bun:ffi` is
+ *  `./starter`'s one `getsid(2)` call, which neither Node nor Bun exposes. */
+const BUN_BUILTINS = new Set(["bun:ffi"]);
+
 /** Test-only imports — the harness, not the shipped closure. */
 const TEST_ONLY = new Set(["bun:test", "typescript"]);
 
@@ -183,6 +188,7 @@ describe("@odu/host's import closure", () => {
       for (const spec of specifiers) {
         if (spec.startsWith(".") || spec.startsWith("node:")) continue;
         if (spec.startsWith("bun:") && isTest) continue;
+        if (BUN_BUILTINS.has(spec)) continue;
         const pkg = packageOf(spec);
         if (declared.has(pkg) || HYDRATED.has(pkg)) continue;
         if (isTest && TEST_ONLY.has(pkg)) continue;

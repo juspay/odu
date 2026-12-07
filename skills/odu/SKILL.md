@@ -90,9 +90,10 @@ before issuing your call. So in practice you just issue the verb. Run `web
 --background` explicitly when you want the service up before the first verb, or
 want its URL to hand the human.
 
-- Bare `odu web` **serves in this terminal until Ctrl-C**. Never run it from a
-  tool call — it will block until your timeout. `--background` is the agent's
-  spelling.
+- Bare `odu web` **serves in this terminal until Ctrl-C**, and stops when the
+  process that started it ends. Never run it from a tool call: it blocks until
+  your timeout, and `nohup odu web &` stops with the shell that ran it.
+  `--background` is the agent's spelling.
 - A face **never** recovers a failed dial by executing locally. If bootstrap
   fails you get exit 3 and a reason, not a silent local run.
 - An `--origin` naming somewhere OTHER than your own service is dialled and only

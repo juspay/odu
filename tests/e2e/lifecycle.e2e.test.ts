@@ -22,13 +22,17 @@
  *     writes nothing on purpose — liveness comes from the catalog's ownership
  *     fence — and "we deliberately do nothing here" is exactly the kind of
  *     claim that needs a test, because nothing about it fails loudly.
+ *   - **A server in the foreground lasts as long as what started it.** A shell
+ *     that ran `nohup odu web &` and returned left a service holding the port
+ *     with nobody to stop it; `--background` is the spelling for that.
  *
  * Each gate owns its port (see `PORT_SLOT` in `./webHarness`), its state root
  * and its daemon home, because they kill daemons and a shared world would make
  * one gate's teardown another's flake.
  */
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -129,6 +133,129 @@ describe("a port that belongs to something else", () => {
     }
   }, 300_000);
 });
+
+// ---------------------------------------------------------------------------
+
+describe("a server in the foreground, and the process that started it", () => {
+  /** A private world for one gate, with a file for the server's stderr. The
+   *  three gates share one port, one after another: each ends its server. */
+  const foregroundWorld = () => {
+    const world = privateWorld(suitePortFor("starter"));
+    trash.push(() => rmSync(world.root, { recursive: true, force: true }));
+    return { ...world, stderr: join(world.root, "web.stderr") };
+  };
+  /** The sentence both endings write, for whoever reads the log afterwards. */
+  const ENDED = "the process that started it has ended";
+
+  it("does not serve for a shell that has already returned", async () => {
+    // The leak this exists for: a tool call ran `odu web &` and returned. Its
+    // shell is gone microseconds later, long before the server has loaded, so
+    // the server's parent is already whoever adopted it.
+    const { origin, env, stderr } = foregroundWorld();
+    // The script is a constant and the paths reach it as variables, so no
+    // value is ever spliced into a command line.
+    const shell = spawnSync("bash", ["-c", '"$STARTER_ODU" web >/dev/null 2>"$STARTER_ERR" & echo $!'], {
+      env: { ...env, STARTER_ODU: oduBin, STARTER_ERR: stderr } as Record<string, string>,
+      encoding: "utf-8",
+    });
+    const pid = Number(shell.stdout.trim());
+    try {
+      await until(
+        `odu web (pid ${pid}) to end with the shell that started it`,
+        () => (alive(pid) ? null : true),
+        60_000,
+      );
+      expect(await tcpListening(origin)).toBe(false);
+      expect(readFileSync(stderr, "utf-8")).toContain(ENDED);
+    } finally {
+      if (alive(pid)) process.kill(pid, "SIGKILL");
+    }
+  }, 120_000);
+
+  it("stops when the process that started it is killed while it serves", async () => {
+    const { root, origin, env, stderr } = foregroundWorld();
+    const pidFile = join(root, "web.pid");
+    // SIGKILL, so the starter has no handler to pass anything on: the server
+    // has to notice on its own.
+    const starter = Bun.spawn(
+      ["bash", "-c", '"$STARTER_ODU" web >/dev/null 2>"$STARTER_ERR" & echo $! >"$STARTER_PID"; wait'],
+      {
+        env: { ...env, STARTER_ODU: oduBin, STARTER_ERR: stderr, STARTER_PID: pidFile },
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+      },
+    );
+    let pid: number | undefined;
+    try {
+      pid = await until("the server's pid", () => {
+        try {
+          const text = readFileSync(pidFile, "utf-8").trim();
+          return text === "" ? null : Number(text);
+        } catch {
+          return null;
+        }
+      });
+      await until(
+        "the foreground server to listen",
+        async () => ((await tcpListening(origin)) ? true : null),
+      );
+      starter.kill("SIGKILL");
+      await starter.exited;
+      const server = pid;
+      await until(
+        `odu web (pid ${server}) to end with its starter`,
+        () => (alive(server) ? null : true),
+        60_000,
+      );
+      expect(await tcpListening(origin)).toBe(false);
+      expect(readFileSync(stderr, "utf-8")).toContain(ENDED);
+    } finally {
+      starter.kill("SIGKILL");
+      if (pid !== undefined && alive(pid)) process.kill(pid, "SIGKILL");
+    }
+  }, 300_000);
+
+  it("serves on when it leads its own session, the way systemd starts it", async () => {
+    // The NixOS module runs `odu web` in the foreground, and systemd puts each
+    // unit in a session of its own. A server that leads its session was put
+    // there on purpose; it must not read that as a starter that vanished.
+    const { origin, env } = foregroundWorld();
+    // stderr through a pipe, not a file read back by name afterwards.
+    const server = spawn(oduBin, ["web"], {
+      env,
+      detached: true,
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    let said = "";
+    server.stderr.on("data", (chunk: Buffer) => {
+      said += chunk.toString();
+    });
+    const exited = once(server, "exit");
+    try {
+      await until(
+        "the session leader to listen",
+        async () => ((await tcpListening(origin)) ? true : null),
+      );
+      server.kill("SIGTERM");
+      const [code] = await exited;
+      expect(code).toBe(0);
+      expect(said).not.toContain(ENDED);
+    } finally {
+      if (server.exitCode === null && server.signalCode === null) server.kill("SIGKILL");
+    }
+  }, 300_000);
+});
+
+/** Is this pid still a process? Signal 0 asks without sending anything. */
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 // ---------------------------------------------------------------------------
 

@@ -163,6 +163,9 @@ export const PORT_SLOT = {
   /** `checkout-branch.e2e.test.ts` — a daemon that moves its OWN clone onto a
    *  branch at a commit the clone has never had. */
   checkoutBranch: 23,
+  /** `lifecycle.e2e.test.ts` — a foreground `odu web` and the process that
+   *  started it. */
+  starter: 24,
 } as const;
 
 /** The port for one named slot in THIS suite's block. */
