@@ -28,6 +28,7 @@ lives in `@odu/cordis`, which belongs to neither.
 | | |
 | --- | --- |
 | `src/web.ts` | **the tenure, and the roster.** `odu web` in the foreground, `odu web --background`, and the quiet `web-daemon` the second one spawns. It claims the gate BEFORE anything is bound, provides the facts every row needs, builds the runs' root bundle, mounts the sibling rows, and serves the one flat group. Teardown is Cordis's: the listener first, then every row in reverse |
+| `src/starter.ts` | **who started the foreground server.** Bare `odu web` serves for as long as the process that started it: it stops when that process ends, and does not serve at all when it was already gone. A process that leads its own session — every systemd unit — was put there on purpose and keeps its parent's lifetime |
 | `src/serving.ts` | **the listener's parts, assembled.** kolu's `serveSurfaceApp` options — the live generation, the built bundle, the `/mcp` routes, the Origin allowlist — as one object built from named parts, so adding a route or a middleware is adding a part rather than editing the gate-claim ordering that must not move |
 | `src/mcpRoute.ts` | the `/mcp` door: a conformant Streamable HTTP endpoint over the COMPOSED bundle — the runs as the unprefixed core, every sibling under its key — whose adapter is in-process with the surface it serves, gated on the same Origin decision as the websocket upgrade plus the JSON content type an HTTP method needs |
 

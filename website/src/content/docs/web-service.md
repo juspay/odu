@@ -20,7 +20,7 @@ odu web --upgrade       # replace the existing service, serve here
 The default address is **http://127.0.0.1:18440**.
 
 - If a service is already running, a bare `odu web` refuses. Open its URL, or replace it with `--upgrade`.
-- <kbd>Ctrl</kbd> + <kbd>C</kbd> stops a service in the foreground, not its CI runs.
+- A service in the foreground stops on <kbd>Ctrl</kbd> + <kbd>C</kbd>, or when the program that started it ends. Its CI runs keep going. To leave a service running after that, use `--background`.
 - A service in the foreground prints the cache's operational lines (migration, the `CA:` pass, NARs served, refusals) and keeps its other logging quiet. [Operate the cache](/docs/cache/operations/#log-lines) lists them.
 
 ## Use the board
