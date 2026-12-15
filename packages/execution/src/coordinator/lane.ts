@@ -10,14 +10,14 @@
  * Pre-attach, a bounded number of connect attempts (a down host fails fast
  * instead of retrying forever on ssh's exit 255).
  *
- * What is no longer one-shot is the PLATFORM. A lane is a lane, and rebuilding
- * one on a new box is not something a dead session can do for itself — so the
- * coordinator does it: `run.ts` answers `onDead` on a remote primary lane by
- * claiming a fresh venue and starting a new lane over the unfinished nodes,
- * up to `MAX_LANE_RESURRECTIONS` times. Sharded lanes, localhost lanes and an
- * exhausted budget still take the old road and mark unfinished nodes `errored`.
- * Which is why this module gained no retry loop: the death is reported here,
- * and what a run makes of it belongs to the run.
+ * What is no longer one-shot is the RUN. A lane is a lane, and rebuilding one
+ * on a new box is not something a dead session can do for itself — so the
+ * coordinator does it: `run.ts` reads `onDead` on a claimed remote machine as
+ * that machine lost, and moves what its lanes owed to another machine, within
+ * `maxLaneResurrections()` per platform. Localhost lanes and an exhausted
+ * budget still take the old road and mark unfinished nodes `errored`. Which is
+ * why this module gained no retry loop: the death is reported here, and what a
+ * run makes of it belongs to the run.
  *
  * A lane's link carries no one-question watchdog (`LINK_LIVENESS` in
  * `surfaceRemoteOpts.ts`, which is also where the account of who ends a link

@@ -28,63 +28,46 @@
  * unmistakable.
  */
 
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "bun:test";
 import { handleFor, readAttemptRecord } from "@odu/run-history/store";
-import { dialRun } from "@odu/run-client/dial";
-import {
-  type NodeLogFrame,
-  type NodeStatus,
-  type PipelineState,
-  pendingNode,
-} from "@odu/run-client/surface";
-import { runUnary, subscribe } from "../common/effectEdge";
+import type { NodeLogFrame, NodeStatus } from "@odu/run-client/surface";
+import { runUnary } from "../common/effectEdge";
 import { waitFor } from "../common/scaffoldForTest";
 import type { Lane, LaneOptions } from "./lane";
-import type { LeaseHandle } from "./lease";
 import type { ClaimOutcome } from "./runEnv";
 import { maxLaneResurrections } from "./laneResurrection";
-import { type RunArgs, runCommand } from "./run";
-
-const hasJust =
-  spawnSync("just", ["--version"], { encoding: "utf-8" }).status === 0;
+import { runCommand } from "./run";
+import {
+  checkoutFixture,
+  dialUntilServing,
+  type FakeLease,
+  fakeLease,
+  type Fixture,
+  finalStatuses,
+  hasJust,
+  laneState,
+  logOf as logIn,
+  logPath,
+  PLATFORM,
+  readWhenWritten,
+  runArgs,
+  settleOrGiveUp,
+  sha7Of,
+  waitForLive,
+  watchNodes,
+} from "./runFixture.testlib";
 
 /** The budget these runs are judged against — the default, since the fixture
  *  does not set `ODU_MAX_LANE_RESURRECTIONS`. */
 const MAX_RESURRECTIONS = maxLaneResurrections();
 
-const PLATFORM =
-  process.platform === "darwin" ? "aarch64-darwin" : "x86_64-linux";
 const HOST_A = "builder-a.invalid";
 const HOST_B = "builder-b.invalid";
 
-const runArgs = (): RunArgs => ({
-  selectors: [],
-  platforms: [],
-  hostPins: [],
-  noDeps: false,
-  noStrict: true,
-  noSnapshot: false,
-  noPost: true,
-  supersede: false,
-  linger: false,
-  noWait: false,
-});
-
-interface Fixture {
-  dir: string;
-  restore: () => void;
-}
-
 const open: Fixture[] = [];
 afterEach(() => {
-  for (const f of open.splice(0)) {
-    f.restore();
-    rmSync(f.dir, { recursive: true, force: true });
-  }
+  for (const f of open.splice(0)) f.restore();
 });
 
 /**
@@ -98,14 +81,10 @@ afterEach(() => {
  * ever dials it: both `claimVenues` and `startLane` are injected.
  */
 function fixture(): string {
-  const dir = mkdtempSync(join(tmpdir(), "odu-resurrect-"));
-  const git = (...args: string[]): void => {
-    const r = spawnSync("git", args, { cwd: dir, encoding: "utf-8" });
-    if (r.status !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
-  };
-  writeFileSync(
-    join(dir, "justfile"),
-    [
+  const checkout = checkoutFixture({
+    prefix: "odu-resurrect-",
+    hosts: HOST_A,
+    justfile: [
       '[metadata("ci")]',
       "default: alpha beta gamma",
       "",
@@ -119,76 +98,9 @@ function fixture(): string {
       "    true",
       "",
     ].join("\n"),
-  );
-  writeFileSync(join(dir, "hosts.json"), JSON.stringify({ [PLATFORM]: HOST_A }));
-  // The run writes under `.ci/`; ignoring it keeps the tree clean, which a
-  // remote-pool run in live-tree mode requires.
-  writeFileSync(join(dir, ".gitignore"), ".ci/\n");
-  git("init", "-q");
-  git("config", "user.email", "test@example.com");
-  git("config", "user.name", "test");
-  git("add", "-A");
-  git("commit", "-qm", "fixture");
-  git("remote", "add", "origin", "file:///nonexistent/origin.git");
-
-  const prevCwd = process.cwd();
-  // Never dialled: the coordinator refuses a wrapper that baked no agent source
-  // (a MISBUILT PACKAGE), so the suite has to supply one — but nothing ever
-  // resolves from it, because the lane that would is injected.
-  const env: Record<string, string> = {
-    ODU_HOSTS: join(dir, "hosts.json"),
-    ODU_STATE_DIR: join(dir, ".ci", "state"),
-    SURFACE_AGENT_FLAKE_REF: "path:/nonexistent",
-  };
-  const previous = new Map(
-    Object.keys(env).map((key) => [key, process.env[key]] as const),
-  );
-  process.chdir(dir);
-  Object.assign(process.env, env);
-  open.push({
-    dir,
-    restore: () => {
-      process.chdir(prevCwd);
-      for (const [key, value] of previous) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
-    },
   });
-  return dir;
-}
-
-function sha7Of(dir: string): string {
-  return spawnSync("git", ["rev-parse", "--short=7", "HEAD"], {
-    cwd: dir,
-    encoding: "utf-8",
-  }).stdout.trim();
-}
-
-/** One lane-local state frame, the shape a runner publishes. */
-function laneState(statuses: Record<string, NodeStatus>): PipelineState {
-  const ids = Object.keys(statuses);
-  return {
-    name: "ci",
-    sha7: "",
-    dirty: false,
-    order: ids,
-    nodes: Object.fromEntries(
-      ids.map((id) => {
-        const status = statuses[id] as NodeStatus;
-        return [
-          id,
-          {
-            ...pendingNode({ id, name: id, command: "true", needs: [] }),
-            status,
-            exitCode: status === "ok" ? 0 : null,
-            startedAt: status === "pending" ? null : 1_000,
-            durationMs: status === "ok" ? 5 : null,
-          },
-        ];
-      }),
-    ),
-  };
+  open.push(checkout);
+  return checkout.dir;
 }
 
 /** A lane the test drives by hand: its options are the configuration under
@@ -196,29 +108,6 @@ function laneState(statuses: Record<string, NodeStatus>): PipelineState {
 interface FakeLane {
   opts: LaneOptions;
   closed: boolean;
-}
-
-interface FakeLease extends LeaseHandle {
-  released: boolean;
-  /** Fire the lease's `lost` — the ssh drop seen from the venue hold. */
-  die: () => void;
-}
-
-function fakeLease(host: string): FakeLease {
-  let fire: () => void = () => {};
-  const lost = new Promise<void>((resolve) => {
-    fire = resolve;
-  });
-  const lease: FakeLease = {
-    host,
-    lost,
-    released: false,
-    release: () => {
-      lease.released = true;
-    },
-    die: () => fire(),
-  };
-  return lease;
 }
 
 /** The injected pair, plus everything the assertions read off them. */
@@ -267,52 +156,6 @@ function harness(opts: { hold?: () => Promise<void> } = {}) {
   return { lanes, leases, claimHosts, deps: { startLane, claimVenues } };
 }
 
-/** Poll the checkout socket until the coordinator answers. */
-async function dialUntilServing(
-  socketPath: string,
-  timeoutMs = 20_000,
-): Promise<NonNullable<Awaited<ReturnType<typeof dialRun>>>> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const dialed = await dialRun(socketPath);
-    if (dialed !== null) return dialed;
-    if (Date.now() > deadline) throw new Error("the coordinator never served");
-    await new Promise((r) => setTimeout(r, 25));
-  }
-}
-
-/** Follow the fan-in `nodes` cell the way every out-of-process reader does. */
-async function watchNodes(socketPath: string): Promise<{
-  statusOf: (namepath: string) => NodeStatus | undefined;
-  /** The run's node order, as namepaths on this platform. */
-  namepaths: () => string[];
-  close: () => Promise<void>;
-}> {
-  const dialed = await dialUntilServing(socketPath);
-  let latest: PipelineState | undefined;
-  void (async () => {
-    try {
-      for await (const state of subscribe(
-        dialed.client.surface.nodes.get(undefined),
-      )) {
-        latest = state;
-      }
-    } catch {
-      // The socket closes when the run exits; that is not a failure here.
-    }
-  })();
-  return {
-    statusOf: (namepath) => latest?.nodes[`${namepath}@${PLATFORM}`]?.status,
-    namepaths: () =>
-      (latest?.order ?? []).map((id) => id.slice(0, id.lastIndexOf("@"))),
-    close: () => dialed.close().catch(() => {}),
-  };
-}
-
-/** Where a node's checkout log lives. */
-const logPath = (dir: string, node: string): string =>
-  join(dir, ".ci", sha7Of(dir), PLATFORM, `${node}.log`);
-
 /** Drive a lane through alpha ok (log complete), beta running, gamma pending. */
 function alphaDoneBetaRunning(lane: FakeLane): void {
   lane.opts.onNodes(
@@ -355,58 +198,6 @@ function finishAll(lane: FakeLane, status: NodeStatus = "ok"): void {
  *  in these tests is not decoration: without it a node reported `ok` never
  *  reaches `ok` on the fan-in. */
 const laneFrame = (frame: NodeLogFrame): NodeLogFrame => frame;
-
-/** Wait for a condition, and fail with the RUN's own error if the run ends
- *  first. A coordinator that refused at startup (a misbuilt binary, an
- *  unparseable justfile) would otherwise surface as an anonymous poll timeout
- *  twenty seconds later, with the actual message swallowed by the promise
- *  nobody looked at. */
-async function waitForLive(
-  outcome: Promise<unknown>,
-  pred: () => boolean,
-  timeoutMs = 20_000,
-): Promise<void> {
-  await Promise.race([
-    waitFor(pred, timeoutMs),
-    outcome.then((result) => {
-      throw new Error(`the run ended before the test drove it: ${String(result)}`);
-    }),
-  ]);
-}
-
-/** Wait for the run to end — but only for a bounded while. A run whose lanes
- *  are hand-driven never settles once an assertion has stopped driving them,
- *  and a `finally` that waited forever would replace the assertion's message
- *  with a bare suite timeout. */
-async function settleOrGiveUp(outcome: Promise<unknown>): Promise<void> {
-  let backstop: ReturnType<typeof setTimeout> | undefined;
-  await Promise.race([
-    outcome,
-    new Promise((resolve) => {
-      backstop = setTimeout(resolve, 3_000);
-    }),
-  ]);
-  if (backstop !== undefined) clearTimeout(backstop);
-}
-
-/**
- * Read a file the RUN writes, once it exists.
- *
- * Every assertion in this file drives the run through an in-process seam and
- * then reads a `.ci` artifact — but the status a test awaited and the bytes it
- * then reads travel on different paths, so the await does not imply the file.
- * On a fast machine it always does; on a slow, contended one (the macOS runner,
- * three separate times, three different assertions) it sometimes does not, and
- * the failure is an ENOENT that looks nothing like the property under test.
- *
- * Waiting weakens no assertion here: the content checks that follow still have
- * to hold, and a file that never appears fails on the deadline with its own
- * path named.
- */
-async function readWhenWritten(path: string): Promise<string> {
-  await waitFor(() => existsSync(path), 20_000);
-  return readFileSync(path, "utf-8");
-}
 
 describe.if(hasJust)("a remote primary lane that dies mid-run", () => {
   it("re-claims a venue, retries the unfinished nodes, and prepares what they build on privately", async () => {
@@ -496,18 +287,11 @@ describe.if(hasJust)("a remote primary lane that dies mid-run", () => {
       // passing late.
       await waitFor(() => nodes.statusOf("alpha") === "ok", 20_000);
       await waitFor(() => nodes.statusOf("beta") === "pending", 20_000);
-      const sha7 = sha7Of(dir);
-      // Sync, because two assertions below poll it inside a `waitFor`. A log
-      // the run has not written YET reads as empty rather than throwing, which
-      // is what makes it safe to poll: an ENOENT from inside a predicate is an
-      // exception, not a `false`, so it ends the wait instead of continuing it.
-      const logOf = (node: string): string => {
-        const path = join(dir, ".ci", sha7, PLATFORM, `${node}.log`);
-        return existsSync(path) ? readFileSync(path, "utf-8") : "";
-      };
-      expect(
-        await readWhenWritten(join(dir, ".ci", sha7, PLATFORM, "alpha.log")),
-      ).toContain("ALPHA OUTPUT");
+      // Sync, because two assertions below poll it inside a `waitFor`.
+      const logOf = (node: string): string => logIn(dir, node);
+      expect(await readWhenWritten(logPath(dir, "alpha"))).toContain(
+        "ALPHA OUTPUT",
+      );
       // The interruption is narrated where it SURVIVES. A node's log is
       // addressed by commit and the successor lane opens it with a `snapshot`
       // that resets the file, so `_ci-setup` — coordinator-owned, never reset
@@ -818,15 +602,6 @@ describe.if(hasJust)("a remote primary lane that dies mid-run", () => {
     }
   }, 60_000);
 });
-
-/** The final status of every node, from the run's timings artifact. */
-async function finalStatuses(dir: string): Promise<(node: string) => string | undefined> {
-  const timings = (await readWhenWritten(join(dir, ".ci", sha7Of(dir), "timings.jsonl")))
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line) as { node: string; status: string });
-  return (node) => timings.find((t) => t.node === `${node}@${PLATFORM}`)?.status;
-}
 
 describe.if(hasJust)("the work a moved lane builds on", () => {
   it("skips what needs a preparation that fails, and leaves the finished node alone", async () => {

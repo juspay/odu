@@ -93,20 +93,20 @@ export function planLaneMove(
 }
 
 /**
- * How many times a REMOTE primary lane may be rebuilt on a freshly claimed
- * venue after its link dies.
+ * How many lost machines a run may replace per platform — the primary's or an
+ * extra's alike — before the work a lost machine owed is marked errored.
  *
- * Two by default, i.e. three lanes in total. A budget rather than an unbounded
- * retry because a lane that dies on attach every time is a broken host, not a
- * flaky network, and re-claiming forever would spend a CI run's whole wall
- * clock discovering that. Two is enough to recover from the failure this exists
- * for — a dropped link, and then the unlucky second one — while a genuinely
- * sick box reaches a red verdict in minutes.
+ * Two by default. A budget rather than an unbounded retry because a machine
+ * that is lost on attach every time is a broken host, not a flaky network, and
+ * re-claiming forever would spend a CI run's whole wall clock discovering
+ * that. Two is enough to recover from the failure this exists for — a dropped
+ * link, and then the unlucky second one — while a genuinely sick box reaches a
+ * red verdict in minutes.
  *
  * `ODU_MAX_LANE_RESURRECTIONS` moves it without a release, the way
  * `ODU_LINGER_IDLE_MS` and `ODU_LEASE_MAX_HOLD_MS` move their budgets. **`0`
- * disables resurrection entirely** — a lane death terminalizes its platform on
- * the spot, exactly as it did before this feature existed — which makes it the
+ * disables moving entirely** — a lost machine's unfinished work is marked on
+ * the spot, exactly as a lane death did before this feature existed — which makes it the
  * field escape hatch as well as a tuning knob, so it is a reachable value and
  * not merely a small one. A value that is not a whole number of attempts is
  * refused rather than acted on: silently rounding an operator's `1.5` would be

@@ -90,13 +90,16 @@ import { pushEnvFor } from "../runner/pushResults";
 import {
   ExecutionRoster,
   type ExecutionLane,
+  type Machine,
 } from "./executionRoster";
 import {
+  hostSlotKey,
   leaseBurstSlots,
   type LeaseHandle,
   localHolderId,
 } from "./lease";
 import {
+  burstIdentity,
   claimPlatformsIndependently,
   claimVenues,
   type ClaimOutcome,
@@ -1096,11 +1099,18 @@ async function orchestrate(
     leases: LeaseHandle[];
   }
   const shardPlans = new Map<string, ShardPlan[]>();
-  const burstLeaseUsers = new Map<LeaseHandle, number>();
   const plansFor = (platform: string): readonly ShardPlan[] =>
     shardPlans.get(platform) ?? [];
   const planFor = (platform: string, rootId: string): ShardPlan | undefined =>
     plansFor(platform).find((plan) => plan.rootId === rootId);
+  /** The public node a primary-lane task runs as: a sharded root with more
+   *  than one shard runs there as shard 1 of N; everything else as itself. */
+  const primaryPublicId = (platform: string, laneId: string): string => {
+    const plan = planFor(platform, laneId);
+    return plan !== undefined && plan.total > 1
+      ? fanId(shardNamepath(laneId, 0, plan.total), platform)
+      : fanId(laneId, platform);
+  };
   /** The tasks a platform's primary lane runs before any shard topology
    *  exists. */
   const earlyTasksFor = (platform: string): TaskSpec[] =>
@@ -1492,18 +1502,6 @@ async function orchestrate(
     log: `\n[odu] ${detail}\n`,
   });
 
-  const releaseLease = (platform: string, lease: LeaseHandle): void =>
-    executions.releaseLease(platform, lease);
-  const releaseBurstLease = (platform: string, lease: LeaseHandle): void => {
-    const remaining = (burstLeaseUsers.get(lease) ?? 1) - 1;
-    if (remaining > 0) {
-      burstLeaseUsers.set(lease, remaining);
-      return;
-    }
-    burstLeaseUsers.delete(lease);
-    releaseLease(platform, lease);
-  };
-
   /** Mark unfinished nodes on a platform terminal — shared by operator lane
    *  cancel and infrastructure `onDead` (status/log strategy as data). */
   const terminalizePlatformNodes = (
@@ -1669,46 +1667,29 @@ async function orchestrate(
     opts?: { exclusivityLost?: boolean },
   ) => void = () => {};
 
-  /** A remote hold died mid-run (ssh drop, optional MAX_HOLD, remote kill):
-   *  exclusivity is gone and another laptop can claim the same flock.
-   *  Intentional `release()` does not fire `lost`. Called once per lease as the
-   *  claim hands it over — the claim now runs *after* this point (the socket
-   *  serves first, juspay/odu#84), so there is no set to sweep here.
+  /** A remote hold died mid-run (the machine gone, optional MAX_HOLD, remote
+   *  kill): exclusivity over that machine is gone and another run can claim
+   *  the same flock. Intentional `release()` does not fire `lost`. Called once
+   *  per lease as the run adopts it.
    *
-   *  Two answers, and which one applies is a property of the PLATFORM the
-   *  lease belongs to, not of the lease:
-   *
-   *   - a resurrectable platform (one remote primary lane, no shard fan-out)
-   *     re-claims. There is nothing to fail closed about: the flock is already
-   *     free on the box, so the run does not need to end — it needs another
-   *     box, which is the same thing a dead lane needs. Routing both signals to
-   *     `laneDied` is also what keeps ONE ssh drop from spending two
-   *     resurrections, since the episode latch admits only the first. A
-   *     platform that turns out to have nothing left to run ends there rather
-   *     than ending the run: exclusivity over a box no lane is using any more
-   *     is not something a finished platform still needs.
-   *   - everything else — a burst lease, a sharded platform, a localhost lane,
-   *     a lease the roster no longer knows — still fails the run closed, which
-   *     is what this watch has always done.
+   *  A lost lease is a lost MACHINE (`machineLost`), the same event a dead
+   *  lane under it is: one loss, whichever sign arrives first. Where the
+   *  platform's work can move, it moves — the flock is already free on the
+   *  box, so the run does not need to end, it needs another box. A lease the
+   *  run has already given back is news about a machine nobody is using, and
+   *  is dropped. Where the work cannot move (a localhost or agent-held
+   *  platform, a sharded one still collecting its machines), the run still
+   *  fails closed, which is what this watch has always done.
    *
    *  The platform is a PARAMETER: every caller registers a lease inside a loop
    *  that already names the platform it belongs to, so asking the roster to
-   *  scan for it back would buy an "unknown platform" case that cannot occur —
-   *  and pay for it with a sentinel episode and a nested conditional. */
+   *  scan for it back would buy an "unknown platform" case that cannot occur. */
   const watchLease = (platform: string, lease: LeaseHandle): void => {
-    const episode = episodeOf(platform);
     void lease.lost?.then(() => {
       const reason = `venue lease lost on ${shortHost(lease.host)}`;
-      // A lease from a superseded episode has already been accounted for — the
-      // run replaced the lane it belonged to and gave this box back. Its loss
-      // is news about a machine nobody is using, and taking the run down over
-      // it would undo the very resurrection that let it go.
-      if (episode !== episodeOf(platform)) return;
-      if (!burstLeaseUsers.has(lease) && isResurrectable(platform)) {
-        laneDied(platform, episode, reason);
-        return;
-      }
-      shutdown(1, reason, { exclusivityLost: true });
+      machineLost(platform, lease, reason, () =>
+        shutdown(1, reason, { exclusivityLost: true }),
+      );
     });
   };
 
@@ -2619,86 +2600,173 @@ async function orchestrate(
   // Once each TOTAL is fixed, `lane.extend` adds all roots with their immutable
   // shard environments to the same runner and workspace.
   const primaryLanes = new Map<string, Lane>();
-  /** Retire one lane: close it, forget its routes, and forget it exists. Every
-   *  registry this run keeps a lane in, updated in ONE place — a corpse left in
-   *  any one of them is a rerun dispatched to a closed session, a truncation
-   *  notice stamped on a node about to run again, or a `close()` on the teardown
-   *  sweep for an object nothing else references. */
-  const retireLane = (platform: string, lane: Lane): void => {
-    lane.close();
-    executions.dropLane(platform, lane);
-    primaryLanes.delete(platform);
-    createdLanes.delete(lane);
+  /** One extra lane: shard `index` (from 0) of a sharded root, running its
+   *  whole dependency closure on an extra machine. */
+  interface ExtraLane {
+    plan: ShardPlan;
+    index: number;
+  }
+  /** Which shard each extra lane runs — what a lost machine's lane owes is
+   *  read off it. */
+  const extraLanes = new Map<Lane, ExtraLane>();
+  /** Retire one machine: close every lane under its lease (`close()` never
+   *  calls `onDead`), forget their routes, give the lease back, and forget the
+   *  lanes in every registry this run keeps one in — a corpse left in any of
+   *  them is a rerun dispatched to a closed session, a truncation notice
+   *  stamped on a node about to run again, or a `close()` on the teardown sweep
+   *  for an object nothing else references. */
+  const retireMachine = (platform: string, lease: LeaseHandle): void => {
+    for (const handle of executions.retireMachine(platform, lease)) {
+      createdLanes.delete(handle);
+      extraLanes.delete(handle);
+      if (primaryLanes.get(platform) === handle) primaryLanes.delete(platform);
+    }
   };
   const buildLane = deps.startLane ?? startLane;
-  /** The venue claim, resolved once: the startup claim and every resurrection
-   *  re-claim go through the same call, with the same identity and the same
-   *  pool, because "get this platform a box" is one activity however many times
-   *  a run needs it done. */
+  /** The venue claim, resolved once: the startup claim and every re-claim for
+   *  a lost machine go through the same call, with the same identity and the
+   *  same pool, because "get this platform a box" is one activity however many
+   *  times a run needs it done. */
   const claimOne = deps.claimVenues ?? claimVenues;
+  /** The ask for capacity beyond the primary — the startup collection and
+   *  every replacement for a lost machine on a platform that still has another
+   *  live one. Never waits in line: it answers what is free now. */
+  const askBurst = deps.leaseBurstSlots ?? leaseBurstSlots;
+  /** The label a platform's extra machines are held under — the same one the
+   *  startup collection and a replacement use, so a holder line on a machine
+   *  reads the same whichever of the two took it. */
+  const burstLabel = (platform: string): string =>
+    shardRootsFor(platform)
+      .map((root) => root.id)
+      .join("+");
 
-  /** Which lane EPISODE a platform is currently on. A lane death and the loss
-   *  of the lease under it are the same event seen from two places — one ssh
-   *  drop kills both — so both must be able to trigger a resurrection, and
-   *  exactly one of them may. The counter is that latch: every trigger carries
-   *  the episode it belongs to, and a trigger from a superseded episode is
-   *  dropped. Cheaper than trying to correlate the two signals, and it also
-   *  covers the late straggler (a `lost` that resolves seconds after the lane
-   *  it belonged to was already replaced).
+  /** How many machines a platform has had REPLACED — the budget spent, one
+   *  step per move, primary or extra alike. Also the startup claim's epoch:
+   *  a platform whose number moved while its first claim was still settling
+   *  has already been given another machine (see `venueSuperseded`).
    *
-   *  It is also the count of resurrections SPENT: the episode only ever moves
-   *  in `resurrectLane`, one step per rebuild, so "which episode" and "how many
-   *  retries has this platform had" are the same number and are kept in one
-   *  place. */
+   *  It is no longer the latch against one loss being acted on twice. A
+   *  machine's lease and the lanes under it die together, so one loss is
+   *  usually several signs; the first retires the machine and gives its lease
+   *  back, and the roster no longer knowing the lease is what drops every later
+   *  sign — a latch that cannot drift from what the run actually holds. */
   const laneEpisode = new Map<string, number>();
   const episodeOf = (platform: string): number => laneEpisode.get(platform) ?? 0;
   /** The retry budget, read ONCE per run: an operator editing
-   *  `ODU_MAX_LANE_RESURRECTIONS` mid-run must not have one death judged
+   *  `ODU_MAX_LANE_RESURRECTIONS` mid-run must not have one loss judged
    *  against a different budget than the next, or narrated with a different
-   *  "of N" than the attempt before it. */
+   *  "of N" than the move before it. */
   const maxResurrections = maxLaneResurrections();
   /** Platforms whose primary lane actually started OFF-box. Recorded once, at
    *  the lane start that decides it, because it must stay answerable while a
-   *  resurrection has emptied `lanesByPlatform`. */
+   *  move has emptied `lanesByPlatform`. */
   const remotePlatforms = new Set<string>();
+  /** Sharded platforms whose lanes the lane loop has started: from here on a
+   *  lost machine is replaced rather than ending the run. */
+  const lanesStarted = new Set<string>();
 
   /**
-   * May this platform be rebuilt on a fresh venue at all?
+   * May a lost machine's work on this platform move to another machine?
    *
-   * Deliberately narrow, and the same shape `--linger` refuses sharding with:
-   * a REMOTE primary lane this run CLAIMED, on a platform with no sharded
-   * recipe. A localhost lane's "link" is a pipe to a child of this process — if
-   * it died, re-claiming localhost changes nothing about why. A sharded
-   * platform has several lanes and several leases holding one immutable TOTAL
-   * between them; rebuilding one of them is a different feature, not this one.
-   * An agent-held platform (`odu ci lease`) is excluded by the same rule that
-   * keeps it out of `platformsToClaim`: its box is the operator's pin, held
-   * outside this run's roster, and claiming a DIFFERENT one for it would move
-   * the work off the machine they are iterating on and strand their lease.
+   * A REMOTE platform this run CLAIMED. A localhost lane's "link" is a pipe to
+   * a child of this process — if it died, re-claiming localhost changes
+   * nothing about why. An agent-held platform (`odu ci lease`) is excluded by
+   * the same rule that keeps it out of `platformsToClaim`: its box is the
+   * operator's pin, held outside this run's roster, and claiming a DIFFERENT
+   * one for it would move the work off the machine they are iterating on and
+   * strand their lease.
+   *
+   * A sharded platform qualifies once the lane loop has started its lanes.
+   * Before that its extra machines are still being collected and its shard
+   * total is not fixed, and a loss there still ends the run.
    *
    * Both facts are read from sets fixed before they could move — the claim
    * split, and the host the primary lane actually started on. `lanesByPlatform`
-   * cannot answer either: a resurrection empties it for the whole duration of
-   * the re-claim, which is exactly the window a lease watcher asks in.
+   * cannot answer either: a move empties it for the whole duration of a
+   * re-claim, which is exactly the window a lease watcher asks in.
    *
    * Deliberately says nothing about the node STATUSES: whether there is any
    * work left is a question that can only be asked honestly once the verdict
    * gate has published what it is holding, which is a side effect and belongs
-   * to the caller that is committing to a retry.
+   * to the caller that is committing to a move.
    */
-  const isResurrectable = (platform: string): boolean =>
+  const movable = (platform: string): boolean =>
     claimablePlatforms.has(platform) &&
     remotePlatforms.has(platform) &&
-    shardRootsFor(platform).length === 0;
+    (shardRootsFor(platform).length === 0 || lanesStarted.has(platform));
 
-  /** What a fresh lane for this platform would run, by `planLaneMove`'s rule:
-   *  what the dead lane owed, and the finished work that builds on, prepared
-   *  again privately. Every task is judged by its own public node. */
-  const laneMoveFor = (platform: string, state: PipelineState): LaneMove =>
-    planLaneMove(
-      tasksByPlatform.get(platform) ?? [],
-      (taskId) => state.nodes[fanId(taskId, platform)]?.status,
+  /** The primary lane's whole task list: every task of the platform, each
+   *  sharded root as shard 1 of its fixed total. */
+  const primaryTasksFor = (platform: string): TaskSpec[] =>
+    plansFor(platform).reduce(
+      (tasks, plan) => tasksForShard(tasks, plan.rootId, 0, plan.total),
+      [...(tasksByPlatform.get(platform) ?? [])],
     );
+
+  /** What a lost machine's lanes owed, read off one snapshot taken after the
+   *  machine's held verdicts were published. */
+  interface MachineDebt {
+    /** The primary lane's work by `planLaneMove`'s rule — owed tasks and the
+     *  finished work they build on — or null when no primary lane ran here or
+     *  it owed nothing. */
+    primary: LaneMove | null;
+    /** The extra lanes that owe their whole task list: their root had not
+     *  finished. */
+    extras: ExtraLane[];
+    /** Every node the moved lanes run again: owed public nodes, private
+     *  preparation nodes, and each owed extra lane's own nodes. */
+    owed: string[];
+    /** Nodes of the machine still `pending`/`running` that no lane owes — a
+     *  prerequisite of theirs finished badly — so a move leaves them behind. */
+    stranded: string[];
+  }
+
+  /** Read what `machine` owed. An extra lane owes everything if its root node
+   *  is still `pending` or `running`, and nothing otherwise. The primary lane
+   *  owes what `planLaneMove` says over its whole task list, each task judged
+   *  by the node it runs as — a sharded root by its `root[1-of-N]`, never by
+   *  the aggregate. */
+  const debtOf = (
+    platform: string,
+    machine: Machine,
+    state: PipelineState,
+  ): MachineDebt => {
+    const unfinished = (id: string): boolean => {
+      const status = state.nodes[id]?.status;
+      return status !== undefined && NON_TERMINAL_STATUSES.has(status);
+    };
+    let primary: LaneMove | null = null;
+    const extras: ExtraLane[] = [];
+    const owed = new Set<string>();
+    for (const lane of machine.lanes) {
+      const extra = extraLanes.get(lane.handle);
+      if (extra !== undefined) {
+        const projection = shardLaneProjection(platform, extra.plan, extra.index);
+        if (!unfinished(projection.rootId)) continue;
+        extras.push(extra);
+        for (const id of projection.nodeIds) owed.add(id);
+        continue;
+      }
+      const move = planLaneMove(
+        primaryTasksFor(platform),
+        (taskId) => state.nodes[primaryPublicId(platform, taskId)]?.status,
+      );
+      if (move.tasks.length === move.prepared.size) continue;
+      primary = move;
+      for (const task of move.tasks) {
+        owed.add(
+          move.prepared.has(task.id)
+            ? fanId(preparationNamepath(task.id), platform)
+            : primaryPublicId(platform, task.id),
+        );
+      }
+    }
+    const setupId = fanId(SETUP, platform);
+    const stranded = [
+      ...new Set(machine.lanes.flatMap((lane) => [...lane.routes.keys()])),
+    ].filter((id) => id !== setupId && unfinished(id) && !owed.has(id));
+    return { primary, extras, owed: [...owed], stranded };
+  };
 
   /** Give each task a moved lane prepares again its private node: reopened
    *  as a new attempt when an earlier move on this platform already added it,
@@ -2763,248 +2831,361 @@ async function orchestrate(
     }
   };
 
-  /**
-   * A lane episode ended badly. Either this platform gets a fresh venue and
-   * retries what it had not finished, or it is terminalized the way a dead lane
-   * has always been.
-   *
-   * The two callers are the lane's own `onDead` and a venue lease's `lost`. The
-   * lease used to shut the whole RUN down here, and for a sharded or localhost
-   * platform it still does — but for a platform that can be resurrected there
-   * is nothing to fail closed about: the flock the run lost is already free on
-   * the box, so the honest response is to go and claim one again rather than to
-   * exit 1 over a network hiccup.
-   */
-  const laneDied = (platform: string, episode: number, reason: string): void => {
-    if (!laneAccepting(platform)) return;
-    if (episode !== episodeOf(platform)) return;
-    // The episode IS the retry count (see `laneEpisode`), and `episode` is the
-    // current one — the guard above just said so.
-    const spent = episode;
-    if (spent < maxResurrections && isResurrectable(platform)) {
-      // The claim window opens BEFORE the gate is drained, not after: publishing
-      // held verdicts can make every node on a single-platform run terminal for
-      // an instant, and a `wait_for_settle` looking in that instant would call
-      // a run over that is about to claim another box. Closed again below if
-      // this turns out not to be a retry after all.
-      beginClaim(platform);
-      try {
-        // Now the statuses tell the truth about what finished, so what is left
-        // is answerable — and a node whose `ok` was merely in flight is not
-        // about to be dragged back to `pending`.
-        verdicts.releaseAll((id) => onPlatform(id, platform));
-        // ONE snapshot, threaded as a value: "what was unfinished when the lane
-        // died" and "which nodes were cut off mid-recipe" are two halves of one
-        // decision, and reading the store twice would leave them agreeing only
-        // because nothing happens to await in between.
-        const state = store.get();
-        const move = laneMoveFor(platform, state);
-        if (move.tasks.length > move.prepared.size) {
-          // `resurrectLane` opens a window of its own for the claim it starts,
-          // so the count never reaches zero across the handover.
-          resurrectLane(platform, episode, reason, move, state);
-          return;
-        }
-      } finally {
-        // ONE exit, whichever way the branch above goes: an unpaired
-        // `beginClaim` suppresses every future settle and hangs the run.
-        endClaim(platform);
-      }
-      // Nothing was left to retry: the lane died owing this platform nothing,
-      // and the terminalize below is a no-op over an all-terminal node set —
-      // reached only so the settle the held window suppressed is re-judged.
+  /** The sentence a lost machine's work is marked with. An unsharded
+   *  platform's one machine IS its lane, and it keeps the wording it has
+   *  always printed. */
+  const lossHead = (platform: string, host: string, reason: string): string =>
+    shardRootsFor(platform).length === 0
+      ? `lane died: ${reason}`
+      : `machine ${shortHost(host)} lost: ${reason}`;
+
+  /** Mark `ids` — work a lost machine owed and nothing will run — terminal:
+   *  `errored` if it was running, `skipped` if it never started, with `line`
+   *  in its log, sealed BEFORE its verdict is released (the order the verdict
+   *  gate exists to impose: a terminal status over an open log promises a
+   *  finished node whose output is still on the wire). `_ci-setup` is marked
+   *  but not sealed: the run still narrates into it. */
+  const markLost = (
+    platform: string,
+    ids: readonly string[],
+    line: string,
+  ): void => {
+    const state = store.get();
+    for (const id of ids) {
+      const status = state.nodes[id]?.status;
+      // A private node a move would have added does not exist yet.
+      if (status === undefined) continue;
+      const unfinished = status === "pending" || status === "running";
+      if (unfinished) appendLocal(id, `\n[odu] ${line}\n`);
+      if (splitFanId(id).namepath !== SETUP) sealNodeLogs(id);
+      if (!unfinished) continue;
+      verdicts.release(id);
+      updateNode(id, {
+        status: status === "running" ? "errored" : "skipped",
+        exitCode: 1,
+      });
     }
-    // Why the run stopped trying belongs in the death line, not only in the
-    // absence of a further attempt: "lane died" on the third identical death
-    // reads like the first, and an operator looking at a red platform should
-    // not have to count `_ci-setup` entries to learn that odu had already
-    // moved this work twice.
-    const exhausted =
-      spent >= maxResurrections
-        ? ` (gave up after ${maxResurrections} lane resurrections)`
-        : "";
-    const strategy = laneDeath(`lane died: ${reason}${exhausted}`);
-    // The lane narration too, and for the same reason the retries are narrated
-    // there: `_ci-setup`'s log is the one place this platform's whole venue
-    // story is told in order, and a story that stops mid-retry is the one shape
-    // it must not have. Only when a budget was actually spent — an ordinary
-    // one-shot lane death says nothing new here.
-    if (exhausted !== "") {
-      setupLine(`[odu] lane died: ${reason}${exhausted}`, platform);
-    }
+    for (const plan of plansFor(platform)) refreshShardAggregate(platform, plan);
+  };
+
+  /** End a platform the way a dead lane always has: every unfinished node
+   *  `errored`/`skipped` with `detail`, every lane closed, every lease given
+   *  back. Deferred while a claim for it is still in flight (see
+   *  `claimInFlight`). */
+  const stopPlatform = (platform: string, detail: string): void => {
+    const strategy = laneDeath(detail);
     executions.cancel(platform);
     if (claimInFlight(platform)) deferredPlatformStops.set(platform, strategy);
     else terminalizePlatformNodes(platform, strategy);
     checkSettled();
   };
 
+  /** No machine takes this work. When the platform holds no other machine the
+   *  platform is done (`stopPlatform`); otherwise only `ids` are marked, and
+   *  the lanes on the other machines keep running. The run is never shut down
+   *  for it. */
+  const giveUp = (
+    platform: string,
+    ids: readonly string[],
+    detail: string,
+  ): void => {
+    if (executions.heldLeases(platform).length === 0) {
+      stopPlatform(platform, detail);
+      return;
+    }
+    markLost(platform, ids, detail);
+    checkSettled();
+  };
+
   /**
-   * Rebuild this platform on a freshly claimed venue, rerunning only what it
-   * had not finished.
+   * A machine is lost: its lease's `lost`, or `onDead` from any lane under it.
+   * The THREE callers — `watchLease` and the two lanes' `onDead` — all come
+   * here, and the first retires the machine; the roster no longer knowing its
+   * lease is what drops every later sign of the same loss.
    *
-   * Called by `laneDied` with the settle window already held and the verdict
-   * gate already drained, so `move` describes what really is unfinished.
-   * The order of what follows is load-bearing:
+   * `cannotMove` is what that sign means when the platform's work cannot move
+   * (see `movable`): a lease lost there still fails the run closed; a lane
+   * dead there ends its platform or its own shard, as it always has.
    *
-   *   1. Take the episode forward FIRST, so the other trigger for this same ssh
-   *      drop — the lane's `onDead` if the lease got here first, or vice versa
-   *      — is dropped rather than spending a second resurrection.
-   *   2. Narrate into `_ci-setup`, which is the ONE log this platform's whole
-   *      venue story is told in — including which nodes were cut off
-   *      mid-recipe. Not into those nodes' own logs: a node's log is addressed
-   *      by commit, and the successor lane opens its subscription with a
-   *      `snapshot` frame that RESETS the file (`nodeLogSink.reset` is a
-   *      truncating write), so a notice written there is erased by the very
-   *      retry it announces.
-   *   3. Only then close the corpse, give its lease back, and re-open the
-   *      provisioning bracket. The old lane is closed WITHOUT `onDead` —
-   *      `close()` latches the lane quiet, so its own death cannot come back
-   *      around as a second trigger for the episode we are already handling.
-   *   4. The retried nodes move LAST, once a venue is actually in hand. A reset
-   *      to `pending` before the claim resolves would have a claim FAILURE
+   * Otherwise the machine is retired whole — every lane under it closed, its
+   * lease given back — and what its lanes owed (`debtOf`) moves to ONE other
+   * machine (`moveMachine`), within the platform's budget. The flock the run
+   * lost is already free on that box, so there is nothing to fail closed
+   * about; what the work needs is another box.
+   */
+  const machineLost = (
+    platform: string,
+    lease: LeaseHandle | null,
+    reason: string,
+    cannotMove: () => void,
+  ): void => {
+    if (!laneAccepting(platform)) return;
+    const machine =
+      lease === null ? undefined : executions.machine(platform, lease);
+    // Already retired: a later sign of a loss already acted on.
+    if (lease !== null && machine === undefined) return;
+    if (machine === undefined || !movable(platform)) {
+      cannotMove();
+      return;
+    }
+    /** What follows once the claim window is closed again — a give-up
+     *  re-judges settle, which an open window would suppress. */
+    let then: () => void = () => {};
+    // The claim window opens BEFORE the gate is drained, not after: publishing
+    // held verdicts can make every node on a single-platform run terminal for
+    // an instant, and a `wait_for_settle` looking in that instant would call a
+    // run over that is about to move to another box.
+    beginClaim(platform);
+    try {
+      const routed = new Set(
+        machine.lanes.flatMap((lane) => [...lane.routes.keys()]),
+      );
+      // Now the statuses tell the truth about what finished, so what is owed
+      // is answerable — and a node whose `ok` was merely in flight is not
+      // about to be dragged back to `pending`.
+      verdicts.releaseAll((id) => routed.has(id));
+      // ONE snapshot, threaded as a value: what was owed and which nodes were
+      // cut off mid-recipe are two halves of one decision.
+      const state = store.get();
+      const debt = debtOf(platform, machine, state);
+      retireMachine(platform, machine.lease);
+      const head = lossHead(platform, machine.lease.host, reason);
+      const lost = [
+        ...debt.owed,
+        ...debt.stranded,
+        ...(machine.primary ? [fanId(SETUP, platform)] : []),
+      ];
+      const spent = episodeOf(platform);
+      if (debt.primary === null && debt.extras.length === 0) {
+        // Nothing owed: the machine is retired, and that is all.
+        then = () => giveUp(platform, lost, head);
+      } else if (spent >= maxResurrections) {
+        // Why the run stopped moving belongs in the line itself: the third
+        // identical loss reads like the first otherwise, and an operator
+        // looking at a red node should not have to count moves to learn odu
+        // had already made them.
+        const exhausted =
+          shardRootsFor(platform).length === 0
+            ? ` (gave up after ${maxResurrections} lane resurrections)`
+            : ` — not moved: ${maxResurrections} of ${maxResurrections} machine moves already made for ${platform} (ODU_MAX_LANE_RESURRECTIONS)`;
+        setupLine(`[odu] ${head}${exhausted}`, platform);
+        then = () => giveUp(platform, lost, `${head}${exhausted}`);
+      } else {
+        if (debt.stranded.length > 0) markLost(platform, debt.stranded, head);
+        moveMachine(platform, machine, debt, reason, state, spent + 1, lost);
+      }
+    } finally {
+      // ONE exit, whichever way the branch above goes: an unpaired
+      // `beginClaim` suppresses every future settle and hangs the run.
+      endClaim(platform);
+    }
+    then();
+  };
+
+  /**
+   * Move what a lost machine owed to one other machine.
+   *
+   * WHERE: while the platform still holds another live machine, one free slot
+   * is asked for without waiting (`askBurst`, `limit: 1`), never one this run
+   * already holds — work never moves in with a machine that already has lanes.
+   * With no other live machine, the platform is claimed again (`claimOne`),
+   * which waits in line unless `--no-wait`.
+   *
+   * Called by `machineLost` with the settle window held, the gate drained and
+   * the machine already retired. The order of what follows is load-bearing:
+   *
+   *   1. Spend the budget FIRST, so the move is counted however it ends.
+   *   2. Narrate into `_ci-setup`, the ONE log a platform's venue story is told
+   *      in. Not into the owed nodes' own logs: a node's log is addressed by
+   *      commit, and the successor lane opens its subscription with a
+   *      `snapshot` frame that RESETS the file, so a notice written there is
+   *      erased by the very retry it announces.
+   *   3. The owed nodes move LAST, once a machine is actually in hand. A reset
+   *      to `pending` before the ask resolves would have a FAILURE to find one
    *      overlay `pending` → `skipped` on the node that really died
    *      mid-recipe — reporting a red platform as merely incomplete. The
-   *      preparation's private nodes appear (or reopen) at the same moment,
-   *      for the same reason.
+   *      preparation's private nodes appear (or reopen) at the same moment.
    */
-  const resurrectLane = (
+  const moveMachine = (
     platform: string,
-    episode: number,
+    lost: Machine,
+    debt: MachineDebt,
     reason: string,
-    move: LaneMove,
-    /** The one snapshot `laneDied` decided from — not re-read here, so both
-     *  halves of that decision describe the same instant by construction. */
+    /** The one snapshot `machineLost` decided from. */
     state: PipelineState,
+    attempt: number,
+    /** What is marked if no machine takes the work. */
+    lostIds: readonly string[],
   ): void => {
-    const attempt = episode + 1;
     laneEpisode.set(platform, attempt);
     beginClaim(platform);
-
-    setupLine(
-      `[odu] lane died: ${reason} — reclaiming a venue and retrying unfinished` +
-        ` nodes (attempt ${attempt} of ${maxResurrections})`,
-      platform,
-    );
-    const retryIds = new Set(
-      move.tasks
-        .filter((task) => !move.prepared.has(task.id))
-        .map((task) => fanId(task.id, platform)),
-    );
-    const cutOff = state.order.filter(
-      (id) => onPlatform(id, platform) && state.nodes[id]?.status === "running",
-    );
-    if (cutOff.length > 0) {
+    const head = lossHead(platform, lost.lease.host, reason);
+    if (shardRootsFor(platform).length === 0) {
       setupLine(
-        `[odu] cut off mid-recipe, re-running from the start: ${cutOff
-          .map((id) => splitFanId(id).namepath)
-          .join(", ")}`,
+        `[odu] lane died: ${reason} — reclaiming a venue and retrying unfinished` +
+          ` nodes (attempt ${attempt} of ${maxResurrections})`,
         platform,
       );
+      const cutOff = debt.owed.filter(
+        (id) => state.nodes[id]?.status === "running",
+      );
+      if (cutOff.length > 0) {
+        setupLine(
+          `[odu] cut off mid-recipe, re-running from the start: ${cutOff
+            .map((id) => splitFanId(id).namepath)
+            .join(", ")}`,
+          platform,
+        );
+      }
     }
 
-    const dead = primaryLanes.get(platform);
-    if (dead !== undefined) retireLane(platform, dead);
-    // Release on a lost lease is a tolerated no-op; on a lease that merely
-    // outlived its lane it is the whole point — the box must be free before we
-    // queue for one, or a single-host pool waits on itself.
-    executions.releaseLeases(platform);
+    /** A whole-run teardown or an operator's cancel that landed while the ask
+     *  was out owns this platform now: hand back what came, and (for a
+     *  cancel) apply the stop it deferred. */
+    const abandoned = (leases: readonly LeaseHandle[]): boolean => {
+      if (shuttingDown) {
+        for (const lease of leases) lease.release();
+        return true;
+      }
+      if (!executions.isCancelled(platform)) return false;
+      for (const lease of leases) lease.release();
+      terminalizePlatformNodes(
+        platform,
+        deferredPlatformStops.get(platform) ?? CANCELLED_BY_OPERATOR,
+      );
+      checkSettled();
+      return true;
+    };
 
-    // Re-open the provisioning bracket so the new claim narrates into it and
-    // the new runner's setup verdict has somewhere to land (`finishSetup`
-    // refuses a node that is already terminal, exactly as `startSetup` refuses
-    // one that is already running).
-    updateNode(fanId(SETUP, platform), REOPENED);
-    startSetup(platform);
-
-    // The roster says `claiming` again while it is true, from the same builder
-    // the startup claim publishes through.
-    delete lanesByPlatform[platform];
-    publishRoster(true);
+    const others = executions.heldLeases(platform);
+    if (others.length === 0) {
+      if (lost.primary) {
+        // Re-open the provisioning bracket so the claim narrates into it and
+        // the new runner's setup verdict has somewhere to land.
+        updateNode(fanId(SETUP, platform), REOPENED);
+        startSetup(platform);
+        // The roster says `claiming` again while it is true.
+        delete lanesByPlatform[platform];
+        publishRoster(true);
+      }
+      void (async () => {
+        const outcome = await claimOne({
+          repoRoot,
+          pools: resolvedPools,
+          platforms: [platform],
+          identity: { holder: localHolderId(), run: runLabel },
+          noWait: args.noWait,
+          runLabel,
+          onLine: setupLine,
+          resolveDrvPath: laneRunnerDrvPath,
+        });
+        endClaim(platform);
+        // `claiming` does not survive this claim on ANY exit below.
+        publishRoster(false);
+        if (abandoned(outcome.ok ? outcome.leases : [])) return;
+        const lease = outcome.ok ? outcome.leases[0] : undefined;
+        const host = outcome.ok ? outcome.lanes[platform] : undefined;
+        if (lease === undefined || host === undefined) {
+          // No second machine: and no budget is spent retrying the claim
+          // itself. `claimOne` has already waited in line for a free box, so
+          // a failure here is the pool answering that this platform has no
+          // venue; looping over that answer would turn a fast honest red into
+          // minutes of silence.
+          giveUp(
+            platform,
+            lostIds,
+            outcome.ok
+              ? `${head}\n[odu] the claim answered no machine for ${platform}`
+              : `${head}\n[odu] ${outcome.error.message}`,
+          );
+          return;
+        }
+        restartOn(platform, lease, host, lost, debt, reason, attempt);
+        checkSettled();
+      })();
+      return;
+    }
 
     void (async () => {
-      const outcome = await claimOne({
-        repoRoot,
-        pools: resolvedPools,
-        platforms: [platform],
-        identity: { holder: localHolderId(), run: runLabel },
-        noWait: args.noWait,
-        runLabel,
-        onLine: setupLine,
+      const found = await askBurst({
+        platform,
+        pool: resolvedPools.hosts[platform] ?? [],
+        identity: burstIdentity(
+          { holder: localHolderId(), run: runLabel },
+          burstLabel(platform),
+        ),
+        limit: 1,
+        exclude: new Set(
+          others.map((held) => hostSlotKey(held.host, held.slot ?? 0)),
+        ),
+        occupiedHosts: new Set(others.map((held) => held.host)),
+        onLine: (line) => setupLine(line, platform),
         resolveDrvPath: laneRunnerDrvPath,
-      });
+      }).catch((): LeaseHandle[] => []);
       endClaim(platform);
-      // `claiming` does not survive this claim on ANY exit below — the same
-      // property `rosterFrom` gives the startup claim, restored here rather
-      // than left to three branches to remember. Without it a failed re-claim
-      // leaves the platform advertised as provisioning forever, and
-      // `finalizeRunRecord` (which builds its `lanes` from `leasedLanes`) drops
-      // it from the durable record entirely.
+      if (abandoned(found)) return;
+      const [lease, ...surplus] = found;
+      for (const extra of surplus) extra.release();
+      if (lease === undefined) {
+        giveUp(platform, lostIds, `${head} — no free machine to move its work to`);
+        return;
+      }
+      restartOn(platform, lease, lease.host, lost, debt, reason, attempt);
+      checkSettled();
+    })();
+  };
+
+  /** Start what a lost machine owed on the machine that replaces it: adopt the
+   *  lease as startup does, reopen exactly the owed nodes, and start the
+   *  primary lane by `planLaneMove`'s rule and one extra lane per owed shard,
+   *  each with the index and total it had. */
+  const restartOn = (
+    platform: string,
+    lease: LeaseHandle,
+    host: string,
+    lost: Machine,
+    debt: MachineDebt,
+    reason: string,
+    attempt: number,
+  ): void => {
+    if (!executions.addLease(platform, lease, lost.primary ? "primary" : "extra")) {
+      lease.release();
+      return;
+    }
+    acquiredLeases.push(lease);
+    watchLease(platform, lease);
+    const sharded = shardRootsFor(platform).length > 0;
+    const moved =
+      `[odu] machine ${shortHost(lost.lease.host)} lost: ${reason} — its work` +
+      ` moved to ${shortHost(host)} (move ${attempt} of ${maxResurrections})`;
+    /** A genuine restart: what is in the node's attempt and log belongs to an
+     *  invocation that no longer exists. Reset HERE, where the decision is
+     *  made, rather than by the successor lane's opening `snapshot` frame — a
+     *  party that does not know a move happened deciding what this file
+     *  contains. */
+    const reopen = (id: string): void => {
+      updateNode(id, REOPENED);
+      history.resetNode(
+        id,
+        "the lane running this node died; it was re-run on another venue",
+      );
+      nodeHosts.set(id, host);
+      resetLocal(id, "");
+    };
+    const move = debt.primary;
+    if (move !== null) {
+      for (const task of move.tasks) {
+        if (!move.prepared.has(task.id)) reopen(primaryPublicId(platform, task.id));
+      }
+      lanesByPlatform[platform] = host;
       publishRoster(false);
-      // A whole-run teardown owns every terminal decision from the moment it
-      // starts; hand the box back and say nothing else (the startup claim's
-      // continuation does exactly this).
-      if (shuttingDown) {
-        if (outcome.ok) for (const lease of outcome.leases) lease.release();
-        return;
+      const setupId = fanId(SETUP, platform);
+      if (store.get().nodes[setupId]?.status !== "running") {
+        updateNode(setupId, REOPENED);
       }
-      // A cancel that landed while we were queueing could not release a lease
-      // the claim had not handed over yet — so it deferred, and this is where
-      // its verdict is applied, with the box given straight back.
-      if (executions.isCancelled(platform)) {
-        if (outcome.ok) for (const lease of outcome.leases) lease.release();
-        terminalizePlatformNodes(
-          platform,
-          deferredPlatformStops.get(platform) ?? CANCELLED_BY_OPERATOR,
-        );
-        checkSettled();
-        return;
-      }
-      if (!outcome.ok) {
-        // No second machine for the retry: the run is out of options for this
-        // platform and says so through the same path a dead lane takes.
-        //
-        // And it does NOT spend a resurrection retrying the claim itself,
-        // deliberately: `claimOne` has already waited in line for a free box
-        // (that is what `noWait: false` means, and its own idle/ceiling bounds
-        // govern how long), so a failure here is not "the pool was momentarily
-        // full" — it is the pool answering that this platform has no venue.
-        // Looping the budget over that answer would re-ask a question already
-        // asked patiently, and turn a fast honest red into minutes of silence.
-        // The budget counts LANE deaths, which is a different failure with a
-        // different cure.
-        executions.cancel(platform);
-        terminalizePlatformNodes(
-          platform,
-          laneDeath(`lane died: ${reason}\n[odu] ${outcome.error.message}`),
-        );
-        checkSettled();
-        return;
-      }
-      // The venue is in hand, so the retried nodes may finally move. Terminal
-      // nodes are untouched — `ok` keeps its verdict AND its log, and a
-      // `skipped` node that is coming back is already in `retryIds` as
-      // `pending`.
-      const nextHost = outcome.lanes[platform];
-      for (const id of retryIds) {
-        updateNode(id, REOPENED);
-        // A genuine restart: this node was RUNNING when its lane died, so its
-        // attempt is still open and the successor lane's output must not land
-        // on top of what the dead one produced. Seal it and rotate.
-        history.resetNode(
-          id,
-          "the lane running this node died; it was re-run on another venue",
-        );
-        // And so does the log: what is in it belongs to an invocation that no
-        // longer exists. Reset HERE, where the decision to re-run is made,
-        // rather than leaving it to the successor lane's opening `snapshot`
-        // frame — a party that does not know a resurrection happened deciding
-        // what this file contains.
-        if (nextHost === undefined) nodeHosts.delete(id);
-        else nodeHosts.set(id, nextHost);
-        resetLocal(id, "");
-      }
-      if (move.prepared.size > 0 && nextHost !== undefined) {
-        installPreparation(platform, move, nextHost);
+      if (sharded) setupLine(moved, platform);
+      if (move.prepared.size > 0) {
+        installPreparation(platform, move, host);
         setupLine(
           "[odu] preparing again, privately, the finished work the retried" +
             ` nodes build on: ${move.tasks
@@ -3014,9 +3195,14 @@ async function orchestrate(
           platform,
         );
       }
-      acceptClaim(platform, outcome, move);
-      checkSettled();
-    })();
+      startPrimaryLane(platform, host, move.tasks, move.prepared);
+    }
+    for (const extra of debt.extras) {
+      const projection = shardLaneProjection(platform, extra.plan, extra.index);
+      for (const id of projection.nodeIds) reopen(id);
+      appendLocal(projection.setupId, `${moved}\n`);
+      startExtraLane(platform, extra.plan, extra.index, lease);
+    }
   };
 
   const laneSource = (host: string) => {
@@ -3046,24 +3232,19 @@ async function orchestrate(
     nodeHosts.set(fanId(SETUP, platform), host);
     startSetup(platform);
     const setupId = fanId(SETUP, platform);
-    const publicMainId = (laneId: string): string => {
-      if (prepared.has(laneId)) {
-        return fanId(preparationNamepath(laneId), platform);
-      }
-      const plan = planFor(platform, laneId);
-      return plan !== undefined && plan.total > 1
-        ? fanId(shardNamepath(laneId, 0, plan.total), platform)
-        : fanId(laneId, platform);
-    };
+    const publicMainId = (laneId: string): string =>
+      prepared.has(laneId)
+        ? fanId(preparationNamepath(laneId), platform)
+        : primaryPublicId(platform, laneId);
     for (const task of tasks) {
       if (!prepared.has(task.id)) nodeHosts.set(fanId(task.id, platform), host);
       nodeHosts.set(publicMainId(task.id), host);
     }
     const local = isLocalHost(host);
     if (!local) remotePlatforms.add(platform);
-    // Which episode this lane IS. Read now, so the death of a lane that has
-    // already been replaced cannot be mistaken for the death of its successor.
-    const episode = episodeOf(platform);
+    // The machine this lane runs on: the platform's primary lease, or none
+    // for a localhost or agent-held lane.
+    const lease = executions.primaryLease(platform);
     const lane = buildLane({
       platform,
       host,
@@ -3130,10 +3311,14 @@ async function orchestrate(
           resetLocal(id, frame.text, stream);
         }
       },
-      // A broken link is no longer the end of this platform: `laneDied` decides
-      // between a fresh venue and a red verdict, and it is the SAME decision
-      // the venue lease's `lost` reaches — one episode, one outcome.
-      onDead: (error) => laneDied(platform, episode, error),
+      // A broken link is a lost MACHINE: `machineLost` decides between another
+      // machine and a red verdict, the SAME decision the venue lease's `lost`
+      // reaches — one loss, one outcome. Where the work cannot move, the
+      // platform ends, as a dead lane always has.
+      onDead: (error) =>
+        machineLost(platform, lease, error, () =>
+          stopPlatform(platform, `lane died: ${error}`),
+        ),
     });
     createdLanes.add(lane);
     executions.addLane(
@@ -3141,9 +3326,138 @@ async function orchestrate(
       lane,
       [SETUP, ...tasks.map((task) => task.id)],
       publicMainId,
+      lease,
     );
     primaryLanes.set(platform, lane);
     return lane;
+  };
+
+  /** Start shard `index` (from 0, never the primary's 0) of `plan` on the
+   *  extra machine `lease`: a self-contained lane with its own `_ci-setup`,
+   *  the root's dependency closure as private nodes, then the root with its
+   *  shard environment. The same builder starts it at the run's start and on
+   *  the machine that replaces a lost one. The lane is let go, with its
+   *  machine when no other lane runs there, once every node of it settles. */
+  const startExtraLane = (
+    platform: string,
+    plan: ShardPlan,
+    index: number,
+    lease: LeaseHandle,
+  ): void => {
+    const projection = shardLaneProjection(platform, plan, index);
+    const publicIdFor = projection.publicId;
+    const setupId = projection.setupId;
+    const publicLaneIds = projection.nodeIds;
+    for (const id of publicLaneIds) nodeHosts.set(id, lease.host);
+    let burstLane: Lane | undefined;
+    let finished = false;
+    const finishBurst = (): void => {
+      if (finished) return;
+      const state = store.get();
+      if (
+        publicLaneIds.some((id) => {
+          const status = state.nodes[id]?.status;
+          return (
+            status === "pending" ||
+            status === "running" ||
+            status === undefined
+          );
+        })
+      ) {
+        return;
+      }
+      finished = true;
+      endLocal(setupId);
+      if (burstLane === undefined) return;
+      burstLane.close();
+      extraLanes.delete(burstLane);
+      executions.endLane(platform, burstLane);
+    };
+    burstLane = buildLane({
+      platform,
+      host: lease.host,
+      tasks: tasksForShard(plan.tasks, plan.rootId, index, plan.total),
+      pipelineName: `${spec.name}:${plan.rootId}:${index + 1}/${plan.total}`,
+      ...laneSource(lease.host),
+      resolveDrvPath: laneRunnerDrvPath,
+      onSetupLine: (line) =>
+        appendLocal(setupId, `[host ${shortHost(lease.host)}] ${line}\n`),
+      onNodes: (laneState) => {
+        if (!laneAccepting(platform)) return;
+        for (const laneId of laneState.order) {
+          const laneNode = laneState.nodes[laneId];
+          if (laneNode === undefined) continue;
+          const publicId = publicIdFor(laneId);
+          const patch = {
+            status: laneNode.status,
+            exitCode: laneNode.exitCode,
+            startedAt: laneNode.startedAt,
+            durationMs: laneNode.durationMs,
+          };
+          // Like the primary `_ci-setup`, this log has a coordinator half
+          // (`onSetupLine`) in addition to the runner stream. Its state is
+          // therefore mirrored directly and its log is sealed only when the
+          // whole burst lane settles.
+          if (laneId === SETUP) updateNode(publicId, patch);
+          else verdicts.offer(publicId, patch);
+          notePush(publicId, laneNode.push, laneNode.durationMs);
+          if (laneId === plan.rootId) {
+            refreshShardAggregate(platform, plan);
+          }
+        }
+      },
+      onLogFrame: (laneId, frame, stream) => {
+        if (!laneAccepting(platform)) return;
+        const publicId = publicIdFor(laneId);
+        if (frame.kind === "append") appendLocal(publicId, frame.text, stream);
+        else if (frame.kind === "snapshot") {
+          if (laneId === SETUP) {
+            if (frame.text !== "") appendLocal(publicId, frame.text, stream);
+          } else if (!logs.isNoopReset(publicId, frame.text, stream)) {
+            resetLocal(publicId, frame.text, stream);
+          }
+        } else if (frame.kind === "end") {
+          // A PUSH TERMINAL ENDS A LOG AND NOTHING ELSE. The verdict join, the
+          // shard aggregate and the burst's own teardown all hang off the
+          // RECIPE's terminal — the frame that says this node is done — and a
+          // push stream that ends first (it does: a node with nothing to push
+          // ends an empty one) would otherwise release a verdict for a node
+          // still running.
+          if (stream === "push") {
+            endLocal(publicId, "push");
+            return;
+          }
+          // `_ci-setup` still has a coordinator-side producer; finishBurst
+          // seals it after the recipe root settles. Every recipe node uses the
+          // ordinary verdict/log join.
+          if (laneId !== SETUP) {
+            endLocal(publicId);
+            verdicts.release(publicId);
+          }
+          if (laneId === plan.rootId) {
+            refreshShardAggregate(platform, plan);
+          }
+          finishBurst();
+        }
+      },
+      // A broken link is a lost MACHINE (`machineLost`), the same loss as its
+      // lease's `lost` or a death of any other lane on it. Where the work
+      // cannot move, this shard alone ends, as it always has.
+      onDead: (error) =>
+        machineLost(platform, lease, error, () => {
+          markLost(platform, publicLaneIds, `shard lane died: ${error}`);
+          finishBurst();
+        }),
+    });
+    createdLanes.add(burstLane);
+    extraLanes.set(burstLane, { plan, index });
+    executions.addLane(
+      platform,
+      burstLane,
+      [SETUP, ...plan.tasks.map((task) => task.id)],
+      publicIdFor,
+      lease,
+    );
   };
 
   /** Accept one ready platform immediately. The roster keeps unresolved peers
@@ -3152,16 +3466,12 @@ async function orchestrate(
   const acceptClaim = (
     platform: string,
     claimed: Extract<ClaimOutcome, { ok: true }>,
-    /** The exact work the new lane must run. Always the caller's decision: a
-     *  first claim wants the platform's early set, a resurrection wants what
-     *  the dead lane left unfinished and what that builds on, and which of
-     *  those is meant is not something this function should have to read out
-     *  of an absent argument. */
-    work: LaneMove,
+    /** The platform's early tasks: everything but its sharded roots. */
+    tasks: TaskSpec[],
   ): void => {
     Object.assign(lanesByPlatform, claimed.lanes);
     for (const lease of claimed.leases) {
-      if (!executions.addLease(platform, lease)) {
+      if (!executions.addLease(platform, lease, "primary")) {
         lease.release();
         continue;
       }
@@ -3172,9 +3482,7 @@ async function orchestrate(
     if (executions.isCancelled(platform)) return;
     const host = lanesByPlatform[platform];
     if (host === undefined) return;
-    if (work.tasks.length > 0) {
-      startPrimaryLane(platform, host, work.tasks, work.prepared);
-    }
+    if (tasks.length > 0) startPrimaryLane(platform, host, tasks);
   };
 
   // ── venue claim: one free machine per platform, lock held for the run ──
@@ -3193,11 +3501,10 @@ async function orchestrate(
   // Latched before the claim starts: a cancel arriving mid-claim may terminalize
   // every node, but the run is not over until the claim that holds the box is.
   for (const platform of platformsToClaim) beginClaim(platform);
-  /** The episode each startup claim belongs to, so its epilogue can tell its own
-   *  venue from one a resurrection has since replaced — the SAME latch the death
-   *  triggers carry, rather than a second meaning read off the counter. A
-   *  superseded claim's host and leases describe a box the run has already given
-   *  back, and the post-claim publication must reinstate neither.
+  /** The move count each startup claim began at, so its epilogue can tell its
+   *  own venue from one a move has since replaced. A superseded claim's host
+   *  and leases describe a box the run has already given back, and the
+   *  post-claim publication must reinstate neither.
    *
    *  `episodeOf(p) > 0` said this once, and only coincidentally: it is true of
    *  "has this platform EVER been resurrected", which is a different question
@@ -3233,10 +3540,7 @@ async function orchestrate(
         for (const lease of outcome.leases) lease.release();
         return;
       }
-      acceptClaim(platform, outcome, {
-        tasks: earlyTasksFor(platform),
-        prepared: NOTHING_PREPARED,
-      });
+      acceptClaim(platform, outcome, earlyTasksFor(platform));
     },
   );
   await seeded;
@@ -3303,7 +3607,7 @@ async function orchestrate(
     );
     return limit === 0
       ? []
-      : [{ platform, label: roots.map((root) => root.id).join("+"), limit }];
+      : [{ platform, label: burstLabel(platform), limit }];
   });
 
   let outcome: PreparedVenues | Extract<ClaimOutcome, { ok: false }>;
@@ -3382,9 +3686,6 @@ async function orchestrate(
       );
       const plans = roots.map((root): ShardPlan => {
         const leases = shared.get(root.id) ?? [];
-        for (const lease of leases) {
-          burstLeaseUsers.set(lease, (burstLeaseUsers.get(lease) ?? 0) + 1);
-        }
         return {
           rootId: root.id,
           tasks: dependencyClosure(tasks, root.id),
@@ -3404,7 +3705,16 @@ async function orchestrate(
     for (const [platform, venue] of outcome.venues) {
       for (const lease of venue.leases) {
         if (acquiredLeases.includes(lease)) continue;
-        if (venueSuperseded(platform) || !executions.addLease(platform, lease)) {
+        // A lease the handoff promoted in place of a primary that stopped
+        // answering is the platform's primary machine; the rest are extras.
+        const role =
+          lease.host === venue.host && !venue.bursts.includes(lease)
+            ? "primary"
+            : "extra";
+        if (
+          venueSuperseded(platform) ||
+          !executions.addLease(platform, lease, role)
+        ) {
           lease.release();
           continue;
         }
@@ -3539,15 +3849,9 @@ async function orchestrate(
     if (host === undefined) continue;
     const baseTasks = tasksByPlatform.get(platform) ?? [];
     const plans = plansFor(platform);
-    const withPrimaryShardEnv = (tasks: readonly TaskSpec[]): TaskSpec[] =>
-      plans.reduce(
-        (configured, plan) =>
-          tasksForShard(configured, plan.rootId, 0, plan.total),
-        [...tasks],
-      );
-    let lane = primaryLanes.get(platform);
+    const lane = primaryLanes.get(platform);
     if (lane === undefined) {
-      lane = startPrimaryLane(platform, host, withPrimaryShardEnv(baseTasks));
+      startPrimaryLane(platform, host, primaryTasksFor(platform));
     } else if (plans.length > 0) {
       const roots = plans.map((plan) => {
         const root = baseTasks.find((task) => task.id === plan.rootId);
@@ -3557,12 +3861,8 @@ async function orchestrate(
         return tasksForShard([root], plan.rootId, 0, plan.total)[0]!;
       });
       const rootIds = new Set(roots.map((root) => root.id));
-      const publicMainId = (laneId: string): string => {
-        const plan = planFor(platform, laneId);
-        return plan !== undefined && plan.total > 1
-          ? fanId(shardNamepath(laneId, 0, plan.total), platform)
-          : fanId(laneId, platform);
-      };
+      const publicMainId = (laneId: string): string =>
+        primaryPublicId(platform, laneId);
       for (const root of roots) {
         // The aggregate belongs to the primary; physical shards keep their leases.
         nodeHosts.set(fanId(root.id, platform), host);
@@ -3586,140 +3886,12 @@ async function orchestrate(
     }
 
     for (const plan of plans) {
-      if (plan.total <= 1) continue;
       for (let index = 1; index < plan.total; index += 1) {
         const lease = plan.leases[index - 1];
-        if (lease === undefined) continue;
-        const projection = shardLaneProjection(platform, plan, index);
-        const publicIdFor = projection.publicId;
-        const setupId = projection.setupId;
-        const publicLaneIds = projection.nodeIds;
-        for (const id of publicLaneIds) nodeHosts.set(id, lease.host);
-        let burstLane: Lane | undefined;
-        let finished = false;
-        const finishBurst = (): void => {
-          if (finished) return;
-          const state = store.get();
-          if (
-            publicLaneIds.some((id) => {
-              const status = state.nodes[id]?.status;
-              return (
-                status === "pending" ||
-                status === "running" ||
-                status === undefined
-              );
-            })
-          ) {
-            return;
-          }
-          finished = true;
-          endLocal(setupId);
-          burstLane?.close();
-          releaseBurstLease(platform, lease);
-        };
-        burstLane = buildLane({
-          platform,
-          host: lease.host,
-          tasks: tasksForShard(plan.tasks, plan.rootId, index, plan.total),
-          pipelineName: `${spec.name}:${plan.rootId}:${index + 1}/${plan.total}`,
-          ...laneSource(lease.host),
-          resolveDrvPath: laneRunnerDrvPath,
-          onSetupLine: (line) =>
-            appendLocal(setupId, `[host ${shortHost(lease.host)}] ${line}\n`),
-          onNodes: (laneState) => {
-            if (!laneAccepting(platform)) return;
-            for (const laneId of laneState.order) {
-              const laneNode = laneState.nodes[laneId];
-              if (laneNode === undefined) continue;
-              const publicId = publicIdFor(laneId);
-              const patch = {
-                status: laneNode.status,
-                exitCode: laneNode.exitCode,
-                startedAt: laneNode.startedAt,
-                durationMs: laneNode.durationMs,
-              };
-              // Like the primary `_ci-setup`, this log has a coordinator half
-              // (`onSetupLine`) in addition to the runner stream. Its state is
-              // therefore mirrored directly and its log is sealed only when
-              // the whole burst lane settles.
-              if (laneId === SETUP) updateNode(publicId, patch);
-              else verdicts.offer(publicId, patch);
-              notePush(publicId, laneNode.push, laneNode.durationMs);
-              if (laneId === plan.rootId) {
-                refreshShardAggregate(platform, plan);
-              }
-            }
-          },
-          onLogFrame: (laneId, frame, stream) => {
-            if (!laneAccepting(platform)) return;
-            const publicId = publicIdFor(laneId);
-            if (frame.kind === "append") appendLocal(publicId, frame.text, stream);
-            else if (frame.kind === "snapshot") {
-              if (laneId === SETUP) {
-                if (frame.text !== "") appendLocal(publicId, frame.text, stream);
-              } else if (!logs.isNoopReset(publicId, frame.text, stream)) {
-                resetLocal(publicId, frame.text, stream);
-              }
-            } else if (frame.kind === "end") {
-              // A PUSH TERMINAL ENDS A LOG AND NOTHING ELSE. The verdict
-              // join, the shard aggregate and the burst's own teardown all
-              // hang off the RECIPE's terminal — the frame that says this
-              // node is done — and a push stream that ends first (it does:
-              // a node with nothing to push ends an empty one) would
-              // otherwise release a verdict for a node still running.
-              if (stream === "push") {
-                endLocal(publicId, "push");
-                return;
-              }
-              // `_ci-setup` still has a coordinator-side producer; finishBurst
-              // seals it after the recipe root settles. Every recipe node uses
-              // the ordinary verdict/log join.
-              if (laneId !== SETUP) {
-                endLocal(publicId);
-                verdicts.release(publicId);
-              }
-              if (laneId === plan.rootId) {
-                refreshShardAggregate(platform, plan);
-              }
-              finishBurst();
-            }
-          },
-          onDead: (error) => {
-            if (!laneAccepting(platform)) return;
-            for (const id of publicLaneIds) {
-              const status = store.get().nodes[id]?.status;
-              const unfinished = status === "pending" || status === "running";
-              if (unfinished) {
-                appendLocal(id, `\n[odu] shard lane died: ${error}\n`);
-              }
-              // THE SAME INVARIANT `terminalizePlatformNodes` KEEPS: this
-              // lane is gone, so this node's logs are sealed here whether or
-              // not its status moved, BEFORE the verdict is released — which
-              // is the order the verdict gate exists to impose: a terminal
-              // status published over an open log promises a finished node
-              // whose output is still on the wire.
-              sealNodeLogs(id);
-              if (unfinished) {
-                verdicts.release(id);
-                updateNode(id, {
-                  status: status === "running" ? "errored" : "skipped",
-                  exitCode: 1,
-                });
-              }
-            }
-            refreshShardAggregate(platform, plan);
-            finishBurst();
-          },
-        });
-        createdLanes.add(burstLane);
-        executions.addLane(
-          platform,
-          burstLane,
-          [SETUP, ...plan.tasks.map((task) => task.id)],
-          publicIdFor,
-        );
+        if (lease !== undefined) startExtraLane(platform, plan, index, lease);
       }
     }
+    lanesStarted.add(platform);
   }
 
   // ── verdict artifacts ──

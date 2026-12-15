@@ -5,15 +5,31 @@ export interface ExecutionLane {
   handle: Lane;
   publicId(localId: string): string;
   routes: Map<string, string>;
+  /** The lease this lane runs under — its MACHINE — or null for a lane on a
+   *  machine this run did not lease (localhost, an agent-held venue). */
+  lease: LeaseHandle | null;
+}
+
+/** One lease and every lane this run runs under it: the unit a run loses
+ *  when a machine goes, and the unit it moves. */
+export interface Machine {
+  lease: LeaseHandle;
+  /** Whether the platform's primary lane runs (or is to run) here. */
+  primary: boolean;
+  lanes: readonly ExecutionLane[];
 }
 
 interface PlatformExecution {
   cancelled: boolean;
   lanes: ExecutionLane[];
   leases: Set<LeaseHandle>;
+  /** The lease under the platform's primary lane, while the run holds it. */
+  primary: LeaseHandle | null;
 }
 
-/** Runtime ownership and routing for a platform, independent of lane count. */
+/** Runtime ownership and routing for a platform, independent of lane count:
+ *  which lanes it runs, which public node each routes, which leases it
+ *  holds, and which lanes run under which lease. */
 export class ExecutionRoster {
   readonly #platforms = new Map<string, PlatformExecution>();
   readonly #release: (lease: LeaseHandle) => void;
@@ -29,6 +45,7 @@ export class ExecutionRoster {
       cancelled: false,
       lanes: [],
       leases: new Set(),
+      primary: null,
     };
     this.#platforms.set(platform, created);
     return created;
@@ -47,24 +64,83 @@ export class ExecutionRoster {
     return this.#platforms.get(platform)?.cancelled === true;
   }
 
-  addLease(platform: string, lease: LeaseHandle): boolean {
+  /** Hold `lease` for this platform. `primary` marks the lease the platform's
+   *  primary lane runs under; every other lease is an extra machine. */
+  addLease(
+    platform: string,
+    lease: LeaseHandle,
+    role: "primary" | "extra" = "extra",
+  ): boolean {
     const execution = this.#for(platform);
     if (execution.cancelled) return false;
     execution.leases.add(lease);
+    if (role === "primary") execution.primary = lease;
     return true;
   }
 
+  /** The lease the platform's primary lane runs under, while it is held. */
+  primaryLease(platform: string): LeaseHandle | null {
+    return this.#platforms.get(platform)?.primary ?? null;
+  }
+
+  /** Every lease this platform holds right now. */
+  heldLeases(platform: string): LeaseHandle[] {
+    return [...(this.#platforms.get(platform)?.leases ?? [])];
+  }
+
+  /** The machine `lease` is, while the platform still holds it; undefined once
+   *  it has been given back — which is what makes a late sign from a machine
+   *  already retired recognisable as one. */
+  machine(platform: string, lease: LeaseHandle): Machine | undefined {
+    const execution = this.#platforms.get(platform);
+    if (execution === undefined || !execution.leases.has(lease)) return undefined;
+    return {
+      lease,
+      primary: execution.primary === lease,
+      lanes: execution.lanes.filter((lane) => lane.lease === lease),
+    };
+  }
+
   releaseLease(platform: string, lease: LeaseHandle): void {
-    if (!this.#platforms.get(platform)?.leases.delete(lease)) return;
+    const execution = this.#platforms.get(platform);
+    if (execution === undefined || !execution.leases.delete(lease)) return;
+    if (execution.primary === lease) execution.primary = null;
     this.#release(lease);
   }
 
-  /** Give every box this platform holds back. The lane may be gone (a
-   *  resurrection) or the whole platform may be (a cancel) — both want the same
-   *  thing, so both ask for it here rather than writing the loop again. */
+  /** Retire a machine: close every lane under `lease` (`close()` never calls
+   *  `onDead`), forget their routes, and give the lease back. Answers the
+   *  lanes it closed, so the caller can forget them in its own registries. */
+  retireMachine(platform: string, lease: LeaseHandle): Lane[] {
+    const execution = this.#platforms.get(platform);
+    if (execution === undefined) return [];
+    const retired = execution.lanes.filter((lane) => lane.lease === lease);
+    execution.lanes = execution.lanes.filter((lane) => lane.lease !== lease);
+    for (const lane of retired) lane.handle.close();
+    this.releaseLease(platform, lease);
+    return retired.map((lane) => lane.handle);
+  }
+
+  /** A lane on an extra machine has nothing left to run: forget it, and give
+   *  its machine back once no lane runs there any more. The primary's lease
+   *  is kept until the platform ends. */
+  endLane(platform: string, handle: Lane): void {
+    const execution = this.#platforms.get(platform);
+    const lane = execution?.lanes.find((entry) => entry.handle === handle);
+    if (execution === undefined || lane === undefined) return;
+    this.dropLane(platform, handle);
+    const lease = lane.lease;
+    if (lease === null || execution.primary === lease) return;
+    if (execution.lanes.some((entry) => entry.lease === lease)) return;
+    this.releaseLease(platform, lease);
+  }
+
+  /** Give every box this platform holds back: the whole platform is going (a
+   *  cancel). One machine going is `retireMachine`. */
   releaseLeases(platform: string): void {
     const execution = this.#platforms.get(platform);
     if (execution === undefined) return;
+    execution.primary = null;
     for (const lease of [...execution.leases]) {
       execution.leases.delete(lease);
       this.#release(lease);
@@ -76,6 +152,7 @@ export class ExecutionRoster {
     handle: Lane,
     localIds: readonly string[],
     publicId: (localId: string) => string,
+    lease: LeaseHandle | null = null,
   ): void {
     const execution = this.#for(platform);
     if (execution.cancelled) {
@@ -86,6 +163,7 @@ export class ExecutionRoster {
       handle,
       publicId,
       routes: new Map(localIds.map((localId) => [publicId(localId), localId])),
+      lease,
     });
   }
 

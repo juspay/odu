@@ -241,6 +241,20 @@ export async function claimVenues(
   }
 }
 
+/** Who holds a platform's extra machines: the run's holder, under the run
+ *  label suffixed with the sharded roots they serve — so a holder line on a
+ *  machine says which recipes took it. One spelling, shared by the startup
+ *  collection and every replacement for a lost extra. */
+export function burstIdentity(
+  identity: LeaseIdentity,
+  label: string,
+): LeaseIdentity {
+  return {
+    holder: identity.holder,
+    run: `${identity.run ?? "run"}:${label}`,
+  };
+}
+
 /**
  * Turn the mandatory platform claim into the final capacity value that lanes
  * may consume.
@@ -272,10 +286,7 @@ export async function prepareVenues(
       const extras = await burst({
         platform,
         pool: opts.pools.hosts[platform] ?? [],
-        identity: {
-          holder: opts.identity.holder,
-          run: `${opts.identity.run ?? "run"}:${request.label}`,
-        },
+        identity: burstIdentity(opts.identity, request.label),
         limit: request.limit,
         ...(primary === undefined
           ? {}

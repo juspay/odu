@@ -105,4 +105,53 @@ describe("ExecutionRoster", () => {
     expect(lateLane.close).toHaveBeenCalledTimes(1);
     expect(roster.addLease("x86_64-linux", lease("ci-1"))).toBe(false);
   });
+
+  it("retires one machine whole and forgets it, leaving the others running", () => {
+    const released: LeaseHandle[] = [];
+    const roster = new ExecutionRoster((value) => released.push(value));
+    const primaryLease = lease("ci-1");
+    const extraLease = lease("ci-2");
+    const primary = lane("x86_64-linux");
+    const check = lane("x86_64-linux");
+    const lint = lane("x86_64-linux");
+    roster.addLease("x86_64-linux", primaryLease, "primary");
+    roster.addLease("x86_64-linux", extraLease);
+    roster.addLane("x86_64-linux", primary, ["check"], (id) => `${id}@x`, primaryLease);
+    roster.addLane("x86_64-linux", check, ["check"], (id) => `check[2-of-2]::${id}@x`, extraLease);
+    roster.addLane("x86_64-linux", lint, ["lint"], (id) => `lint[2-of-2]::${id}@x`, extraLease);
+
+    expect(roster.machine("x86_64-linux", extraLease)?.lanes).toHaveLength(2);
+    expect(roster.retireMachine("x86_64-linux", extraLease)).toEqual([check, lint]);
+    expect(check.close).toHaveBeenCalledTimes(1);
+    expect(lint.close).toHaveBeenCalledTimes(1);
+    expect(primary.close).not.toHaveBeenCalled();
+    expect(released).toEqual([extraLease]);
+    // A later sign from the same machine finds nothing to act on.
+    expect(roster.machine("x86_64-linux", extraLease)).toBeUndefined();
+    expect(roster.route("x86_64-linux", "check[2-of-2]::check@x")).toBeUndefined();
+    expect(roster.heldLeases("x86_64-linux")).toEqual([primaryLease]);
+    expect(roster.machine("x86_64-linux", primaryLease)?.primary).toBe(true);
+  });
+
+  it("gives an extra machine back with its last lane, and keeps the primary's", () => {
+    const released: LeaseHandle[] = [];
+    const roster = new ExecutionRoster((value) => released.push(value));
+    const primaryLease = lease("ci-1");
+    const extraLease = lease("ci-2");
+    const primary = lane("x86_64-linux");
+    const check = lane("x86_64-linux");
+    const lint = lane("x86_64-linux");
+    roster.addLease("x86_64-linux", primaryLease, "primary");
+    roster.addLease("x86_64-linux", extraLease);
+    roster.addLane("x86_64-linux", primary, [], (id) => id, primaryLease);
+    roster.addLane("x86_64-linux", check, [], (id) => id, extraLease);
+    roster.addLane("x86_64-linux", lint, [], (id) => id, extraLease);
+
+    roster.endLane("x86_64-linux", check);
+    expect(released).toEqual([]);
+    roster.endLane("x86_64-linux", lint);
+    expect(released).toEqual([extraLease]);
+    roster.endLane("x86_64-linux", primary);
+    expect(released).toEqual([extraLease]);
+  });
 });
