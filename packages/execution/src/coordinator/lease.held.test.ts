@@ -214,6 +214,105 @@ describe("a held lease", () => {
   });
 });
 
+/** What `verifyHeld()` answered, and the virtual clock when it did. */
+function watchVerify(
+  lease: LeaseHandle,
+): () => { held: boolean; at: number } | null {
+  let answer: { held: boolean; at: number } | null = null;
+  const verify = lease.verifyHeld;
+  if (verify === undefined) throw new Error("a held lease can verify itself");
+  void verify().then((held) => {
+    answer = { held, at: Date.now() };
+  });
+  return () => answer;
+}
+
+describe("the start-of-run check that a lease is still held", () => {
+  it("waits for a late answer, and says held when it is ours", async () => {
+    const late = Promise.withResolvers<void>();
+    // Every probe — the pulse's and the check's — waits until the machine
+    // answers, 30s in.
+    const machine = leaseMachine(() =>
+      Effect.promise(() => late.promise.then(() => ours)),
+    );
+    const lease = await claim(machine.dial);
+    const lostAt = watchLost(lease);
+    try {
+      const verdict = watchVerify(lease);
+      await advanceBy(tick, 30_000, 500);
+      expect(verdict()).toBeNull();
+      late.resolve();
+      await advanceBy(tick, 500);
+      expect(verdict()?.held).toBe(true);
+      expect(lostAt()).toBeNull();
+    } finally {
+      lease.release();
+    }
+  });
+
+  it("says not held when the lock is someone else's", async () => {
+    const machine = leaseMachine(() => Effect.succeed(theirs));
+    const lease = await claim(machine.dial);
+    try {
+      const verdict = watchVerify(lease);
+      await advanceBy(tick, 500);
+      expect(verdict()?.held).toBe(false);
+    } finally {
+      lease.release();
+    }
+  });
+
+  it("says not held when the question fails", async () => {
+    const machine = leaseMachine(() =>
+      Effect.fail(new Error("transport gone")),
+    );
+    const lease = await claim(machine.dial);
+    try {
+      const verdict = watchVerify(lease);
+      await advanceBy(tick, 500);
+      expect(verdict()?.held).toBe(false);
+    } finally {
+      lease.release();
+    }
+  });
+
+  it("says not held when the far process exits while it waits", async () => {
+    const machine = leaseMachine(() => Effect.never);
+    const lease = await claim(machine.dial);
+    try {
+      const verdict = watchVerify(lease);
+      await advanceBy(tick, 3_000);
+      expect(verdict()).toBeNull();
+      machine.exit();
+      await advanceBy(tick, 500);
+      expect(verdict()?.held).toBe(false);
+    } finally {
+      lease.release();
+    }
+  });
+
+  it("says not held within kolu's link keep-alive when the machine really falls silent", async () => {
+    const machine = wiredMachine({ ...identity, sinceMs: 1 });
+    const lease = await claim(machine.dial);
+    try {
+      await advanceBy(tick, 3_000);
+      machine.stall();
+      const stalledAt = Date.now();
+      const verdict = watchVerify(lease);
+      await advanceBy(tick, RPC_PING_FATAL_SILENCE_MS + 5_000, 1_000);
+      const answer = verdict();
+      expect(answer?.held).toBe(false);
+      expect((answer?.at as number) - stalledAt).toBeLessThanOrEqual(
+        RPC_PING_FATAL_SILENCE_MS,
+      );
+    } finally {
+      lease.release();
+      jest.useRealTimers();
+      await machine.done();
+    }
+  });
+});
+
 describe("who ends a silent link", () => {
   it("the coordinator's ssh gives up before the machine hands the lock on", () => {
     // With no watchdog of odu's own, a silently gone machine is noticed by

@@ -86,17 +86,6 @@ const WAIT_POLL_MS = envNumber("ODU_LEASE_WAIT_POLL_MS", 5_000, 1);
  *  `nix build`'s evaluation phase, which narrates plenty but copies nothing. */
 const CLAIM_TIMEOUT_MS = envNumber("ODU_LEASE_CLAIM_TIMEOUT_MS", 180_000, 1);
 
-/** A burst lease has finished every potentially slow operation before this
- * check: the runner exists, the RPC face is pinned, and the remote flock is
- * held. This short bound therefore classifies only a broken handoff, never a
- * cold Nix bootstrap. It closes the gap where a lease could die while the
- * batch waited for another cold candidate and still be counted in TOTAL. */
-const LEASE_HANDOFF_TIMEOUT_MS = envNumber(
-  "ODU_LEASE_HANDOFF_TIMEOUT_MS",
-  10_000,
-  1,
-);
-
 /** Absolute ceiling on ONE pin, beside the idle bound above.
  *
  *  The idle bound alone has a hole: `forceCycle` narrates through
@@ -138,9 +127,15 @@ export interface LeaseHandle {
    * exclusivity. Optional so test fakes can omit it.
    */
   readonly lost?: Promise<void>;
-  /** Confirm that the already-acquired remote flock still answers immediately.
-   * Burst acquisition calls this only after all cold provisioning has
-   * completed, immediately before committing a fixed shard total. */
+  /** Ask the machine whether the already-acquired remote flock is still this
+   * run's, and wait for the answer under the held-lease rule: `true` when it
+   * is ours; `false` when it is not, when the question fails, or when the
+   * lease is lost while it waits. A slow answer is waited for — no stopwatch
+   * of odu's own; a really gone machine ends the link under the question (see
+   * `LINK_LIVENESS`). Burst acquisition calls this after all cold
+   * provisioning has completed, before committing a fixed shard total: it
+   * closes the gap where a lease died while the batch waited for another cold
+   * candidate and would still have been counted in TOTAL. */
   readonly verifyHeld?: () => Promise<boolean>;
 }
 
@@ -594,17 +589,11 @@ export async function tryClaim(
       lease: {
         host,
         slot: opts.slot?.slot ?? 0,
-        verifyHeld: async () => {
-          try {
-            return await withTimeout(
-              probeOurs(),
-              LEASE_HANDOFF_TIMEOUT_MS,
-              `lease handoff ${shortHost(host)}`,
-            );
-          } catch {
-            return false;
-          }
-        },
+        verifyHeld: () =>
+          Promise.race([
+            probeOurs().catch(() => false),
+            lost.then(() => false),
+          ]),
         release: () => {
           intentionalRelease = true;
           if (pulse !== undefined) clearInterval(pulse);
@@ -1141,7 +1130,7 @@ export async function leaseBurstSlots(
             slot,
             result: {
               kind: "unreachable" as const,
-              error: "burst lease stopped answering during handoff",
+              error: "burst lease was not held at handoff",
             },
           };
         }),
