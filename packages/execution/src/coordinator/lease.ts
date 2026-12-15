@@ -10,7 +10,11 @@
  *
  *   - normal finish → lease.release + session.destroy → flock frees;
  *   - crash / SIGKILL → ssh drops → agent dies → flock frees;
- *   - half-open network → session liveness fails → lost fires → shutdown.
+ *   - the machine or the network gone silently → ssh's keepalive gives up, or
+ *     kolu's link keep-alive fails the parked pulse → lost fires;
+ *   - a busy machine that answers late → nothing: a pulse with no answer yet
+ *     decides nothing. Who ends a link, and when, is written once at
+ *     `LINK_LIVENESS` in `surfaceRemoteOpts.ts`.
  *
  * `localhost` is never leased — the checkout socket already serializes local
  * runs, and there is no remote agent to dial for the lock.
@@ -19,6 +23,7 @@
 import { hostname, userInfo } from "node:os";
 import {
   type AgentClient,
+  type Connector,
   isLocalHost,
   makeSession,
   type SessionState,
@@ -41,6 +46,7 @@ import type { ResolveRunnerDrv } from "./runnerFlake";
 import { type TimeoutOpts, withTimeout } from "../common/withTimeout";
 import { runUnary } from "../common/effectEdge";
 import {
+  LINK_LIVENESS,
   lineLogger,
   localhostSpawnEnv,
   pinLaneFace,
@@ -91,14 +97,6 @@ const LEASE_HANDOFF_TIMEOUT_MS = envNumber(
   1,
 );
 
-/** Steady-state ownership checks are transport liveness, not capacity
- * selection. Keep their tuning independent of the one-shot handoff barrier. */
-const LEASE_PULSE_TIMEOUT_MS = envNumber(
-  "ODU_LEASE_PULSE_TIMEOUT_MS",
-  10_000,
-  1,
-);
-
 /** Absolute ceiling on ONE pin, beside the idle bound above.
  *
  *  The idle bound alone has a hole: `forceCycle` narrates through
@@ -117,9 +115,11 @@ const LEASE_PULSE_TIMEOUT_MS = envNumber(
 const PIN_CEILING_MS = envNumber("ODU_LEASE_PIN_CEILING_MS", 45 * 60_000, 1);
 
 /** How often a held lease re-probes its lock, so a lock that is no longer
- *  this run's is noticed within one pulse. It does not keep the link alive:
- *  link liveness is the session watchdog's and kolu's pinger backstop's
- *  (`@kolu/surface/keepAlive`), and a quiet link answers their pings. */
+ *  this run's is noticed within one pulse. A pulse carries no stopwatch of its
+ *  own: one still unanswered stays in flight, the ticks after it skip, and only
+ *  its answer or its failure decides anything. A machine that is merely busy
+ *  answers late and keeps its lease; one that is really gone fails the parked
+ *  pulse when kolu's link keep-alive ends the link (see `LINK_LIVENESS`). */
 const LEASE_PULSE_MS = 2_000;
 
 export interface LeaseIdentity {
@@ -316,6 +316,9 @@ export interface AgentDialOpts {
   /** Capacity slot being claimed. The agent names the slot's lock file; this
    *  is the number it needs, not a path computed here. */
   slot?: HostSlot;
+  /** Injected dial — tests supply a stand-in machine; production uses the
+   *  ssh connector to odu-runner on `host`. */
+  dial?: Connector<AgentClient, SshProv>;
 }
 
 /** `/nix/store/<hash>-git-2.55.0-doc` → `git-2.55.0-doc`; anything else
@@ -476,15 +479,18 @@ export async function tryClaim(
   // owns the diagnosis + liveness wiring both dials share.
   const sink = provisionSink(opts.onLog);
   const session = makeSession<AgentClient, SshProv>({
-    connectOnce: sshConnector({
-      surface: laneSurface,
-      host,
-      binary: "odu-runner",
-      resolveDrvPath: opts.resolveDrvPath,
-      localEnv: localhostSpawnEnv(),
-    }),
+    connectOnce:
+      opts.dial ??
+      sshConnector({
+        surface: laneSurface,
+        host,
+        binary: "odu-runner",
+        resolveDrvPath: opts.resolveDrvPath,
+        localEnv: localhostSpawnEnv(),
+      }),
     initialConnection: "probing",
     label: `lease:${shortHost(host)}`,
+    liveness: LINK_LIVENESS,
     // makeSession takes a structured Logger (kolu#1876+); adapt the line sink.
     log: sink.log,
   });
@@ -558,28 +564,25 @@ export async function tryClaim(
       }
     });
 
-    const probeOurs = async (
-      timeoutMs: number,
-      operation: string,
-    ): Promise<boolean> => {
-      const probe = await withTimeout(
-        runUnary(client.surface.lease.probe(leaseKey)),
-        timeoutMs,
-        `${operation} ${shortHost(host)}`,
+    const probeOurs = async (): Promise<boolean> =>
+      leaseProbeIsOurs(
+        await runUnary(client.surface.lease.probe(leaseKey)),
+        identity,
       );
-      return leaseProbeIsOurs(probe, identity);
-    };
     pulse = setInterval(() => {
       if (intentionalRelease || lostResolved || pulseInFlight) return;
       pulseInFlight = true;
-      void probeOurs(LEASE_PULSE_TIMEOUT_MS, "lease pulse")
-        .then((ours) => {
-          if (!ours) markLost();
-        })
-        .catch(() => {
-          // The session state owns transport failure and supplies the useful
-          // diagnosis. Its disconnect transition calls markLost above.
-        })
+      void probeOurs()
+        .then(
+          (ours) => {
+            if (!ours) markLost();
+          },
+          // A FAILED pulse is the machine lost, not a blip to swallow: when
+          // kolu's link keep-alive ends a silent link, the failing calls on it
+          // are the only report — the session itself keeps saying
+          // `connected` (see `LINK_LIVENESS`).
+          () => markLost(),
+        )
         .finally(() => {
           pulseInFlight = false;
         });
@@ -593,9 +596,10 @@ export async function tryClaim(
         slot: opts.slot?.slot ?? 0,
         verifyHeld: async () => {
           try {
-            return await probeOurs(
+            return await withTimeout(
+              probeOurs(),
               LEASE_HANDOFF_TIMEOUT_MS,
-              "lease handoff",
+              `lease handoff ${shortHost(host)}`,
             );
           } catch {
             return false;
@@ -638,15 +642,18 @@ export async function probeHost(
   // deadline tracks liveness rather than total elapsed.
   const sink = provisionSink(opts.onLog);
   const session = makeSession<AgentClient, SshProv>({
-    connectOnce: sshConnector({
-      surface: laneSurface,
-      host,
-      binary: "odu-runner",
-      resolveDrvPath: opts.resolveDrvPath,
-      localEnv: localhostSpawnEnv(),
-    }),
+    connectOnce:
+      opts.dial ??
+      sshConnector({
+        surface: laneSurface,
+        host,
+        binary: "odu-runner",
+        resolveDrvPath: opts.resolveDrvPath,
+        localEnv: localhostSpawnEnv(),
+      }),
     initialConnection: "probing",
     label: `lease-probe:${shortHost(host)}`,
+    liveness: LINK_LIVENESS,
     log: sink.log,
   });
 
