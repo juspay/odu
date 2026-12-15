@@ -1,17 +1,96 @@
 /**
- * The resurrection BUDGET: how many times a run moves a platform's work to
- * another box before it calls the platform errored.
+ * Moving a lane's work to another machine: the BUDGET (how many times a run
+ * does it before it calls the work errored) and the WORK (what the new lane
+ * runs), both as pure functions.
  *
- * A module rather than a constant inside `orchestrate` because the budget is
- * operator-facing — a flapping VPN wants more attempts, a CI runner that must
- * fail fast wants none — and because a rule an operator can change without a
- * release is worth being able to falsify directly (`laneResurrection.test.ts`),
- * the way `verdictGate.ts` and `shards.ts` are.
+ * A module rather than code inside `orchestrate` because both are rules worth
+ * falsifying directly (`laneResurrection.test.ts`), with no socket, no git
+ * repo and no lane fake — the way `verdictGate.ts` and `shards.ts` are. The
+ * budget is also operator-facing: a flapping VPN wants more attempts, a CI
+ * runner that must fail fast wants none.
  *
- * The rest of the policy — which platforms qualify, and which work replays —
- * still lives in `run.ts`. Moving it here was measured and handed back: see
- * `.lens-debate/outcome.md`.
+ * Which platforms qualify, and everything a move DOES (claiming, routing,
+ * narrating), stays in `run.ts`: those are the run's state, not a rule.
  */
+
+import { SETUP_NAMEPATH } from "@odu/run-client/nodeId";
+import type { NodeStatus } from "@odu/run-client/surface";
+import { NON_TERMINAL_STATUSES } from "../common/verdict";
+import type { TaskSpec } from "../common/spec";
+
+/** What a moved lane runs.
+ *
+ *  `tasks` is the lane's configuration: the tasks the lost lane OWED (left
+ *  unfinished), and every finished task they build on, transitively — the
+ *  PREPARATION. Each keeps its real `needs`, in the platform's own order.
+ *
+ *  Why preparation at all: every runner starts in a fresh worktree and runs a
+ *  node as `just --no-deps <recipe>`, so a retried `typecheck` whose `install`
+ *  finished on the lost machine would otherwise run in a tree where `install`
+ *  never ran. Running it again is not re-doing the finished node — that node
+ *  keeps its verdict, its log and its attempt; the run gives the repeat a
+ *  private node of its own (`preparationNamepath`). */
+export interface LaneMove {
+  tasks: TaskSpec[];
+  /** The ids among `tasks` that already finished and run again only as
+   *  preparation. Empty when the owed work builds on nothing finished. */
+  prepared: ReadonlySet<string>;
+}
+
+/** The private node a task prepared again on a moved lane runs as: named
+ *  under `_ci-setup` because, like it, it readies the machine for the work the
+ *  run owes, and is never posted as a status of its own. */
+export function preparationNamepath(taskId: string): string {
+  return `${SETUP_NAMEPATH}::${taskId}`;
+}
+
+/**
+ * What a lane that lost its machine leaves to run on the next one.
+ *
+ * OWED: every task still `pending` or `running` — the ones never started and
+ * the one cut off mid-recipe, which is re-run from the start, since live node
+ * state dies with the runner. A task whose prerequisite finished BADLY (neither
+ * `ok` nor owed itself) is dropped, with its own dependents: the lost lane had
+ * already decided it must not run, and a move must not un-decide that.
+ *
+ * PREPARED: every `ok` task an owed task needs, transitively.
+ *
+ * `statusOf` is the caller's reading of each task's node — the caller knows
+ * which node a task is judged by. A task it has no status for is not owed.
+ * Only truthful once every held verdict has been published: a node that
+ * finished `ok` with its log still in flight would read `running` and be owed.
+ */
+export function planLaneMove(
+  tasks: readonly TaskSpec[],
+  statusOf: (taskId: string) => NodeStatus | undefined,
+): LaneMove {
+  const unfinished = (task: TaskSpec): boolean => {
+    const status = statusOf(task.id);
+    return status !== undefined && NON_TERMINAL_STATUSES.has(status);
+  };
+  const owed = new Set(tasks.filter(unfinished).map((task) => task.id));
+  const byId = new Map(tasks.map((task) => [task.id, task] as const));
+  for (;;) {
+    const blocked = [...owed].filter((id) =>
+      (byId.get(id)?.needs ?? []).some(
+        (dep) => statusOf(dep) !== "ok" && !owed.has(dep),
+      ),
+    );
+    if (blocked.length === 0) break;
+    for (const id of blocked) owed.delete(id);
+  }
+  const prepared = new Set<string>();
+  const queue = [...owed].flatMap((id) => byId.get(id)?.needs ?? []);
+  for (let dep = queue.pop(); dep !== undefined; dep = queue.pop()) {
+    if (owed.has(dep) || prepared.has(dep)) continue;
+    prepared.add(dep);
+    queue.push(...(byId.get(dep)?.needs ?? []));
+  }
+  return {
+    tasks: tasks.filter((task) => owed.has(task.id) || prepared.has(task.id)),
+    prepared,
+  };
+}
 
 /**
  * How many times a REMOTE primary lane may be rebuilt on a freshly claimed

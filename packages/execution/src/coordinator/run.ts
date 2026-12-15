@@ -75,7 +75,12 @@ import {
 import { gitBranch, gitDefaultBranch, gitTopLevel } from "../common/git";
 import { appendIfOpen, createNodeLogSink } from "./nodeLogSink";
 import { createVerdictGate } from "./verdictGate";
-import { maxLaneResurrections } from "./laneResurrection";
+import {
+  type LaneMove,
+  maxLaneResurrections,
+  planLaneMove,
+  preparationNamepath,
+} from "./laneResurrection";
 import type { TaskSpec } from "../common/spec";
 import { laneTasks, loadJustPipeline, parseSelector } from "../just/ingest";
 import { asHostSlot, fanoutPools, loadHosts, shortHost } from "./hosts";
@@ -1471,6 +1476,9 @@ async function orchestrate(
     exitCode: null,
   } as const satisfies Partial<NodeState>;
 
+  /** A lane that prepares nothing again: every lane but a moved one. */
+  const NOTHING_PREPARED: ReadonlySet<string> = new Set();
+
   /** What a lane DEATH does to a lane's unfinished nodes, for the same reason
    *  `CANCELLED_BY_OPERATOR` is named: the overlay is the policy and the
    *  sentence is the story, and this notice is a contract — the e2e suite greps
@@ -2683,54 +2691,76 @@ async function orchestrate(
     remotePlatforms.has(platform) &&
     shardRootsFor(platform).length === 0;
 
-  /**
-   * The tasks a fresh lane for this platform would have to run: every node the
-   * dead lane left UNFINISHED — the ones it never started and the one it was in
-   * the middle of. A node cut off mid-recipe is re-run from the start rather
-   * than resumed; live node state dies with the runner, so there is nothing to
-   * resume from.
-   *
-   * `needs` is filtered to the same set: the runner's `configure` runs
-   * `validatePipeline`, which rejects a dep it was not given, and a dep that is
-   * already `ok` is precisely what a retry must not wait for. A task whose dep
-   * finished BADLY is dropped rather than un-blocked — dropping the edge would
-   * let a node run that the first lane had already decided must not.
-   *
-   * Only truthful once every held verdict has been published: a node that
-   * finished `ok` with its log still in flight reads `running` here, and
-   * retrying it would re-run finished work and throw its output away.
-   */
-  const unfinishedTasksFor = (
-    platform: string,
-    state: PipelineState,
-  ): TaskSpec[] => {
-    const all = tasksByPlatform.get(platform) ?? [];
-    const statusOf = (localId: string): NodeStatus | undefined =>
-      state.nodes[fanId(localId, platform)]?.status;
-    // Every task in `tasksByPlatform` was given a node at startup, so a missing
-    // status is unreachable — stated rather than defaulted, so a reader does
-    // not have to work out whether "a node the run never heard of is done" is a
-    // rule or a typo.
-    const unfinished = (task: TaskSpec): boolean => {
-      const status = statusOf(task.id);
-      return status !== undefined && NON_TERMINAL_STATUSES.has(status);
-    };
-    const retry = new Map(
-      all.filter(unfinished).map((task) => [task.id, task] as const),
+  /** What a fresh lane for this platform would run, by `planLaneMove`'s rule:
+   *  what the dead lane owed, and the finished work that builds on, prepared
+   *  again privately. Every task is judged by its own public node. */
+  const laneMoveFor = (platform: string, state: PipelineState): LaneMove =>
+    planLaneMove(
+      tasksByPlatform.get(platform) ?? [],
+      (taskId) => state.nodes[fanId(taskId, platform)]?.status,
     );
-    // A dependency that is neither `ok` nor itself being retried is a verdict
-    // this lane already reached; its dependents come off the retry with it.
-    for (;;) {
-      const blocked = [...retry.values()].filter((task) =>
-        task.needs.some((dep) => statusOf(dep) !== "ok" && !retry.has(dep)),
-      );
-      if (blocked.length === 0) break;
-      for (const task of blocked) retry.delete(task.id);
+
+  /** Give each task a moved lane prepares again its private node: reopened
+   *  as a new attempt when an earlier move on this platform already added it,
+   *  added beside `_ci-setup` otherwise, the way `installShardTopology` adds a
+   *  shard's private nodes. A private node needs its own prerequisites' private
+   *  nodes and `_ci-setup`, so it is ordered as the lane runs it. It is never
+   *  posted: `postableNodeIds` is fixed before any of these exist. */
+  const installPreparation = (
+    platform: string,
+    move: LaneMove,
+    host: string,
+  ): void => {
+    const state = store.get();
+    const privateId = (taskId: string): string =>
+      fanId(preparationNamepath(taskId), platform);
+    const nodes = { ...state.nodes };
+    const added: string[] = [];
+    const reopened: string[] = [];
+    for (const task of move.tasks) {
+      if (!move.prepared.has(task.id)) continue;
+      const id = privateId(task.id);
+      if (nodes[id] !== undefined) {
+        reopened.push(id);
+        continue;
+      }
+      nodes[id] = pendingNode({
+        id,
+        name: preparationNamepath(task.id),
+        command: task.command,
+        needs: [
+          ...task.needs.map((dep) =>
+            move.prepared.has(dep) ? privateId(dep) : fanId(dep, platform),
+          ),
+          fanId(SETUP, platform),
+        ],
+      });
+      added.push(id);
     }
-    return [...retry.values()].map((task) => ({
-      ...task,
-      needs: task.needs.filter((dep) => retry.has(dep)),
-    }));
+    if (added.length > 0) {
+      const order = [...state.order];
+      let at = order.indexOf(fanId(SETUP, platform)) + 1;
+      while (
+        at < order.length &&
+        splitFanId(order[at] as string).platform === platform &&
+        splitFanId(order[at] as string).namepath.startsWith(`${SETUP}::`)
+      ) {
+        at += 1;
+      }
+      order.splice(at, 0, ...added);
+      runtime.ctx.cells.nodes.set({ ...state, order, nodes });
+      display.update(store.get());
+      // The roster changed: a reader that cannot see a private node cannot
+      // tell a settled run from one still preparing.
+      history.roster(store.get().order);
+      for (const id of added) logs.claim(id);
+    }
+    for (const id of reopened) {
+      updateNode(id, REOPENED);
+      history.resetNode(id, "prepared again on another venue");
+      nodeHosts.set(id, host);
+      resetLocal(id, "");
+    }
   };
 
   /**
@@ -2768,11 +2798,11 @@ async function orchestrate(
         // decision, and reading the store twice would leave them agreeing only
         // because nothing happens to await in between.
         const state = store.get();
-        const unfinished = unfinishedTasksFor(platform, state);
-        if (unfinished.length > 0) {
+        const move = laneMoveFor(platform, state);
+        if (move.tasks.length > move.prepared.size) {
           // `resurrectLane` opens a window of its own for the claim it starts,
           // so the count never reaches zero across the handover.
-          resurrectLane(platform, episode, reason, unfinished, state);
+          resurrectLane(platform, episode, reason, move, state);
           return;
         }
       } finally {
@@ -2813,7 +2843,7 @@ async function orchestrate(
    * had not finished.
    *
    * Called by `laneDied` with the settle window already held and the verdict
-   * gate already drained, so `retryTasks` describes what really is unfinished.
+   * gate already drained, so `move` describes what really is unfinished.
    * The order of what follows is load-bearing:
    *
    *   1. Take the episode forward FIRST, so the other trigger for this same ssh
@@ -2833,13 +2863,15 @@ async function orchestrate(
    *   4. The retried nodes move LAST, once a venue is actually in hand. A reset
    *      to `pending` before the claim resolves would have a claim FAILURE
    *      overlay `pending` → `skipped` on the node that really died
-   *      mid-recipe — reporting a red platform as merely incomplete.
+   *      mid-recipe — reporting a red platform as merely incomplete. The
+   *      preparation's private nodes appear (or reopen) at the same moment,
+   *      for the same reason.
    */
   const resurrectLane = (
     platform: string,
     episode: number,
     reason: string,
-    retryTasks: TaskSpec[],
+    move: LaneMove,
     /** The one snapshot `laneDied` decided from — not re-read here, so both
      *  halves of that decision describe the same instant by construction. */
     state: PipelineState,
@@ -2853,7 +2885,11 @@ async function orchestrate(
         ` nodes (attempt ${attempt} of ${maxResurrections})`,
       platform,
     );
-    const retryIds = new Set(retryTasks.map((task) => fanId(task.id, platform)));
+    const retryIds = new Set(
+      move.tasks
+        .filter((task) => !move.prepared.has(task.id))
+        .map((task) => fanId(task.id, platform)),
+    );
     const cutOff = state.order.filter(
       (id) => onPlatform(id, platform) && state.nodes[id]?.status === "running",
     );
@@ -2948,6 +2984,7 @@ async function orchestrate(
       // nodes are untouched — `ok` keeps its verdict AND its log, and a
       // `skipped` node that is coming back is already in `retryIds` as
       // `pending`.
+      const nextHost = outcome.lanes[platform];
       for (const id of retryIds) {
         updateNode(id, REOPENED);
         // A genuine restart: this node was RUNNING when its lane died, so its
@@ -2962,12 +2999,22 @@ async function orchestrate(
         // rather than leaving it to the successor lane's opening `snapshot`
         // frame — a party that does not know a resurrection happened deciding
         // what this file contains.
-        const nextHost = outcome.lanes[platform];
         if (nextHost === undefined) nodeHosts.delete(id);
         else nodeHosts.set(id, nextHost);
         resetLocal(id, "");
       }
-      acceptClaim(platform, outcome, retryTasks);
+      if (move.prepared.size > 0 && nextHost !== undefined) {
+        installPreparation(platform, move, nextHost);
+        setupLine(
+          "[odu] preparing again, privately, the finished work the retried" +
+            ` nodes build on: ${move.tasks
+              .filter((task) => move.prepared.has(task.id))
+              .map((task) => task.id)
+              .join(", ")}`,
+          platform,
+        );
+      }
+      acceptClaim(platform, outcome, move);
       checkSettled();
     })();
   };
@@ -2990,19 +3037,26 @@ async function orchestrate(
     platform: string,
     host: string,
     tasks: TaskSpec[],
+    /** Tasks among `tasks` that finished on an earlier machine and run here
+     *  only as preparation: routed to their private nodes, so the finished
+     *  node keeps its verdict, its log, its attempt and its host. */
+    prepared: ReadonlySet<string> = NOTHING_PREPARED,
   ): Lane => {
     executions.ensure(platform);
     nodeHosts.set(fanId(SETUP, platform), host);
     startSetup(platform);
     const setupId = fanId(SETUP, platform);
     const publicMainId = (laneId: string): string => {
+      if (prepared.has(laneId)) {
+        return fanId(preparationNamepath(laneId), platform);
+      }
       const plan = planFor(platform, laneId);
       return plan !== undefined && plan.total > 1
         ? fanId(shardNamepath(laneId, 0, plan.total), platform)
         : fanId(laneId, platform);
     };
     for (const task of tasks) {
-      nodeHosts.set(fanId(task.id, platform), host);
+      if (!prepared.has(task.id)) nodeHosts.set(fanId(task.id, platform), host);
       nodeHosts.set(publicMainId(task.id), host);
     }
     const local = isLocalHost(host);
@@ -3098,11 +3152,12 @@ async function orchestrate(
   const acceptClaim = (
     platform: string,
     claimed: Extract<ClaimOutcome, { ok: true }>,
-    /** The exact tasks the new lane must run. Always the caller's decision: a
-     *  first claim wants the platform's early set, a resurrection wants only
-     *  what the dead lane left unfinished, and which of those is meant is not
-     *  something this function should have to read out of an absent argument. */
-    tasks: TaskSpec[],
+    /** The exact work the new lane must run. Always the caller's decision: a
+     *  first claim wants the platform's early set, a resurrection wants what
+     *  the dead lane left unfinished and what that builds on, and which of
+     *  those is meant is not something this function should have to read out
+     *  of an absent argument. */
+    work: LaneMove,
   ): void => {
     Object.assign(lanesByPlatform, claimed.lanes);
     for (const lease of claimed.leases) {
@@ -3117,7 +3172,9 @@ async function orchestrate(
     if (executions.isCancelled(platform)) return;
     const host = lanesByPlatform[platform];
     if (host === undefined) return;
-    if (tasks.length > 0) startPrimaryLane(platform, host, tasks);
+    if (work.tasks.length > 0) {
+      startPrimaryLane(platform, host, work.tasks, work.prepared);
+    }
   };
 
   // ── venue claim: one free machine per platform, lock held for the run ──
@@ -3172,8 +3229,14 @@ async function orchestrate(
       return await pending;
     },
     (platform, outcome) => {
-      if (!shuttingDown) acceptClaim(platform, outcome, earlyTasksFor(platform));
-      else for (const lease of outcome.leases) lease.release();
+      if (shuttingDown) {
+        for (const lease of outcome.leases) lease.release();
+        return;
+      }
+      acceptClaim(platform, outcome, {
+        tasks: earlyTasksFor(platform),
+        prepared: NOTHING_PREPARED,
+      });
     },
   );
   await seeded;

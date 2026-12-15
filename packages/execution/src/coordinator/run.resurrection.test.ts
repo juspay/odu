@@ -3,14 +3,15 @@
  *
  * A CI run that has spent four minutes on a builder should not be thrown away
  * because a laptop changed wifi networks. Holding the link open through it is
- * not available: the session's watchdog force-cycles a silent ssh arm at ~25s,
- * ssh's dead-peer policy ends it at ~30s, and the link's own pinger is a
- * 60–65s backstop beneath both. kolu bakes all three (`@kolu/surface/keepAlive`;
- * no link factory takes a timing parameter), so that deadline is not odu's to
- * move. The runner is ephemeral by design — it dies with the pipe, and that death is what
- * frees the venue flock and reaps the recipe process trees. So survival is the
- * coordinator's job, after the fact: claim another venue and start a new lane
- * over the nodes the dead one had not finished.
+ * not available: ssh's own keepalive ends a silent link at ~40s, and the link's
+ * own keep-alive at 60–65s (see `LINK_LIVENESS` in `surfaceRemoteOpts.ts` for
+ * who ends a link and when). The runner is ephemeral by design — it dies with
+ * the pipe, and that death is what frees the venue flock and reaps the recipe
+ * process trees. So survival is the coordinator's job, after the fact: claim
+ * another venue and start a new lane over the nodes the dead one had not
+ * finished — together with the finished work they build on, run again
+ * privately, because a fresh runner starts in a fresh worktree where none of
+ * it ever ran.
  *
  * These drive the REAL `runCommand` against a throwaway repo with both ssh-
  * shaped collaborators injected (`claimVenues` and `startLane`), because every
@@ -283,6 +284,8 @@ async function dialUntilServing(
 /** Follow the fan-in `nodes` cell the way every out-of-process reader does. */
 async function watchNodes(socketPath: string): Promise<{
   statusOf: (namepath: string) => NodeStatus | undefined;
+  /** The run's node order, as namepaths on this platform. */
+  namepaths: () => string[];
   close: () => Promise<void>;
 }> {
   const dialed = await dialUntilServing(socketPath);
@@ -300,8 +303,52 @@ async function watchNodes(socketPath: string): Promise<{
   })();
   return {
     statusOf: (namepath) => latest?.nodes[`${namepath}@${PLATFORM}`]?.status,
+    namepaths: () =>
+      (latest?.order ?? []).map((id) => id.slice(0, id.lastIndexOf("@"))),
     close: () => dialed.close().catch(() => {}),
   };
+}
+
+/** Where a node's checkout log lives. */
+const logPath = (dir: string, node: string): string =>
+  join(dir, ".ci", sha7Of(dir), PLATFORM, `${node}.log`);
+
+/** Drive a lane through alpha ok (log complete), beta running, gamma pending. */
+function alphaDoneBetaRunning(lane: FakeLane): void {
+  lane.opts.onNodes(
+    laneState({
+      "_ci-setup": "ok",
+      alpha: "running",
+      beta: "pending",
+      gamma: "pending",
+    }),
+  );
+  lane.opts.onLogFrame(
+    "alpha",
+    laneFrame({ kind: "append", text: "ALPHA OUTPUT\n" }),
+    "recipe",
+  );
+  lane.opts.onNodes(
+    laneState({
+      "_ci-setup": "ok",
+      alpha: "ok",
+      beta: "running",
+      gamma: "pending",
+    }),
+  );
+  lane.opts.onLogFrame("alpha", laneFrame({ kind: "end" }), "recipe");
+}
+
+/** A lane that finishes every node it was given, each with its log ended. */
+function finishAll(lane: FakeLane, status: NodeStatus = "ok"): void {
+  const ids = lane.opts.tasks.map((task) => task.id);
+  lane.opts.onNodes(
+    laneState({
+      "_ci-setup": "ok",
+      ...Object.fromEntries(ids.map((id) => [id, status])),
+    }),
+  );
+  for (const id of ids) lane.opts.onLogFrame(id, laneFrame({ kind: "end" }), "recipe");
 }
 
 /** A node's terminal verdict is withheld until its log ends, so an `end` frame
@@ -362,7 +409,7 @@ async function readWhenWritten(path: string): Promise<string> {
 }
 
 describe.if(hasJust)("a remote primary lane that dies mid-run", () => {
-  it("re-claims a venue and retries only the unfinished nodes", async () => {
+  it("re-claims a venue, retries the unfinished nodes, and prepares what they build on privately", async () => {
     const dir = fixture();
     const socketPath = join(dir, ".ci", "odu.sock");
     const { lanes, leases, claimHosts, deps } = harness();
@@ -414,14 +461,27 @@ describe.if(hasJust)("a remote primary lane that dies mid-run", () => {
       expect(leases[0]!.released).toBe(true);
       expect(first.closed).toBe(true);
 
-      // THE ASSERTION. Only the unfinished work, and `needs` filtered to it —
-      // the runner's `configure` validates the DAG it is handed and rejects a
-      // dependency it was never given, so an unfiltered `needs: ["alpha"]`
-      // would be refused outright.
+      // THE ASSERTION. The unfinished work, AND the finished `alpha` it builds
+      // on, every task with its real `needs`: the new runner starts in a fresh
+      // worktree where `alpha` never ran, and runs each node as
+      // `just --no-deps`, so a `beta` without it would build on nothing.
       const second = lanes[1]!;
       expect(second.opts.host).toBe(HOST_B);
-      expect(second.opts.tasks.map((t) => t.id)).toEqual(["beta", "gamma"]);
-      expect(second.opts.tasks.map((t) => [...t.needs])).toEqual([[], []]);
+      expect(second.opts.tasks.map((t) => t.id)).toEqual([
+        "alpha",
+        "beta",
+        "gamma",
+      ]);
+      expect(second.opts.tasks.map((t) => [...t.needs])).toEqual([
+        [],
+        ["alpha"],
+        ["alpha"],
+      ]);
+      // `alpha` runs again as a node of its own, private to the move.
+      await waitFor(
+        () => nodes.statusOf("_ci-setup::alpha") === "pending",
+        20_000,
+      );
 
       // The finished node keeps its verdict AND its output; the interrupted one
       // goes back to pending with the interruption written into its log.
@@ -462,18 +522,42 @@ describe.if(hasJust)("a remote primary lane that dies mid-run", () => {
       );
       expect(logOf("beta")).toBe("");
 
-      // The retry lane finishes the run.
-      second.opts.onNodes(
-        laneState({ "_ci-setup": "ok", beta: "ok", gamma: "ok" }),
+      expect(logOf("_ci-setup")).toContain(
+        "[odu] preparing again, privately, the finished work the retried nodes build on: alpha",
       );
-      second.opts.onLogFrame("beta", laneFrame({ kind: "end" }), "recipe");
-      second.opts.onLogFrame("gamma", laneFrame({ kind: "end" }), "recipe");
+
+      // The retry lane finishes the run: its `alpha` lands on the private
+      // node, never on the finished one.
+      second.opts.onNodes(
+        laneState({
+          "_ci-setup": "ok",
+          alpha: "running",
+          beta: "pending",
+          gamma: "pending",
+        }),
+      );
+      second.opts.onLogFrame(
+        "alpha",
+        laneFrame({ kind: "append", text: "ALPHA AGAIN\n" }),
+        "recipe",
+      );
+      finishAll(second);
 
       expect(await outcome).toBe(0);
       const recorded = handleFor("placement-retry", { root: join(dir, ".ci", "state", "runs") });
       expect(readAttemptRecord(recorded, `alpha@${PLATFORM}`, 1)?.placement.host).toBe(HOST_A);
+      expect(readAttemptRecord(recorded, `alpha@${PLATFORM}`, 2)).toBeNull();
+      expect(
+        readAttemptRecord(recorded, `_ci-setup::alpha@${PLATFORM}`, 1)?.placement.host,
+      ).toBe(HOST_B);
       expect(readAttemptRecord(recorded, `beta@${PLATFORM}`, 1)?.placement.host).toBe(HOST_A);
       expect(readAttemptRecord(recorded, `beta@${PLATFORM}`, 2)?.placement.host).toBe(HOST_B);
+      const alphaLog = await readWhenWritten(logPath(dir, "alpha"));
+      expect(alphaLog).toContain("ALPHA OUTPUT");
+      expect(alphaLog).not.toContain("ALPHA AGAIN");
+      expect(
+        await readWhenWritten(logPath(dir, "_ci-setup::alpha")),
+      ).toContain("ALPHA AGAIN");
     } finally {
       await nodes.close();
       await settleOrGiveUp(outcome);
@@ -536,16 +620,16 @@ describe.if(hasJust)("a remote primary lane that dies mid-run", () => {
       // re-run `alpha`, its status would go back to pending/running and stay
       // there, so the wait fails instead of passing late.
       await waitFor(() => nodes.statusOf("alpha") === "ok", 20_000);
-      expect(lanes[1]!.opts.tasks.map((t) => t.id)).toEqual(["beta", "gamma"]);
+      expect(lanes[1]!.opts.tasks.map((t) => t.id)).toEqual([
+        "alpha",
+        "beta",
+        "gamma",
+      ]);
       expect(
         await readWhenWritten(join(dir, ".ci", sha7Of(dir), PLATFORM, "alpha.log")),
       ).toContain("ALPHA OUTPUT");
 
-      lanes[1]!.opts.onNodes(
-        laneState({ "_ci-setup": "ok", beta: "ok", gamma: "ok" }),
-      );
-      lanes[1]!.opts.onLogFrame("beta", laneFrame({ kind: "end" }), "recipe");
-      lanes[1]!.opts.onLogFrame("gamma", laneFrame({ kind: "end" }), "recipe");
+      finishAll(lanes[1]!);
       expect(await outcome).toBe(0);
     } finally {
       await nodes.close();
@@ -729,6 +813,148 @@ describe.if(hasJust)("a remote primary lane that dies mid-run", () => {
       }
     } finally {
       await dialed.close().catch(() => {});
+      await nodes.close();
+      await settleOrGiveUp(outcome);
+    }
+  }, 60_000);
+});
+
+/** The final status of every node, from the run's timings artifact. */
+async function finalStatuses(dir: string): Promise<(node: string) => string | undefined> {
+  const timings = (await readWhenWritten(join(dir, ".ci", sha7Of(dir), "timings.jsonl")))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { node: string; status: string });
+  return (node) => timings.find((t) => t.node === `${node}@${PLATFORM}`)?.status;
+}
+
+describe.if(hasJust)("the work a moved lane builds on", () => {
+  it("skips what needs a preparation that fails, and leaves the finished node alone", async () => {
+    const dir = fixture();
+    const socketPath = join(dir, ".ci", "odu.sock");
+    const { lanes, deps } = harness();
+
+    const run = runCommand(runArgs(), deps);
+    const outcome = run.catch((err: unknown) => err);
+    const nodes = await watchNodes(socketPath);
+
+    try {
+      await waitForLive(outcome, () => lanes.length === 1);
+      alphaDoneBetaRunning(lanes[0]!);
+      await waitFor(() => nodes.statusOf("alpha") === "ok", 20_000);
+      lanes[0]!.opts.onDead("ssh pipe died");
+      await waitForLive(outcome, () => lanes.length === 2);
+
+      // The new machine cannot build `alpha`: the runner's own cascade skips
+      // what needs it.
+      const second = lanes[1]!;
+      second.opts.onNodes(
+        laneState({
+          "_ci-setup": "ok",
+          alpha: "failed",
+          beta: "skipped",
+          gamma: "skipped",
+        }),
+      );
+      for (const id of ["alpha", "beta", "gamma"]) {
+        second.opts.onLogFrame(id, laneFrame({ kind: "end" }), "recipe");
+      }
+
+      expect(await outcome).toBe(1);
+      const statusOf = await finalStatuses(dir);
+      expect(statusOf("alpha")).toBe("ok");
+      expect(statusOf("_ci-setup::alpha")).toBe("failed");
+      expect(statusOf("beta")).toBe("skipped");
+      expect(statusOf("gamma")).toBe("skipped");
+    } finally {
+      await nodes.close();
+      await settleOrGiveUp(outcome);
+    }
+  }, 60_000);
+
+  it("reopens the private node on a second move rather than adding another", async () => {
+    const dir = fixture();
+    const socketPath = join(dir, ".ci", "odu.sock");
+    const { lanes, deps } = harness();
+
+    const run = runCommand({ ...runArgs(), runId: "twice-moved" }, deps);
+    const outcome = run.catch((err: unknown) => err);
+    const nodes = await watchNodes(socketPath);
+
+    try {
+      await waitForLive(outcome, () => lanes.length === 1);
+      alphaDoneBetaRunning(lanes[0]!);
+      await waitFor(() => nodes.statusOf("alpha") === "ok", 20_000);
+      lanes[0]!.opts.onDead("ssh pipe died");
+      await waitForLive(outcome, () => lanes.length === 2);
+
+      // The second machine prepares `alpha` and starts `beta`, then dies too.
+      alphaDoneBetaRunning(lanes[1]!);
+      await waitFor(
+        () => nodes.statusOf("_ci-setup::alpha") === "ok",
+        20_000,
+      );
+      lanes[1]!.opts.onDead("ssh pipe died again");
+      await waitForLive(outcome, () => lanes.length === 3);
+
+      const third = lanes[2]!;
+      expect(third.opts.tasks.map((t) => t.id)).toEqual(["alpha", "beta", "gamma"]);
+      await waitFor(
+        () => nodes.statusOf("_ci-setup::alpha") === "pending",
+        20_000,
+      );
+      expect(
+        nodes.namepaths().filter((namepath) => namepath === "_ci-setup::alpha"),
+      ).toHaveLength(1);
+
+      finishAll(third);
+      expect(await outcome).toBe(0);
+      const recorded = handleFor("twice-moved", { root: join(dir, ".ci", "state", "runs") });
+      expect(readAttemptRecord(recorded, `alpha@${PLATFORM}`, 2)).toBeNull();
+      expect(
+        readAttemptRecord(recorded, `_ci-setup::alpha@${PLATFORM}`, 1)?.placement.host,
+      ).toBe(HOST_B);
+      expect(
+        readAttemptRecord(recorded, `_ci-setup::alpha@${PLATFORM}`, 2)?.placement.host,
+      ).toBe(HOST_A);
+    } finally {
+      await nodes.close();
+      await settleOrGiveUp(outcome);
+    }
+  }, 60_000);
+
+  it("adds no private node when the owed work needs nothing finished", async () => {
+    const dir = fixture();
+    const socketPath = join(dir, ".ci", "odu.sock");
+    const { lanes, deps } = harness();
+
+    const run = runCommand(runArgs(), deps);
+    const outcome = run.catch((err: unknown) => err);
+    const nodes = await watchNodes(socketPath);
+
+    try {
+      await waitForLive(outcome, () => lanes.length === 1);
+      lanes[0]!.opts.onNodes(
+        laneState({
+          "_ci-setup": "ok",
+          alpha: "running",
+          beta: "pending",
+          gamma: "pending",
+        }),
+      );
+      await waitFor(() => nodes.statusOf("alpha") === "running", 20_000);
+      lanes[0]!.opts.onDead("ssh pipe died");
+      await waitForLive(outcome, () => lanes.length === 2);
+
+      expect(lanes[1]!.opts.tasks.map((t) => t.id)).toEqual(["alpha", "beta", "gamma"]);
+      await waitFor(() => nodes.statusOf("alpha") === "pending", 20_000);
+      expect(
+        nodes.namepaths().filter((namepath) => namepath.startsWith("_ci-setup::")),
+      ).toEqual([]);
+
+      finishAll(lanes[1]!);
+      expect(await outcome).toBe(0);
+    } finally {
       await nodes.close();
       await settleOrGiveUp(outcome);
     }
