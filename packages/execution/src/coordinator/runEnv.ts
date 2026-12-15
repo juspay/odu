@@ -46,10 +46,11 @@ export type PreparedVenues =
   | { ok: false; error: Error };
 
 export interface PreparedVenue {
-  host: string;
-  /** Every run-owned lease for this platform, primary first when present. */
-  leases: LeaseHandle[];
-  /** Optional lane leases only, after the ownership handoff. */
+  /** The primary the run held at the handoff did not confirm its lock is
+   *  still the run's. It is NOT released: it is the caller's machine to
+   *  retire. */
+  primaryLost: boolean;
+  /** Optional lane leases that confirmed, in stable order. */
   bursts: LeaseHandle[];
 }
 
@@ -88,9 +89,12 @@ export async function claimPlatformsIndependently(
 }
 
 export interface PrepareVenuesOpts {
-  claimed: Extract<ClaimOutcome, { ok: true }>;
-  /** Agent-held lanes already assigned before this run's pool claim. */
-  existingLanes: Readonly<Record<string, string>>;
+  /** Where each platform's primary runs: a claimed host or an agent-held one. */
+  lanes: Readonly<Record<string, string>>;
+  /** The primary lease the run holds for `platform` right now, or null — none
+   *  to judge (agent-held, or being claimed again). Asked at the start and
+   *  again at the handoff. */
+  heldPrimary: (platform: string) => LeaseHandle | null;
   platforms: readonly string[];
   bursts: readonly BurstRequest[];
   pools: ResolvedPools;
@@ -256,20 +260,27 @@ export function burstIdentity(
 }
 
 /**
- * Turn the mandatory platform claim into the final capacity value that lanes
- * may consume.
+ * Collect each platform's optional capacity, and judge what the run holds
+ * before the caller freezes TOTAL over it.
  *
  * Optional shard slots are allowed to bootstrap in parallel across platforms.
- * Only after every bootstrap has finished do we recheck all mandatory leases:
- * that is the ownership handoff where a framework may safely freeze TOTAL.
- * This function owns only the optional candidates it acquires. Mandatory
- * leases remain the caller's throughout, so their primary lanes may execute
- * while cold optional capacity is still bootstrapping.
+ * Only after every bootstrap has finished is every lease rechecked: that is
+ * the ownership handoff where a framework may safely freeze TOTAL. This
+ * function owns only the optional candidates it acquires. Primary leases
+ * remain the caller's throughout, so their primary lanes may execute while
+ * cold optional capacity is still bootstrapping — and a primary that does not
+ * confirm is reported (`primaryLost`), never released or replaced here: it is
+ * a lost machine, and what that costs is the caller's to decide.
+ *
+ * The primary judged is the one the caller holds AT THE HANDOFF
+ * (`heldPrimary`, asked then), not the one it held when collection began: a
+ * platform whose primary was replaced meanwhile is judged by the machine it
+ * runs on now, never by the handle it gave back.
  */
 export async function prepareVenues(
   opts: PrepareVenuesOpts,
 ): Promise<PreparedVenues> {
-  const lanes = { ...opts.existingLanes, ...opts.claimed.lanes };
+  const lanes = { ...opts.lanes };
   const burst = opts.leaseBurst ?? leaseBurstSlots;
   const requests = new Map(opts.bursts.map((request) => [request.platform, request]));
 
@@ -277,29 +288,23 @@ export async function prepareVenues(
     opts.platforms.map(async (platform) => {
       const request = requests.get(platform);
       const primaryHost = lanes[platform];
-      const primary = opts.claimed.leases.find(
-        (lease) => lease.host === primaryHost,
-      );
       if (request === undefined || primaryHost === undefined) {
-        return { platform, primary, extras: [] };
+        return { platform, extras: [] };
       }
+      const primary = opts.heldPrimary(platform);
       const extras = await burst({
         platform,
         pool: opts.pools.hosts[platform] ?? [],
         identity: burstIdentity(opts.identity, request.label),
         limit: request.limit,
-        ...(primary === undefined
+        ...(primary === null
           ? {}
-          : { exclude: new Set([hostSlotKey(primaryHost, primary.slot ?? 0)]) }),
+          : { exclude: new Set([hostSlotKey(primary.host, primary.slot ?? 0)]) }),
         occupiedHosts: new Set([primaryHost]),
         onLine: (line) => opts.onLine(line, platform),
         resolveDrvPath: opts.resolveDrvPath,
       });
-      return {
-        platform,
-        primary,
-        extras,
-      };
+      return { platform, extras };
     }),
   );
 
@@ -324,69 +329,21 @@ export async function prepareVenues(
   }
 
   const handoffs = await Promise.all(
-    candidates.map(async (candidate) => {
-      if (candidate.primary !== undefined) {
-        return {
-          candidate,
-          kind: "primary" as const,
-          handoff: await settleLeaseHandoff(
-            candidate.primary,
-            candidate.extras,
-          ),
-        };
-      }
-      const first = candidate.extras[0];
-      return first === undefined
-        ? { candidate, kind: "none" as const, handoff: undefined }
-        : {
-            candidate,
-            kind: "optional" as const,
-            handoff: await settleLeaseHandoff(first, candidate.extras.slice(1)),
-          };
-    }),
+    candidates.map(async ({ platform, extras }) => ({
+      platform,
+      handoff: await settleLeaseHandoff(opts.heldPrimary(platform), extras),
+    })),
   );
-  const lost = handoffs.find(
-    ({ kind, handoff }) => kind === "primary" && handoff === null,
-  )?.candidate;
-  if (lost !== undefined) {
-    const all = new Set<LeaseHandle>(
-      candidates.flatMap(({ extras }) => extras),
-    );
-    for (const lease of all) lease.release();
-    return {
-      ok: false,
-      error: new Error(
-        `venue lease stopped answering during final handoff for ${lost.platform}`,
-      ),
-    };
-  }
-
-  const venues = new Map<string, PreparedVenue>();
-  for (const { candidate, kind, handoff } of handoffs) {
-    let extras = candidate.extras;
-    const leases: LeaseHandle[] = [];
-    if (kind === "primary" && handoff !== null) {
-      const previous = lanes[candidate.platform];
-      if (previous !== handoff.primary.host) {
-        opts.onLine(
-          `${candidate.platform}: primary ${shortHost(previous ?? "unknown")} stopped answering during handoff; promoted ${shortHost(handoff.primary.host)}`,
-          candidate.platform,
-        );
-      }
-      lanes[candidate.platform] = handoff.primary.host;
-      extras = handoff.extras;
-      leases.push(handoff.primary);
-    } else if (kind === "optional") {
-      extras =
-        handoff === null ? [] : [handoff.primary, ...handoff.extras];
-    }
-    for (const lease of extras) leases.push(lease);
-    venues.set(candidate.platform, {
-      host: lanes[candidate.platform]!,
-      leases,
-      bursts: requests.has(candidate.platform) ? extras : [],
-    });
-  }
-
-  return { ok: true, venues };
+  return {
+    ok: true,
+    venues: new Map(
+      handoffs.map(({ platform, handoff }) => [
+        platform,
+        {
+          primaryLost: handoff.primaryLost,
+          bursts: requests.has(platform) ? handoff.extras : [],
+        },
+      ]),
+    ),
+  };
 }

@@ -23,7 +23,7 @@ import { waitFor } from "../common/scaffoldForTest";
 import type { TaskSpec } from "../common/spec";
 import type { Lane, LaneOptions } from "./lane";
 import { type BurstLeaseOpts, hostSlotKey } from "./lease";
-import type { ClaimOutcome } from "./runEnv";
+import type { ClaimOutcome, ClaimVenuesOpts } from "./runEnv";
 import { runCommand } from "./run";
 import {
   checkoutFixture,
@@ -121,13 +121,18 @@ function harness(opts: {
   /** The hosts each `leaseBurstSlots` call answers, in order; a call past the
    *  end answers nothing. A promise holds that call open. */
   bursts: (string[] | Promise<string[]>)[];
-  /** The hosts each `claimVenues` call answers, in order. */
-  claims?: string[];
+  /** The hosts each platform's `claimVenues` calls answer, in order. */
+  claims?: Record<string, string[]>;
+  /** A machine's answer to "is the lock still ours", by host. */
+  verifyHeld?: Record<string, (lease: FakeLease) => Promise<boolean>>;
+  /** Held open before the first primary lane accepts its deferred roots. */
+  holdExtend?: Promise<void>;
 }) {
   const lanes: FakeLane[] = [];
   const leases = new Map<string, FakeLease>();
   const burstCalls: BurstLeaseOpts[] = [];
-  const claims = opts.claims ?? [HOST_A, HOST_D];
+  const claims = opts.claims ?? { [PLATFORM]: [HOST_A, HOST_D] };
+  const claimsMade = new Map<string, number>();
   let claimCalls = 0;
 
   const snapshotFrames = (laneOpts: LaneOptions, ids: string[]): void => {
@@ -143,10 +148,12 @@ function harness(opts: {
     const entry: FakeLane = { opts: laneOpts, closed: false, extended: [] };
     lanes.push(entry);
     snapshotFrames(laneOpts, ["_ci-setup", ...laneOpts.tasks.map((t) => t.id)]);
+    const first = lanes.length === 1;
     return {
       platform: laneOpts.platform,
       extend: async (tasks) => {
         entry.extended.push(...tasks);
+        if (first) await opts.holdExtend;
         snapshotFrames(laneOpts, tasks.map((t) => t.id));
         return true;
       },
@@ -160,15 +167,19 @@ function harness(opts: {
   };
 
   const lease = (host: string): FakeLease => {
-    const made = fakeLease(host);
+    const verifyHeld = opts.verifyHeld?.[host];
+    const made = fakeLease(host, verifyHeld === undefined ? {} : { verifyHeld });
     leases.set(host, made);
     return made;
   };
 
-  const claimVenues = async (): Promise<ClaimOutcome> => {
-    const host = claims[claimCalls] ?? HOST_D;
+  const claimVenues = async (call: ClaimVenuesOpts): Promise<ClaimOutcome> => {
+    const platform = call.platforms[0] ?? PLATFORM;
+    const made = claimsMade.get(platform) ?? 0;
+    claimsMade.set(platform, made + 1);
     claimCalls += 1;
-    return { ok: true, lanes: { [PLATFORM]: host }, leases: [lease(host)] };
+    const host = claims[platform]?.[made] ?? HOST_D;
+    return { ok: true, lanes: { [platform]: host }, leases: [lease(host)] };
   };
 
   const leaseBurstSlots = async (call: BurstLeaseOpts) => {
@@ -487,7 +498,7 @@ describe.if(hasJust)("a sharded platform that loses a machine", () => {
 
   it("claims again when the lost primary was the platform's only machine", async () => {
     const dir = fixture();
-    const h = harness({ bursts: [[]], claims: [HOST_A, HOST_D] });
+    const h = harness({ bursts: [[]], claims: { [PLATFORM]: [HOST_A, HOST_D] } });
     const run = runCommand(runArgs(), h.deps);
     const outcome = run.catch((err: unknown) => err);
     const nodes = await watchNodes(`${dir}/.ci/odu.sock`);
@@ -523,7 +534,43 @@ describe.if(hasJust)("a sharded platform that loses a machine", () => {
     }
   }, 60_000);
 
-  it("still ends the run when the primary is lost while extra machines are being collected", async () => {
+});
+
+/** The run while its extra machines are still being collected: the primary
+ *  on A has run `prepare` to `ok`, and the burst ask is held open. */
+async function collectingWithPrepareDone(
+  outcome: Promise<unknown>,
+  h: ReturnType<typeof harness>,
+  nodes: Awaited<ReturnType<typeof watchNodes>>,
+): Promise<FakeLane> {
+  await waitForLive(
+    outcome,
+    () => h.burstCalls.length === 1 && h.lanesOn(HOST_A).length === 1,
+  );
+  const a = h.lanesOn(HOST_A)[0]!;
+  drive(a, { prepare: "ok" }, ["prepare"]);
+  await waitFor(() => nodes.statusOf("prepare") === "ok", 20_000);
+  return a;
+}
+
+/** A primary lane rebuilt by the preparation rule: `prepare` again in
+ *  private, `check` as shard 1 of `total`. */
+async function expectRebuiltPrimary(
+  lane: FakeLane,
+  total: number,
+  nodes: Awaited<ReturnType<typeof watchNodes>>,
+): Promise<void> {
+  expect(isExtra(lane)).toBe(false);
+  expect(lane.opts.tasks.map((t) => t.id)).toEqual(["prepare", "check"]);
+  expect(envOf(lane, "check")).toEqual({
+    ODU_SHARD_INDEX: "0",
+    ODU_SHARD_TOTAL: String(total),
+  });
+  await waitFor(() => nodes.statusOf("_ci-setup::prepare") === "pending", 20_000);
+}
+
+describe.if(hasJust)("a sharded platform that loses its primary while collecting its machines", () => {
+  it("rebuilds the primary on the first machine collected", async () => {
     const dir = fixture();
     const collecting = Promise.withResolvers<string[]>();
     const h = harness({ bursts: [collecting.promise] });
@@ -531,12 +578,244 @@ describe.if(hasJust)("a sharded platform that loses a machine", () => {
     const outcome = run.catch((err: unknown) => err);
     const nodes = await watchNodes(`${dir}/.ci/odu.sock`);
     try {
-      await waitForLive(outcome, () => h.burstCalls.length === 1 && h.lanesOn(HOST_A).length === 1);
+      const a = await collectingWithPrepareDone(outcome, h, nodes);
       h.leases.get(HOST_A)!.die();
-      await waitFor(() => exits.length > 0, 20_000);
-      expect(exits).toEqual([1]);
+      await waitFor(() => a.closed || exits.length > 0, 20_000);
+      expect(exits).toEqual([]);
+
+      collecting.resolve([HOST_B]);
+      await afterLoss(() => h.lanesOn(HOST_B).length === 1);
+      const b = h.lanesOn(HOST_B)[0]!;
+      await expectRebuiltPrimary(b, 1, nodes);
+      expect(h.leases.get(HOST_A)!.released).toBe(true);
+
+      drive(b, { prepare: "ok", check: "ok" }, ["prepare", "check"]);
+      expect(await outcome).toBe(0);
+      expect(exits).toEqual([]);
     } finally {
       collecting.resolve([]);
+      await nodes.close();
+      await settleOrGiveUp(outcome);
+    }
+  }, 60_000);
+
+  it("rebuilds the primary on the first of several machines, and shards over the rest", async () => {
+    const dir = fixture();
+    const collecting = Promise.withResolvers<string[]>();
+    const h = harness({ bursts: [collecting.promise] });
+    const run = runCommand(runArgs(), h.deps);
+    const outcome = run.catch((err: unknown) => err);
+    const nodes = await watchNodes(`${dir}/.ci/odu.sock`);
+    try {
+      await collectingWithPrepareDone(outcome, h, nodes);
+      h.leases.get(HOST_A)!.die();
+      collecting.resolve([HOST_B, HOST_C]);
+      await afterLoss(
+        () => h.lanesOn(HOST_B).length === 1 && h.lanesOn(HOST_C).length === 1,
+      );
+      const b = h.lanesOn(HOST_B)[0]!;
+      const c = h.lanesOn(HOST_C)[0]!;
+      await expectRebuiltPrimary(b, 2, nodes);
+      expect(isExtra(c)).toBe(true);
+      expect(envOf(c, "check")).toEqual({
+        ODU_SHARD_INDEX: "1",
+        ODU_SHARD_TOTAL: "2",
+      });
+
+      drive(b, { prepare: "ok", check: "ok" }, ["prepare", "check"]);
+      drive(c, { prepare: "ok", check: "ok" }, ["prepare", "check"]);
+      expect(await outcome).toBe(0);
+      expect(exits).toEqual([]);
+    } finally {
+      collecting.resolve([]);
+      await nodes.close();
+      await settleOrGiveUp(outcome);
+    }
+  }, 60_000);
+
+  it("claims again when no machine was collected", async () => {
+    const dir = fixture();
+    const collecting = Promise.withResolvers<string[]>();
+    const h = harness({ bursts: [collecting.promise] });
+    const run = runCommand(runArgs(), h.deps);
+    const outcome = run.catch((err: unknown) => err);
+    const nodes = await watchNodes(`${dir}/.ci/odu.sock`);
+    try {
+      await collectingWithPrepareDone(outcome, h, nodes);
+      h.leases.get(HOST_A)!.die();
+      collecting.resolve([]);
+      await afterLoss(() => h.lanesOn(HOST_D).length === 1);
+      expect(h.claimCalls()).toBe(2);
+      await expectRebuiltPrimary(h.lanesOn(HOST_D)[0]!, 1, nodes);
+
+      drive(h.lanesOn(HOST_D)[0]!, { prepare: "ok", check: "ok" }, ["prepare", "check"]);
+      expect(await outcome).toBe(0);
+      expect(exits).toEqual([]);
+    } finally {
+      collecting.resolve([]);
+      await nodes.close();
+      await settleOrGiveUp(outcome);
+    }
+  }, 60_000);
+
+  it("treats the primary lane's death the same, with its lease still alive", async () => {
+    const dir = fixture();
+    const collecting = Promise.withResolvers<string[]>();
+    const h = harness({ bursts: [collecting.promise] });
+    const run = runCommand(runArgs(), h.deps);
+    const outcome = run.catch((err: unknown) => err);
+    const nodes = await watchNodes(`${dir}/.ci/odu.sock`);
+    try {
+      const a = await collectingWithPrepareDone(outcome, h, nodes);
+      a.opts.onDead("ssh pipe died");
+      collecting.resolve([HOST_B]);
+      await afterLoss(() => h.lanesOn(HOST_B).length === 1);
+      await expectRebuiltPrimary(h.lanesOn(HOST_B)[0]!, 1, nodes);
+      expect(h.leases.get(HOST_A)!.released).toBe(true);
+
+      drive(h.lanesOn(HOST_B)[0]!, { prepare: "ok", check: "ok" }, ["prepare", "check"]);
+      expect(await outcome).toBe(0);
+      expect(exits).toEqual([]);
+    } finally {
+      collecting.resolve([]);
+      await nodes.close();
+      await settleOrGiveUp(outcome);
+    }
+  }, 60_000);
+
+  it("treats a primary that does not confirm its lock at the handoff the same", async () => {
+    const dir = fixture();
+    const h = harness({
+      bursts: [[HOST_B]],
+      verifyHeld: { [HOST_A]: async () => false },
+    });
+    const run = runCommand(runArgs(), h.deps);
+    const outcome = run.catch((err: unknown) => err);
+    const nodes = await watchNodes(`${dir}/.ci/odu.sock`);
+    try {
+      await afterLoss(() => h.lanesOn(HOST_B).length === 1);
+      expect(h.lanesOn(HOST_A)[0]!.closed).toBe(true);
+      expect(h.leases.get(HOST_A)!.released).toBe(true);
+      const b = h.lanesOn(HOST_B)[0]!;
+      expect(isExtra(b)).toBe(false);
+      expect(envOf(b, "check")).toEqual({
+        ODU_SHARD_INDEX: "0",
+        ODU_SHARD_TOTAL: "1",
+      });
+
+      drive(b, Object.fromEntries(b.opts.tasks.map((t) => [t.id, "ok"])), b.opts.tasks.map((t) => t.id));
+      expect(await outcome).toBe(0);
+      expect(exits).toEqual([]);
+      for (const namepath of nodes.namepaths()) {
+        expect(logOf(dir, namepath)).not.toContain("venue lease stopped answering");
+      }
+    } finally {
+      await nodes.close();
+      await settleOrGiveUp(outcome);
+    }
+  }, 60_000);
+
+  it("judges an unsharded platform rebuilt meanwhile by the machine it holds now", async () => {
+    const SHARDED = "x86_64-linux";
+    const PLAIN = "aarch64-darwin";
+    const MAC_1 = "mac-one.invalid";
+    const MAC_2 = "mac-two.invalid";
+    const checkout = checkoutFixture({
+      prefix: "odu-shard-resurrect-",
+      pools: { [SHARDED]: [HOST_A, HOST_B], [PLAIN]: [MAC_1, MAC_2] },
+      justfile: [
+        '[metadata("ci")]',
+        "default: check build",
+        "",
+        "prepare:",
+        "    true",
+        "",
+        '[metadata("odu:shard=2")]',
+        "check: prepare",
+        "    true",
+        "",
+        "build: prepare",
+        "    true",
+        "",
+      ].join("\n"),
+    });
+    open.push(checkout);
+    const collecting = Promise.withResolvers<string[]>();
+    const h = harness({
+      bursts: [collecting.promise],
+      claims: { [SHARDED]: [HOST_A], [PLAIN]: [MAC_1, MAC_2] },
+      verifyHeld: {
+        [MAC_1]: async (lease) => !lease.released,
+        [MAC_2]: async (lease) => !lease.released,
+      },
+    });
+    // One platform sharded, the other not: `check` runs only on the first,
+    // `build` only on the second.
+    const run = runCommand(
+      { ...runArgs(), selectors: [`check@${SHARDED}`, `build@${PLAIN}`] },
+      h.deps,
+    );
+    const outcome = run.catch((err: unknown) => err);
+    const nodes = await watchNodes(`${checkout.dir}/.ci/odu.sock`, PLAIN);
+    try {
+      await waitForLive(
+        outcome,
+        () => h.burstCalls.length === 1 && h.lanesOn(MAC_1).length === 1,
+      );
+      const mac1 = h.lanesOn(MAC_1)[0]!;
+      drive(mac1, { prepare: "ok", build: "running" }, ["prepare"]);
+      await waitFor(() => nodes.statusOf("build") === "running", 20_000);
+      mac1.opts.onDead("ssh pipe died");
+      await afterLoss(() => h.lanesOn(MAC_2).length === 1);
+      expect(h.leases.get(MAC_1)!.released).toBe(true);
+
+      collecting.resolve([]);
+      const a = h.lanesOn(HOST_A)[0]!;
+      await afterLoss(() => a.extended.length > 0);
+      drive(h.lanesOn(MAC_2)[0]!, { prepare: "ok", build: "ok" }, ["prepare", "build"]);
+      drive(a, { prepare: "ok", check: "ok" }, ["prepare", "check"]);
+      expect(await outcome).toBe(0);
+      expect(exits).toEqual([]);
+    } finally {
+      collecting.resolve([]);
+      await nodes.close();
+      await settleOrGiveUp(outcome);
+    }
+  }, 60_000);
+
+  it("moves an extra machine lost after the totals are fixed and before its lane started", async () => {
+    const dir = fixture();
+    const extending = Promise.withResolvers<void>();
+    const h = harness({ bursts: [[HOST_B], [HOST_C]], holdExtend: extending.promise });
+    const run = runCommand(runArgs(), h.deps);
+    const outcome = run.catch((err: unknown) => err);
+    const nodes = await watchNodes(`${dir}/.ci/odu.sock`);
+    try {
+      await waitForLive(
+        outcome,
+        () => (h.lanesOn(HOST_A)[0]?.extended.length ?? 0) > 0,
+      );
+      expect(h.lanesOn(HOST_B)).toHaveLength(0);
+      h.leases.get(HOST_B)!.die();
+      await afterLoss(() => h.lanesOn(HOST_C).length === 1);
+      extending.resolve();
+      // Give the lane loop its turn: it must start nothing on B.
+      await new Promise((r) => setTimeout(r, 150));
+      expect(h.lanesOn(HOST_B)).toHaveLength(0);
+      expect(h.lanesOn(HOST_C)).toHaveLength(1);
+
+      const a = h.lanesOn(HOST_A)[0]!;
+      const c = h.lanesOn(HOST_C)[0]!;
+      expect(envOf(c, "check")).toEqual({
+        ODU_SHARD_INDEX: "1",
+        ODU_SHARD_TOTAL: "2",
+      });
+      drive(a, { prepare: "ok", check: "ok" }, ["prepare", "check"]);
+      drive(c, { prepare: "ok", check: "ok" }, ["prepare", "check"]);
+      expect(await outcome).toBe(0);
+      expect(exits).toEqual([]);
+    } finally {
+      extending.resolve();
       await nodes.close();
       await settleOrGiveUp(outcome);
     }

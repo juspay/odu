@@ -223,15 +223,15 @@ describe("claimPlatformsIndependently", () => {
 });
 
 describe("prepareVenues", () => {
-  it("promotes surviving capacity and returns ownership grouped by platform", async () => {
-    const brokenRelease = () => {};
+  it("reports a primary that did not confirm, and keeps the capacity collected beside it", async () => {
+    const brokenRelease = mock(() => {});
     const broken = {
       host: "ci-primary",
       slot: 0,
       release: brokenRelease,
       verifyHeld: async () => false,
     };
-    const promoted = {
+    const collected = {
       host: "ci-burst",
       slot: 0,
       release: () => {},
@@ -239,16 +239,12 @@ describe("prepareVenues", () => {
     };
     const lines: string[] = [];
     const outcome = await prepareVenues({
-      claimed: {
-        ok: true,
-        lanes: { "x86_64-linux": broken.host },
-        leases: [broken],
-      },
-      existingLanes: {},
+      lanes: { "x86_64-linux": broken.host },
+      heldPrimary: () => broken,
       platforms: ["x86_64-linux"],
       bursts: [{ platform: "x86_64-linux", label: "e2e", limit: 1 }],
       pools: {
-        hosts: { "x86_64-linux": [broken.host, promoted.host] },
+        hosts: { "x86_64-linux": [broken.host, collected.host] },
         source: null,
       },
       identity: { holder: "me@box", run: "abc1234#1" },
@@ -256,17 +252,60 @@ describe("prepareVenues", () => {
       resolveDrvPath: (): never => {
         throw new Error("injected burst acquisition must be used");
       },
-      leaseBurst: async () => [promoted],
+      leaseBurst: async () => [collected],
+    });
+
+    // Nothing is promoted and the whole call does not fail: a primary that
+    // did not confirm is a lost machine, and the run decides what that costs.
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.venues.get("x86_64-linux")).toEqual({
+      primaryLost: true,
+      bursts: [collected],
+    });
+    expect(brokenRelease).not.toHaveBeenCalled();
+    expect(lines).toEqual([]);
+  });
+
+  it("judges the primary the run holds at the handoff, not the one it gave back", async () => {
+    const given = {
+      host: "ci-old",
+      release: () => {},
+      verifyHeld: async () => false,
+    };
+    const current = {
+      host: "ci-new",
+      release: () => {},
+      verifyHeld: async () => true,
+    };
+    let held = given;
+    const outcome = await prepareVenues({
+      lanes: { "x86_64-linux": given.host },
+      heldPrimary: () => held,
+      platforms: ["x86_64-linux"],
+      bursts: [{ platform: "x86_64-linux", label: "e2e", limit: 1 }],
+      pools: {
+        hosts: { "x86_64-linux": [given.host, current.host] },
+        source: null,
+      },
+      identity: { holder: "me@box", run: "abc1234#1" },
+      onLine: () => {},
+      resolveDrvPath: (): never => {
+        throw new Error("injected burst acquisition must be used");
+      },
+      leaseBurst: async () => {
+        // The primary was replaced while capacity was being collected.
+        held = current;
+        return [];
+      },
     });
 
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) return;
     expect(outcome.venues.get("x86_64-linux")).toEqual({
-      host: "ci-burst",
-      leases: [promoted],
+      primaryLost: false,
       bursts: [],
     });
-    expect(lines.join("\n")).toContain("promoted ci-burst");
   });
 
   it("rechecks optional leases on an agent-held primary after cold peers finish", async () => {
@@ -282,8 +321,8 @@ describe("prepareVenues", () => {
       verifyHeld: async () => true,
     };
     const outcome = await prepareVenues({
-      claimed: { ok: true, lanes: {}, leases: [] },
-      existingLanes: { "x86_64-linux": "agent-held" },
+      lanes: { "x86_64-linux": "agent-held" },
+      heldPrimary: () => null,
       platforms: ["x86_64-linux"],
       bursts: [{ platform: "x86_64-linux", label: "e2e", limit: 2 }],
       pools: {
@@ -304,8 +343,7 @@ describe("prepareVenues", () => {
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) return;
     expect(outcome.venues.get("x86_64-linux")).toEqual({
-      host: "agent-held",
-      leases: [healthy],
+      primaryLost: false,
       bursts: [healthy],
     });
   });
@@ -321,15 +359,12 @@ describe("prepareVenues", () => {
     const darwin = primary("darwin-primary");
     const extra = primary("linux-extra");
     const outcome = await prepareVenues({
-      claimed: {
-        ok: true,
-        lanes: {
-          "aarch64-darwin": darwin.host,
-          "x86_64-linux": linux.host,
-        },
-        leases: [darwin, linux],
+      lanes: {
+        "aarch64-darwin": darwin.host,
+        "x86_64-linux": linux.host,
       },
-      existingLanes: {},
+      heldPrimary: (platform) =>
+        platform === "aarch64-darwin" ? darwin : linux,
       platforms: ["aarch64-darwin", "x86_64-linux"],
       bursts: [
         { platform: "aarch64-darwin", label: "e2e", limit: 1 },

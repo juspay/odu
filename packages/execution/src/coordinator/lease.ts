@@ -140,9 +140,9 @@ export interface LeaseHandle {
 }
 
 export interface LeaseHandoff {
-  /** The first surviving lane after the final ownership check. */
-  primary: LeaseHandle;
-  /** Remaining lanes, in their original stable order. */
+  /** The primary did not confirm the lock is still this run's. */
+  primaryLost: boolean;
+  /** The extras that confirmed, in their original stable order. */
   extras: LeaseHandle[];
 }
 
@@ -166,32 +166,37 @@ export function leaseProbeIsOurs(
 /**
  * Recheck a group of held slots together at an ownership handoff. A primary
  * acquired before its peers can disappear while a legitimately cold peer is
- * still provisioning. The first survivor becomes primary; failed handles are
- * released and omitted from the returned capacity.
+ * still provisioning, and an extra can die while the batch waits for another.
+ *
+ * The primary is JUDGED, never released or replaced here: it is the caller's,
+ * the machine its primary lane may already be running on, and losing it is the
+ * caller's to act on (the run retires it like any lost machine). `null` is a
+ * platform with no primary of the run's to judge — agent-held, or being
+ * claimed again. Extras that do not confirm are released and omitted from the
+ * returned capacity.
  */
 export async function settleLeaseHandoff(
-  primary: LeaseHandle,
+  primary: LeaseHandle | null,
   extras: readonly LeaseHandle[],
-): Promise<LeaseHandoff | null> {
-  const candidates = [primary, ...extras];
-  const alive = await Promise.all(
-    candidates.map(async (lease) => {
-      if (lease.verifyHeld === undefined) return true;
-      try {
-        return await lease.verifyHeld();
-      } catch {
-        return false;
-      }
-    }),
-  );
+): Promise<LeaseHandoff> {
+  const confirms = async (lease: LeaseHandle): Promise<boolean> => {
+    if (lease.verifyHeld === undefined) return true;
+    try {
+      return await lease.verifyHeld();
+    } catch {
+      return false;
+    }
+  };
+  const [primaryHeld, extrasHeld] = await Promise.all([
+    primary === null ? true : confirms(primary),
+    Promise.all(extras.map(confirms)),
+  ]);
   const held: LeaseHandle[] = [];
-  for (const [index, lease] of candidates.entries()) {
-    if (alive[index]) held.push(lease);
+  for (const [index, lease] of extras.entries()) {
+    if (extrasHeld[index]) held.push(lease);
     else lease.release();
   }
-  const nextPrimary = held[0];
-  if (nextPrimary === undefined) return null;
-  return { primary: nextPrimary, extras: held.slice(1) };
+  return { primaryLost: !primaryHeld, extras: held };
 }
 
 /** Outcome of one non-blocking claim attempt against a *remote* host.

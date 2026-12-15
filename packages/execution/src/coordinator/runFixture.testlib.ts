@@ -50,17 +50,19 @@ export interface Fixture {
 }
 
 /**
- * A throwaway checkout of `justfile`, whose pool for this platform is `hosts`.
+ * A throwaway checkout of `justfile`, whose pool for this platform is `hosts`
+ * — or, for a run over several platforms, whose pools are `pools`.
  *
- * The pool names REMOTE hosts so the platform enters the venue claim at all
- * (a localhost lane is out of scope for moving work). Nothing ever dials them:
+ * The pools name REMOTE hosts so a platform enters the venue claim at all (a
+ * localhost lane is out of scope for moving work). Nothing ever dials them:
  * the claim and the lanes are injected. The process moves into the checkout
  * and takes `env` until `restore`.
  */
 export function checkoutFixture(opts: {
   prefix: string;
   justfile: string;
-  hosts: string | string[];
+  hosts?: string | string[];
+  pools?: Record<string, string | string[]>;
   env?: Record<string, string>;
 }): Fixture {
   const dir = mkdtempSync(join(tmpdir(), opts.prefix));
@@ -69,7 +71,10 @@ export function checkoutFixture(opts: {
     if (r.status !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
   };
   writeFileSync(join(dir, "justfile"), opts.justfile);
-  writeFileSync(join(dir, "hosts.json"), JSON.stringify({ [PLATFORM]: opts.hosts }));
+  writeFileSync(
+    join(dir, "hosts.json"),
+    JSON.stringify(opts.pools ?? { [PLATFORM]: opts.hosts }),
+  );
   // The run writes under `.ci/`; ignoring it keeps the tree clean, which a
   // remote-pool run in live-tree mode requires.
   writeFileSync(join(dir, ".gitignore"), ".ci/\n");
@@ -116,13 +121,13 @@ export function sha7Of(dir: string): string {
 }
 
 /** Where a node's checkout log lives. */
-export const logPath = (dir: string, node: string): string =>
-  join(dir, ".ci", sha7Of(dir), PLATFORM, `${node}.log`);
+export const logPath = (dir: string, node: string, platform = PLATFORM): string =>
+  join(dir, ".ci", sha7Of(dir), platform, `${node}.log`);
 
 /** A log the run has not written YET reads as empty rather than throwing,
  *  which is what makes it safe to poll inside a `waitFor`. */
-export const logOf = (dir: string, node: string): string => {
-  const path = logPath(dir, node);
+export const logOf = (dir: string, node: string, platform = PLATFORM): string => {
+  const path = logPath(dir, node, platform);
   return existsSync(path) ? readFileSync(path, "utf-8") : "";
 };
 
@@ -158,11 +163,19 @@ export interface FakeLease extends LeaseHandle {
   die: () => void;
 }
 
-export function fakeLease(host: string, slot = 0): FakeLease {
+export function fakeLease(
+  host: string,
+  opts: {
+    slot?: number;
+    /** The machine's answer to "is the lock still ours". Absent: the lease
+     *  has no such question, like every fake before the handoff asked it. */
+    verifyHeld?: (lease: FakeLease) => Promise<boolean>;
+  } = {},
+): FakeLease {
   const { promise: lost, resolve: fire } = Promise.withResolvers<void>();
   const lease: FakeLease = {
     host,
-    slot,
+    slot: opts.slot ?? 0,
     lost,
     released: false,
     release: () => {
@@ -170,7 +183,9 @@ export function fakeLease(host: string, slot = 0): FakeLease {
     },
     die: () => fire(),
   };
-  return lease;
+  const verify = opts.verifyHeld;
+  if (verify === undefined) return lease;
+  return Object.assign(lease, { verifyHeld: () => verify(lease) });
 }
 
 /** Poll the checkout socket until the coordinator answers. */
@@ -187,8 +202,12 @@ export async function dialUntilServing(
   }
 }
 
-/** Follow the fan-in `nodes` cell the way every out-of-process reader does. */
-export async function watchNodes(socketPath: string): Promise<{
+/** Follow the fan-in `nodes` cell the way every out-of-process reader does,
+ *  reading nodes on `platform`. */
+export async function watchNodes(
+  socketPath: string,
+  platform = PLATFORM,
+): Promise<{
   statusOf: (namepath: string) => NodeStatus | undefined;
   /** The run's node order, as namepaths on this platform. */
   namepaths: () => string[];
@@ -208,9 +227,11 @@ export async function watchNodes(socketPath: string): Promise<{
     }
   })();
   return {
-    statusOf: (namepath) => latest?.nodes[`${namepath}@${PLATFORM}`]?.status,
+    statusOf: (namepath) => latest?.nodes[`${namepath}@${platform}`]?.status,
     namepaths: () =>
-      (latest?.order ?? []).map((id) => id.slice(0, id.lastIndexOf("@"))),
+      (latest?.order ?? [])
+        .filter((id) => id.endsWith(`@${platform}`))
+        .map((id) => id.slice(0, id.lastIndexOf("@"))),
     close: () => dialed.close().catch(() => {}),
   };
 }
