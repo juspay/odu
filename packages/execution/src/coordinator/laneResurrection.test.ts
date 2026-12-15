@@ -30,6 +30,7 @@ const move = (statuses: Record<string, NodeStatus>) => {
     ids: planned.tasks.map((t) => t.id),
     needs: Object.fromEntries(planned.tasks.map((t) => [t.id, [...t.needs]])),
     prepared: [...planned.prepared].sort(),
+    dropped: [...planned.dropped],
   };
 };
 
@@ -74,6 +75,9 @@ describe("planLaneMove", () => {
     });
     expect(planned.ids).toEqual(["docs"]);
     expect(planned.prepared).toEqual([]);
+    // Left unfinished and owed by nobody: the caller marks them, or a run
+    // whose machine was lost never settles.
+    expect(planned.dropped).toEqual(["test", "lint"]);
   });
 
   it("owes nothing when everything finished", () => {

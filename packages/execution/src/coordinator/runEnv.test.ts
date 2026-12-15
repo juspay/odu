@@ -267,6 +267,42 @@ describe("prepareVenues", () => {
     expect(lines).toEqual([]);
   });
 
+  it("still collects for a platform whose primary was lost before collection began", async () => {
+    // The lost primary took its host with it; the first machine collected
+    // is the one that will take its place.
+    const collected = {
+      host: "ci-burst",
+      release: () => {},
+      verifyHeld: async () => true,
+    };
+    let asked = 0;
+    const outcome = await prepareVenues({
+      lanes: {},
+      heldPrimary: () => null,
+      platforms: ["x86_64-linux"],
+      bursts: [{ platform: "x86_64-linux", label: "e2e", limit: 1 }],
+      pools: { hosts: { "x86_64-linux": [collected.host] }, source: null },
+      identity: { holder: "me@box", run: "abc1234#1" },
+      onLine: () => {},
+      resolveDrvPath: (): never => {
+        throw new Error("injected burst acquisition must be used");
+      },
+      leaseBurst: async (opts) => {
+        asked += 1;
+        expect(opts.occupiedHosts).toBeUndefined();
+        return [collected];
+      },
+    });
+
+    expect(asked).toBe(1);
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.venues.get("x86_64-linux")).toEqual({
+      primaryLost: false,
+      bursts: [collected],
+    });
+  });
+
   it("judges the primary the run holds at the handoff, not the one it gave back", async () => {
     const given = {
       host: "ci-old",

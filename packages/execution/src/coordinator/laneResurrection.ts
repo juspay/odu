@@ -35,6 +35,10 @@ export interface LaneMove {
   /** The ids among `tasks` that already finished and run again only as
    *  preparation. Empty when the owed work builds on nothing finished. */
   prepared: ReadonlySet<string>;
+  /** Tasks left `pending` or `running` that are NOT owed — a prerequisite of
+   *  theirs finished badly — in the platform's order. Nothing will ever run
+   *  them, so the caller must mark them, or the run never settles. */
+  dropped: string[];
 }
 
 /** The private node a task prepared again on a moved lane runs as: named
@@ -55,6 +59,9 @@ export function preparationNamepath(taskId: string): string {
  *
  * PREPARED: every `ok` task an owed task needs, transitively.
  *
+ * DROPPED: what was left unfinished and is not owed — said, rather than left
+ * for each caller to work out again from something else.
+ *
  * `statusOf` is the caller's reading of each task's node — the caller knows
  * which node a task is judged by. A task it has no status for is not owed.
  * Only truthful once every held verdict has been published: a node that
@@ -68,7 +75,8 @@ export function planLaneMove(
     const status = statusOf(task.id);
     return status !== undefined && NON_TERMINAL_STATUSES.has(status);
   };
-  const owed = new Set(tasks.filter(unfinished).map((task) => task.id));
+  const left = tasks.filter(unfinished).map((task) => task.id);
+  const owed = new Set(left);
   const byId = new Map(tasks.map((task) => [task.id, task] as const));
   for (;;) {
     const blocked = [...owed].filter((id) =>
@@ -89,6 +97,7 @@ export function planLaneMove(
   return {
     tasks: tasks.filter((task) => owed.has(task.id) || prepared.has(task.id)),
     prepared,
+    dropped: left.filter((id) => !owed.has(id)),
   };
 }
 

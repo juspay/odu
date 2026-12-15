@@ -30,7 +30,6 @@ import {
 } from "./lease";
 import { removePlatformLease, upsertPlatformLease } from "./leaseRecord";
 import type { ResolveRunnerDrv } from "./runnerFlake";
-import { shortHost } from "./hosts";
 
 /** What one claim produced. `orchestrate` invokes this once per platform so a
  * ready lane can run while sibling platforms keep claiming. */
@@ -89,7 +88,8 @@ export async function claimPlatformsIndependently(
 }
 
 export interface PrepareVenuesOpts {
-  /** Where each platform's primary runs: a claimed host or an agent-held one. */
+  /** Where each platform's primary runs: a claimed host or an agent-held one.
+   *  A platform whose primary was lost before collection has none. */
   lanes: Readonly<Record<string, string>>;
   /** The primary lease the run holds for `platform` right now, or null — none
    *  to judge (agent-held, or being claimed again). Asked at the start and
@@ -287,10 +287,11 @@ export async function prepareVenues(
   const attempts = await Promise.allSettled(
     opts.platforms.map(async (platform) => {
       const request = requests.get(platform);
+      if (request === undefined) return { platform, extras: [] };
+      // A platform whose primary was lost before collection began has no
+      // host here, and still collects: the first machine it gets will take
+      // the primary's place.
       const primaryHost = lanes[platform];
-      if (request === undefined || primaryHost === undefined) {
-        return { platform, extras: [] };
-      }
       const primary = opts.heldPrimary(platform);
       const extras = await burst({
         platform,
@@ -300,7 +301,9 @@ export async function prepareVenues(
         ...(primary === null
           ? {}
           : { exclude: new Set([hostSlotKey(primary.host, primary.slot ?? 0)]) }),
-        occupiedHosts: new Set([primaryHost]),
+        ...(primaryHost === undefined
+          ? {}
+          : { occupiedHosts: new Set([primaryHost]) }),
         onLine: (line) => opts.onLine(line, platform),
         resolveDrvPath: opts.resolveDrvPath,
       });

@@ -236,6 +236,32 @@ export async function watchNodes(
   };
 }
 
+/** Follow one node's log on the fan-in the way `odu ci logs -f` does, and say
+ *  whether its terminal `end` frame has arrived — the promise to a reader that
+ *  nothing more is coming. `id` is the full `<namepath>@<platform>`. */
+export async function watchLogEnd(
+  socketPath: string,
+  id: string,
+): Promise<{ ended: () => boolean; close: () => Promise<void> }> {
+  const dialed = await dialUntilServing(socketPath);
+  let ended = false;
+  void (async () => {
+    try {
+      for await (const frame of subscribe(
+        dialed.client.surface.nodeLog.get({ id }),
+      )) {
+        if (frame.kind === "end") {
+          ended = true;
+          break;
+        }
+      }
+    } catch {
+      // The socket closes when the run exits; that is not a terminal.
+    }
+  })();
+  return { ended: () => ended, close: () => dialed.close().catch(() => {}) };
+}
+
 /** Wait for a condition, and fail with the RUN's own error if the run ends
  *  first. A coordinator that refused at startup (a misbuilt binary, an
  *  unparseable justfile) would otherwise surface as an anonymous poll timeout

@@ -1677,9 +1677,10 @@ async function orchestrate(
    *  platform's work can move, it moves — the flock is already free on the
    *  box, so the run does not need to end, it needs another box. A lease the
    *  run has already given back is news about a machine nobody is using, and
-   *  is dropped. Where the work cannot move (a localhost or agent-held
-   *  platform, a sharded one still collecting its machines), the run still
-   *  fails closed, which is what this watch has always done.
+   *  is dropped. What still reaches the other arm, where the work cannot move,
+   *  is an extra machine of a platform whose primary is held with `odu ci
+   *  lease` (the run did not claim that platform): there the run still fails
+   *  closed, which is what this watch has always done.
    *
    *  The platform is a PARAMETER: every caller registers a lease inside a loop
    *  that already names the platform it belongs to, so asking the roster to
@@ -2613,17 +2614,62 @@ async function orchestrate(
   /** The shards an extra lane has been started for, by public root node: the
    *  lane loop starts none twice, whatever a move did while it waited. */
   const shardStarted = new Set<string>();
+  /** Whether the startup claims have all returned — what the roster says of a
+   *  platform with no machine: `claiming` before, absent after. */
+  let startupClaimsReturned = false;
   /** Retire one machine: close every lane under its lease (`close()` never
    *  calls `onDead`), forget their routes, give the lease back, and forget the
    *  lanes in every registry this run keeps one in — a corpse left in any of
    *  them is a rerun dispatched to a closed session, a truncation notice
    *  stamped on a node about to run again, or a `close()` on the teardown sweep
-   *  for an object nothing else references. */
+   *  for an object nothing else references.
+   *
+   *  A retired PRIMARY takes its host with it. `lanesByPlatform` is the one
+   *  home for where a platform's primary runs: the roster, the lane loop and
+   *  the startup handoff all read it, so a host left there after its machine
+   *  was given back would be read as "a primary not started yet" — and a lane
+   *  started on a machine the run no longer holds. The replacement writes it
+   *  back when it lands (`restartOn`).
+   *
+   *  And what the machine FINISHED is sealed here: none of its lanes will ever
+   *  write again, so a finished node whose log's end was still on the wire
+   *  gets the run's last word now — said as a truncation, because it is one —
+   *  rather than a log a reader waits on until the run ends. Unfinished nodes
+   *  are not this function's: they are owed (reopened on the replacement) or
+   *  marked by the caller. Called after the machine's held verdicts were
+   *  published, so "finished" is what the statuses say. */
   const retireMachine = (platform: string, lease: LeaseHandle): void => {
+    const machine = executions.machine(platform, lease);
+    const routed = new Set(
+      (machine?.lanes ?? []).flatMap((lane) => [...lane.routes.keys()]),
+    );
+    const wasPrimary = machine?.primary === true;
     for (const handle of executions.retireMachine(platform, lease)) {
       createdLanes.delete(handle);
       if (primaryLanes.get(platform) === handle) primaryLanes.delete(platform);
     }
+    const state = store.get();
+    for (const id of routed) {
+      const { namepath } = splitFanId(id);
+      // The run still narrates into the platform's own `_ci-setup`.
+      if (namepath === SETUP) continue;
+      const status = state.nodes[id]?.status;
+      if (status === undefined || NON_TERMINAL_STATUSES.has(status)) continue;
+      // A shard lane's `_ci-setup` ends only by the coordinator's word, and a
+      // skipped node never owed output; neither lost any.
+      if (
+        !logs.isEnded(id) &&
+        status !== "skipped" &&
+        !namepath.endsWith(`::${SETUP}`)
+      ) {
+        stampTruncated(id, `machine ${shortHost(lease.host)} was lost`);
+      }
+      sealNodeLogs(id);
+    }
+    if (!wasPrimary) return;
+    bump(primaryRetirements, platform, 1);
+    delete lanesByPlatform[platform];
+    publishRoster(!startupClaimsReturned);
   };
   const buildLane = deps.startLane ?? startLane;
   /** The venue claim, resolved once: the startup claim and every re-claim for
@@ -2643,18 +2689,27 @@ async function orchestrate(
       .map((root) => root.id)
       .join("+");
 
-  /** How many machines a platform has had REPLACED — the budget spent, one
-   *  step per move, primary or extra alike. Also the startup claim's epoch:
-   *  a platform whose number moved while its first claim was still settling
-   *  has already been given another machine (see `venueSuperseded`).
+  /** How many times a platform's PRIMARY has been retired: the startup
+   *  claim's epoch. A platform whose number moved while its first claim was
+   *  still settling has already given that venue back (see
+   *  `venueSuperseded`). Not the budget, which counts machines replaced. */
+  const primaryRetirements = new Map<string, number>();
+  /** The budget, in machines REPLACED per platform — counted when a
+   *  replacement is in hand, primary or extra alike, so an ask that finds
+   *  nothing spends nothing — and the asks still out, which hold their unit
+   *  until they answer, so two asks at once never replace past the limit.
    *
-   *  It is no longer the latch against one loss being acted on twice. A
-   *  machine's lease and the lanes under it die together, so one loss is
-   *  usually several signs; the first retires the machine and gives its lease
-   *  back, and the roster no longer knowing the lease is what drops every later
-   *  sign — a latch that cannot drift from what the run actually holds. */
-  const laneEpisode = new Map<string, number>();
-  const episodeOf = (platform: string): number => laneEpisode.get(platform) ?? 0;
+   *  Neither is a latch against one loss being acted on twice. A machine's
+   *  lease and the lanes under it die together, so one loss is usually several
+   *  signs; the first retires the machine and gives its lease back, and the
+   *  roster no longer knowing the lease is what drops every later sign. */
+  const machinesReplaced = new Map<string, number>();
+  const asksOut = new Map<string, number>();
+  const countOf = (counts: Map<string, number>, platform: string): number =>
+    counts.get(platform) ?? 0;
+  const bump = (counts: Map<string, number>, platform: string, by: number): void => {
+    counts.set(platform, countOf(counts, platform) + by);
+  };
   /** The retry budget, read ONCE per run: an operator editing
    *  `ODU_MAX_LANE_RESURRECTIONS` mid-run must not have one loss judged
    *  against a different budget than the next, or narrated with a different
@@ -2724,47 +2779,60 @@ async function orchestrate(
      *  preparation nodes, and each owed extra lane's own nodes. */
     owed: string[];
     /** Nodes of the machine still `pending`/`running` that no lane owes — a
-     *  prerequisite of theirs finished badly — so a move leaves them behind. */
+     *  prerequisite of theirs finished badly, so nothing will ever run them —
+     *  plus the platform's `_ci-setup` when the primary was lost owing
+     *  nothing and its setup had not finished. They are marked at once. */
     stranded: string[];
   }
 
-  /** What the primary lane owes, by `planLaneMove` over its whole task list,
+  /** What a retired machine owed — THE one builder, for a machine lost while
+   *  its lanes ran (`machineLost`) and for a primary lost while its platform
+   *  collected its extras (`restartAfterCollection`), from one snapshot taken
+   *  after its held verdicts were published.
+   *
+   *  The primary lane owes what `planLaneMove` says over its whole task list,
    *  each task judged by the node it runs as — a sharded root by its
-   *  `root[1-of-N]`, never by the aggregate — with every node a rebuilt lane
-   *  runs again. Null when it owes nothing. */
-  const primaryDebtOf = (
-    platform: string,
-    state: PipelineState,
-  ): { move: LaneMove; owed: string[] } | null => {
-    const move = planLaneMove(
-      primaryTasksFor(platform),
-      (taskId) => state.nodes[primaryPublicId(platform, taskId)]?.status,
-    );
-    if (move.tasks.length === move.prepared.size) return null;
-    return {
-      move,
-      owed: move.tasks.map((task) =>
-        move.prepared.has(task.id)
-          ? fanId(preparationNamepath(task.id), platform)
-          : primaryPublicId(platform, task.id),
-      ),
-    };
-  };
-
-  /** Read what `machine` owed: the primary lane's debt when the primary ran
-   *  here, and every shard planned on this machine whose root node is still
-   *  `pending` or `running` — whole, whether its lane had started or not. */
+   *  `root[1-of-N]`, never by the aggregate — and what that rule drops is
+   *  stranded, roots never handed to the lane included. An extra owes every
+   *  shard planned on this machine whose root node is still `pending` or
+   *  `running` — whole, whether its lane had started or not. `routed` is every
+   *  node the machine's lanes ran; an unfinished one owed by nobody is
+   *  stranded too. */
   const debtOf = (
     platform: string,
     machine: Machine,
+    routed: ReadonlySet<string>,
     state: PipelineState,
   ): MachineDebt => {
     const unfinished = (id: string): boolean => {
       const status = state.nodes[id]?.status;
       return status !== undefined && NON_TERMINAL_STATUSES.has(status);
     };
-    const primary = machine.primary ? primaryDebtOf(platform, state) : null;
-    const owed = new Set(primary?.owed ?? []);
+    const setupId = fanId(SETUP, platform);
+    const owed = new Set<string>();
+    const stranded = new Set<string>();
+    let primary: LaneMove | null = null;
+    if (machine.primary) {
+      const move = planLaneMove(
+        primaryTasksFor(platform),
+        (taskId) => state.nodes[primaryPublicId(platform, taskId)]?.status,
+      );
+      for (const taskId of move.dropped) {
+        stranded.add(primaryPublicId(platform, taskId));
+      }
+      if (move.tasks.length > move.prepared.size) {
+        primary = move;
+        for (const task of move.tasks) {
+          owed.add(
+            move.prepared.has(task.id)
+              ? fanId(preparationNamepath(task.id), platform)
+              : primaryPublicId(platform, task.id),
+          );
+        }
+      } else if (unfinished(setupId)) {
+        stranded.add(setupId);
+      }
+    }
     const extras: ExtraLane[] = [];
     for (const plan of plansFor(platform)) {
       for (let index = 1; index < plan.total; index += 1) {
@@ -2775,11 +2843,10 @@ async function orchestrate(
         for (const id of projection.nodeIds) owed.add(id);
       }
     }
-    const setupId = fanId(SETUP, platform);
-    const stranded = [
-      ...new Set(machine.lanes.flatMap((lane) => [...lane.routes.keys()])),
-    ].filter((id) => id !== setupId && unfinished(id) && !owed.has(id));
-    return { primary: primary?.move ?? null, extras, owed: [...owed], stranded };
+    for (const id of routed) {
+      if (id !== setupId && unfinished(id) && !owed.has(id)) stranded.add(id);
+    }
+    return { primary, extras, owed: [...owed], stranded: [...stranded] };
   };
 
   /** Give each task a moved lane prepares again its private node: reopened
@@ -2885,7 +2952,9 @@ async function orchestrate(
   /** End a platform the way a dead lane always has: every unfinished node
    *  `errored`/`skipped` with `detail`, every lane closed, every lease given
    *  back. Deferred while a claim for it is still in flight (see
-   *  `claimInFlight`). */
+   *  `claimInFlight`). Only for a lane whose work cannot move (`machineLost`'s
+   *  `cannotMove`); a lost machine whose work can move never ends its
+   *  platform — only what it owed is marked, when nothing takes it. */
   const stopPlatform = (platform: string, detail: string): void => {
     const strategy = laneDeath(detail);
     executions.cancel(platform);
@@ -2894,31 +2963,80 @@ async function orchestrate(
     checkSettled();
   };
 
-  /** No machine takes this work. When the platform holds no other machine the
-   *  platform is done (`stopPlatform`); otherwise only `ids` are marked, and
-   *  the lanes on the other machines keep running. The run is never shut down
-   *  for it. */
-  const giveUp = (
-    platform: string,
-    ids: readonly string[],
-    detail: string,
-  ): void => {
-    if (executions.heldLeases(platform).length === 0) {
-      stopPlatform(platform, detail);
-      return;
-    }
-    markLost(platform, ids, detail);
-    checkSettled();
-  };
+  /** May one more lost machine on this platform be replaced? The asks still
+   *  out hold their unit until they answer, so two asks at once never replace
+   *  past the limit, and an ask that finds nothing gives its unit back. */
+  const budgetLeft = (platform: string): boolean =>
+    countOf(machinesReplaced, platform) + countOf(asksOut, platform) <
+    maxResurrections;
 
   /** Why the run stopped moving a lost machine's work, in the line itself: the
    *  third identical loss reads like the first otherwise, and an operator
    *  looking at a red node should not have to count moves to learn odu had
-   *  already made them. */
-  const budgetSpent = (platform: string, head: string): string =>
-    shardRootsFor(platform).length === 0
-      ? `${head} (gave up after ${maxResurrections} lane resurrections)`
-      : `${head} — not moved: ${maxResurrections} of ${maxResurrections} machine moves already made for ${platform} (ODU_MAX_LANE_RESURRECTIONS)`;
+   *  already made them. True when printed: it counts machines actually
+   *  replaced, and says when asks still out hold the rest of the limit. An
+   *  unsharded platform holds one machine at a time, so nothing but its own
+   *  replacements spends its limit, and it keeps the wording it has always
+   *  printed. */
+  const budgetSpent = (platform: string, head: string): string => {
+    const replaced = countOf(machinesReplaced, platform);
+    if (shardRootsFor(platform).length === 0) {
+      return `${head} (gave up after ${replaced} lane resurrections)`;
+    }
+    const asking = countOf(asksOut, platform);
+    return (
+      `${head} — not moved: ${replaced} of the ${maxResurrections} machine` +
+      ` replacements allowed for ${platform} already made` +
+      (asking > 0 ? `, and ${asking} more being asked for` : "") +
+      " (ODU_MAX_LANE_RESURRECTIONS)"
+    );
+  };
+
+  /** What a retired machine's loss comes to, decided from its debt and
+   *  nothing else — never from how many leases the platform happens to hold
+   *  at the instant, which an ask still out can make zero while the platform
+   *  is anything but done.
+   *
+   *  What nothing owes is marked at once. Nothing owed: the machine is
+   *  retired, and that is all. Otherwise, within the budget, the work moves —
+   *  onto `next` when a machine is already in hand (the first one collected
+   *  for a primary lost while collecting), else to one asked for or claimed
+   *  (`moveMachine`); beyond it, the owed work is marked with the line that
+   *  says why. Lanes on the platform's other machines keep running either
+   *  way, and the run is never shut down for it. Called with the settle
+   *  window held; the caller re-judges settle once it closes. */
+  const moveWork = (
+    platform: string,
+    lost: Machine,
+    debt: MachineDebt,
+    reason: string,
+    /** The one snapshot `debt` was read from. */
+    state: PipelineState,
+    next: LeaseHandle | undefined,
+  ): void => {
+    const head = lossHead(platform, lost.lease.host, reason);
+    if (debt.stranded.length > 0) markLost(platform, debt.stranded, head);
+    if (debt.primary === null && debt.extras.length === 0) {
+      next?.release();
+      return;
+    }
+    const lostIds = [
+      ...debt.owed,
+      ...(lost.primary ? [fanId(SETUP, platform)] : []),
+    ];
+    if (!budgetLeft(platform)) {
+      next?.release();
+      const detail = budgetSpent(platform, head);
+      setupLine(`[odu] ${detail}`, platform);
+      markLost(platform, lostIds, detail);
+      return;
+    }
+    if (next !== undefined) {
+      restartOn(platform, next, next.host, lost, debt, reason);
+      return;
+    }
+    moveMachine(platform, lost, debt, reason, state, lostIds);
+  };
 
   /** The primary of a platform still collecting its extra machines is lost —
    *  its lease, its lane's `onDead`, or no confirmation at the handoff. That
@@ -2950,8 +3068,8 @@ async function orchestrate(
    *  machine collected (`next`) takes the primary's place, and the primary
    *  lane is rebuilt there now by `planLaneMove`'s rule, roots included; with
    *  none collected the platform is claimed again in the background. Either
-   *  way it is one move of the platform's budget; with the budget spent the
-   *  platform ends. Called with the settle window still held. */
+   *  way it is one move of the platform's budget; with the budget spent its
+   *  work is marked (`moveWork`). Called with the settle window still held. */
   const restartAfterCollection = (
     platform: string,
     next: LeaseHandle | undefined,
@@ -2959,31 +3077,12 @@ async function orchestrate(
     const retired = primaryLostWhileCollecting.get(platform);
     if (retired === undefined) return;
     primaryLostWhileCollecting.delete(platform);
+    // Its lanes are already gone; the primary's whole task list says what it
+    // owed, now that the shard totals it is judged by are fixed.
     const lost: Machine = { lease: retired.lease, primary: true, lanes: [] };
-    const head = lossHead(platform, retired.lease.host, retired.reason);
     const state = store.get();
-    const owedByPrimary = primaryDebtOf(platform, state);
-    const debt: MachineDebt = {
-      primary: owedByPrimary?.move ?? null,
-      extras: [],
-      owed: owedByPrimary?.owed ?? [],
-      stranded: [],
-    };
-    const lostIds = [...debt.owed, fanId(SETUP, platform)];
-    const spent = episodeOf(platform);
-    if (debt.primary === null || spent >= maxResurrections) {
-      next?.release();
-      const detail = debt.primary === null ? head : budgetSpent(platform, head);
-      if (debt.primary !== null) setupLine(`[odu] ${detail}`, platform);
-      giveUp(platform, lostIds, detail);
-      return;
-    }
-    if (next === undefined) {
-      moveMachine(platform, lost, debt, retired.reason, state, spent + 1, lostIds);
-      return;
-    }
-    laneEpisode.set(platform, spent + 1);
-    restartOn(platform, next, next.host, lost, debt, retired.reason, spent + 1);
+    const debt = debtOf(platform, lost, new Set(), state);
+    moveWork(platform, lost, debt, retired.reason, state, next);
   };
 
   /**
@@ -2997,10 +3096,10 @@ async function orchestrate(
    * dead there ends its platform or its own shard, as it always has.
    *
    * Otherwise the machine is retired whole — every lane under it closed, its
-   * lease given back — and what its lanes owed (`debtOf`) moves to ONE other
-   * machine (`moveMachine`), within the platform's budget. The flock the run
-   * lost is already free on that box, so there is nothing to fail closed
-   * about; what the work needs is another box.
+   * lease given back, the logs of what it finished ended — and what its lanes
+   * owed (`debtOf`) moves to ONE other machine (`moveWork`), within the
+   * platform's budget. The flock the run lost is already free on that box, so
+   * there is nothing to fail closed about; what the work needs is another box.
    */
   const machineLost = (
     platform: string,
@@ -3021,9 +3120,6 @@ async function orchestrate(
       cannotMove();
       return;
     }
-    /** What follows once the claim window is closed again — a give-up
-     *  re-judges settle, which an open window would suppress. */
-    let then: () => void = () => {};
     // The claim window opens BEFORE the gate is drained, not after: publishing
     // held verdicts can make every node on a single-platform run terminal for
     // an instant, and a `wait_for_settle` looking in that instant would call a
@@ -3040,32 +3136,15 @@ async function orchestrate(
       // ONE snapshot, threaded as a value: what was owed and which nodes were
       // cut off mid-recipe are two halves of one decision.
       const state = store.get();
-      const debt = debtOf(platform, machine, state);
+      const debt = debtOf(platform, machine, routed, state);
       retireMachine(platform, machine.lease);
-      const head = lossHead(platform, machine.lease.host, reason);
-      const lost = [
-        ...debt.owed,
-        ...debt.stranded,
-        ...(machine.primary ? [fanId(SETUP, platform)] : []),
-      ];
-      const spent = episodeOf(platform);
-      if (debt.primary === null && debt.extras.length === 0) {
-        // Nothing owed: the machine is retired, and that is all.
-        then = () => giveUp(platform, lost, head);
-      } else if (spent >= maxResurrections) {
-        const exhausted = budgetSpent(platform, head);
-        setupLine(`[odu] ${exhausted}`, platform);
-        then = () => giveUp(platform, lost, exhausted);
-      } else {
-        if (debt.stranded.length > 0) markLost(platform, debt.stranded, head);
-        moveMachine(platform, machine, debt, reason, state, spent + 1, lost);
-      }
+      moveWork(platform, machine, debt, reason, state, undefined);
     } finally {
       // ONE exit, whichever way the branch above goes: an unpaired
       // `beginClaim` suppresses every future settle and hangs the run.
       endClaim(platform);
     }
-    then();
+    checkSettled();
   };
 
   /**
@@ -3077,10 +3156,12 @@ async function orchestrate(
    * With no other live machine, the platform is claimed again (`claimOne`),
    * which waits in line unless `--no-wait`.
    *
-   * Called by `machineLost` with the settle window held, the gate drained and
+   * Called by `moveWork` with the settle window held, the gate drained and
    * the machine already retired. The order of what follows is load-bearing:
    *
-   *   1. Spend the budget FIRST, so the move is counted however it ends.
+   *   1. Hold a unit of the budget while the ask is out (`asksOut`), so no
+   *      other move can pass the limit meanwhile; the ask gives it back when
+   *      it answers, and only a machine in hand spends one (`restartOn`).
    *   2. Narrate into `_ci-setup`, the ONE log a platform's venue story is told
    *      in. Not into the owed nodes' own logs: a node's log is addressed by
    *      commit, and the successor lane opens its subscription with a
@@ -3097,16 +3178,22 @@ async function orchestrate(
     lost: Machine,
     debt: MachineDebt,
     reason: string,
-    /** The one snapshot `machineLost` decided from. */
+    /** The one snapshot the debt was read from. */
     state: PipelineState,
-    attempt: number,
     /** What is marked if no machine takes the work. */
     lostIds: readonly string[],
   ): void => {
-    laneEpisode.set(platform, attempt);
+    bump(asksOut, platform, 1);
     beginClaim(platform);
     const head = lossHead(platform, lost.lease.host, reason);
+    /** The ask has answered: its unit goes back, the window closes. */
+    const answered = (): void => {
+      bump(asksOut, platform, -1);
+      endClaim(platform);
+    };
     if (shardRootsFor(platform).length === 0) {
+      const attempt =
+        countOf(machinesReplaced, platform) + countOf(asksOut, platform);
       setupLine(
         `[odu] lane died: ${reason} — reclaiming a venue and retrying unfinished` +
           ` nodes (attempt ${attempt} of ${maxResurrections})`,
@@ -3151,7 +3238,6 @@ async function orchestrate(
         updateNode(fanId(SETUP, platform), REOPENED);
         startSetup(platform);
         // The roster says `claiming` again while it is true.
-        delete lanesByPlatform[platform];
         publishRoster(true);
       }
       void (async () => {
@@ -3165,28 +3251,28 @@ async function orchestrate(
           onLine: setupLine,
           resolveDrvPath: laneRunnerDrvPath,
         });
-        endClaim(platform);
+        answered();
         // `claiming` does not survive this claim on ANY exit below.
-        publishRoster(false);
+        publishRoster(!startupClaimsReturned);
         if (abandoned(outcome.ok ? outcome.leases : [])) return;
         const lease = outcome.ok ? outcome.leases[0] : undefined;
         const host = outcome.ok ? outcome.lanes[platform] : undefined;
         if (lease === undefined || host === undefined) {
-          // No second machine: and no budget is spent retrying the claim
-          // itself. `claimOne` has already waited in line for a free box, so
-          // a failure here is the pool answering that this platform has no
-          // venue; looping over that answer would turn a fast honest red into
-          // minutes of silence.
-          giveUp(
+          // No second machine, and the claim is not retried. `claimOne` has
+          // already waited in line for a free box, so a failure here is the
+          // pool answering that this platform has no venue; looping over that
+          // answer would turn a fast honest red into minutes of silence.
+          markLost(
             platform,
             lostIds,
             outcome.ok
               ? `${head}\n[odu] the claim answered no machine for ${platform}`
               : `${head}\n[odu] ${outcome.error.message}`,
           );
+          checkSettled();
           return;
         }
-        restartOn(platform, lease, host, lost, debt, reason, attempt);
+        restartOn(platform, lease, host, lost, debt, reason);
         checkSettled();
       })();
       return;
@@ -3208,23 +3294,25 @@ async function orchestrate(
         onLine: (line) => setupLine(line, platform),
         resolveDrvPath: laneRunnerDrvPath,
       }).catch((): LeaseHandle[] => []);
-      endClaim(platform);
+      answered();
       if (abandoned(found)) return;
       const [lease, ...surplus] = found;
       for (const extra of surplus) extra.release();
       if (lease === undefined) {
-        giveUp(platform, lostIds, `${head} — no free machine to move its work to`);
+        markLost(platform, lostIds, `${head} — no free machine to move its work to`);
+        checkSettled();
         return;
       }
-      restartOn(platform, lease, lease.host, lost, debt, reason, attempt);
+      restartOn(platform, lease, lease.host, lost, debt, reason);
       checkSettled();
     })();
   };
 
   /** Start what a lost machine owed on the machine that replaces it: adopt the
-   *  lease as startup does, reopen exactly the owed nodes, and start the
-   *  primary lane by `planLaneMove`'s rule and one extra lane per owed shard,
-   *  each with the index and total it had. */
+   *  lease as startup does, count it — the one place a unit of the budget is
+   *  spent, with the machine in hand — reopen exactly the owed nodes, and
+   *  start the primary lane by `planLaneMove`'s rule and one extra lane per
+   *  owed shard, each with the index and total it had. */
   const restartOn = (
     platform: string,
     lease: LeaseHandle,
@@ -3232,7 +3320,6 @@ async function orchestrate(
     lost: Machine,
     debt: MachineDebt,
     reason: string,
-    attempt: number,
   ): void => {
     if (!executions.addLease(platform, lease, lost.primary ? "primary" : "extra")) {
       lease.release();
@@ -3240,10 +3327,12 @@ async function orchestrate(
     }
     acquiredLeases.push(lease);
     watchLease(platform, lease);
+    bump(machinesReplaced, platform, 1);
     const sharded = shardRootsFor(platform).length > 0;
     const moved =
       `[odu] machine ${shortHost(lost.lease.host)} lost: ${reason} — its work` +
-      ` moved to ${shortHost(host)} (move ${attempt} of ${maxResurrections})`;
+      ` moved to ${shortHost(host)} (move ${countOf(machinesReplaced, platform)}` +
+      ` of ${maxResurrections})`;
     /** A genuine restart: what is in the node's attempt and log belongs to an
      *  invocation that no longer exists. Reset HERE, where the decision is
      *  made, rather than by the successor lane's opening `snapshot` frame — a
@@ -3264,7 +3353,7 @@ async function orchestrate(
         if (!move.prepared.has(task.id)) reopen(primaryPublicId(platform, task.id));
       }
       lanesByPlatform[platform] = host;
-      publishRoster(false);
+      publishRoster(!startupClaimsReturned);
       const setupId = fanId(SETUP, platform);
       if (store.get().nodes[setupId]?.status !== "running") {
         updateNode(setupId, REOPENED);
@@ -3589,19 +3678,18 @@ async function orchestrate(
   // Latched before the claim starts: a cancel arriving mid-claim may terminalize
   // every node, but the run is not over until the claim that holds the box is.
   for (const platform of platformsToClaim) beginClaim(platform);
-  /** The move count each startup claim began at, so its epilogue can tell its
-   *  own venue from one a move has since replaced. A superseded claim's host
-   *  and leases describe a box the run has already given back, and the
-   *  post-claim publication must reinstate neither.
-   *
-   *  `episodeOf(p) > 0` said this once, and only coincidentally: it is true of
-   *  "has this platform EVER been resurrected", which is a different question
-   *  that happens to agree while episodes start at 0. */
-  const claimEpisode = new Map(
-    platformsToClaim.map((platform) => [platform, episodeOf(platform)] as const),
+  /** How many times each platform's primary had been retired when its startup
+   *  claim began, so the claim's epilogue can tell its own venue from one the
+   *  run has since given back. A superseded claim's host describes a box the
+   *  run no longer holds, and the post-claim tidy-up must not touch the host
+   *  that replaced it. */
+  const claimEpoch = new Map(
+    platformsToClaim.map(
+      (platform) => [platform, countOf(primaryRetirements, platform)] as const,
+    ),
   );
   const venueSuperseded = (platform: string): boolean =>
-    episodeOf(platform) !== (claimEpisode.get(platform) ?? 0);
+    countOf(primaryRetirements, platform) !== (claimEpoch.get(platform) ?? 0);
   const claims = claimPlatformsIndependently(
     platformsToClaim,
     async (platform) => {
@@ -3661,6 +3749,7 @@ async function orchestrate(
   }
 
   const claimResults = await claims;
+  startupClaimsReturned = true;
   // The startup claims are no longer in flight — ONE close for the window
   // opened before them, here where the fact becomes true, on the failing path
   // as well as the succeeding one. Closing it a second time further down used
@@ -3739,18 +3828,12 @@ async function orchestrate(
       );
     }
     for (const [platform, venue] of outcome.venues) {
-      // A platform whose lane died while this window was open has already
-      // given its venue back and claimed (or is claiming) another; adopting
-      // capacity for it here would put handles in the roster nobody plans for.
-      if (venueSuperseded(platform)) {
-        for (const lease of venue.bursts) lease.release();
-        continue;
-      }
       let bursts = venue.bursts;
       if (primaryLostWhileCollecting.has(platform)) {
-        // With the budget spent the platform ends, and what was collected for
-        // it goes back; otherwise the first machine takes the primary's place.
-        if (episodeOf(platform) >= maxResurrections) {
+        // With the budget spent the primary's work is marked, and what was
+        // collected for the platform goes back; otherwise the first machine
+        // takes the primary's place.
+        if (!budgetLeft(platform)) {
           for (const lease of bursts) lease.release();
           bursts = [];
         }
@@ -3929,15 +4012,18 @@ async function orchestrate(
   // terminalize above is the whole of the run's state and the completion path
   // below writes its record and prints its verdict.
   for (const platform of outcome.ok ? survivors : []) {
-    // Total in practice — a successful claim filled every platform it covered,
-    // agent-held lanes arrived with a host, and lanes cancelled mid-claim were
-    // dropped from the map above. `continue` is the honest answer if it isn't.
+    // `lanesByPlatform` says where the primary runs, and a primary retired
+    // meanwhile took its host with it (`retireMachine`): its move starts the
+    // replacement lane with its roots already handed. So no host means no
+    // primary machine — never "a primary not started yet" — and the shards on
+    // the platform's extra machines below still start.
     const host = lanesByPlatform[platform];
-    if (host === undefined) continue;
     const baseTasks = tasksByPlatform.get(platform) ?? [];
     const plans = plansFor(platform);
     const lane = primaryLanes.get(platform);
-    if (lane === undefined) {
+    if (host === undefined) {
+      // No primary machine: nothing to start or extend on one.
+    } else if (lane === undefined) {
       startPrimaryLane(platform, host, primaryTasksFor(platform));
     } else if (plans.length > 0 && !rootsHanded.has(platform)) {
       const roots = plans.map((plan) => {

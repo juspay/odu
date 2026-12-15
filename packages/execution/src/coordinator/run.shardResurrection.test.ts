@@ -38,6 +38,7 @@ import {
   runArgs,
   settleOrGiveUp,
   waitForLive,
+  watchLogEnd,
   watchNodes,
 } from "./runFixture.testlib";
 
@@ -110,6 +111,8 @@ interface FakeLane {
   opts: LaneOptions;
   closed: boolean;
   extended: TaskSpec[];
+  /** How many `extend` calls have answered. */
+  extendsAnswered: number;
 }
 
 /** A primary lane runs the pipeline under its own name; an extra lane runs
@@ -118,19 +121,23 @@ const isExtra = (lane: FakeLane): boolean => lane.opts.pipelineName.includes(":"
 
 /** The injected claim, burst ask and lanes, plus what the assertions read. */
 function harness(opts: {
-  /** The hosts each `leaseBurstSlots` call answers, in order; a call past the
-   *  end answers nothing. A promise holds that call open. */
-  bursts: (string[] | Promise<string[]>)[];
+  /** The hosts each `leaseBurstSlots` call answers, in order — per platform
+   *  when keyed by it; a call past the end answers nothing. A promise holds
+   *  that call open. */
+  bursts:
+    | (string[] | Promise<string[]>)[]
+    | Record<string, (string[] | Promise<string[]>)[]>;
   /** The hosts each platform's `claimVenues` calls answer, in order. */
   claims?: Record<string, string[]>;
   /** A machine's answer to "is the lock still ours", by host. */
   verifyHeld?: Record<string, (lease: FakeLease) => Promise<boolean>>;
-  /** Held open before the first primary lane accepts its deferred roots. */
-  holdExtend?: Promise<void>;
+  /** Held open before the primary lane on `host` accepts its deferred roots. */
+  holdExtend?: { host: string; until: Promise<void> };
 }) {
   const lanes: FakeLane[] = [];
   const leases = new Map<string, FakeLease>();
   const burstCalls: BurstLeaseOpts[] = [];
+  const burstsMade = new Map<string, number>();
   const claims = opts.claims ?? { [PLATFORM]: [HOST_A, HOST_D] };
   const claimsMade = new Map<string, number>();
   let claimCalls = 0;
@@ -145,16 +152,21 @@ function harness(opts: {
   };
 
   const startLane = (laneOpts: LaneOptions): Lane => {
-    const entry: FakeLane = { opts: laneOpts, closed: false, extended: [] };
+    const entry: FakeLane = {
+      opts: laneOpts,
+      closed: false,
+      extended: [],
+      extendsAnswered: 0,
+    };
     lanes.push(entry);
     snapshotFrames(laneOpts, ["_ci-setup", ...laneOpts.tasks.map((t) => t.id)]);
-    const first = lanes.length === 1;
     return {
       platform: laneOpts.platform,
       extend: async (tasks) => {
         entry.extended.push(...tasks);
-        if (first) await opts.holdExtend;
+        if (opts.holdExtend?.host === laneOpts.host) await opts.holdExtend.until;
         snapshotFrames(laneOpts, tasks.map((t) => t.id));
+        entry.extendsAnswered += 1;
         return true;
       },
       rerun: async () => true,
@@ -183,9 +195,13 @@ function harness(opts: {
   };
 
   const leaseBurstSlots = async (call: BurstLeaseOpts) => {
-    const answer = opts.bursts[burstCalls.length] ?? [];
+    const made = burstsMade.get(call.platform) ?? 0;
+    burstsMade.set(call.platform, made + 1);
+    const answer = Array.isArray(opts.bursts)
+      ? opts.bursts[burstCalls.length]
+      : opts.bursts[call.platform]?.[made];
     burstCalls.push(call);
-    return (await answer).map(lease);
+    return (await (answer ?? [])).map(lease);
   };
 
   return {
@@ -214,6 +230,28 @@ function drive(
 async function afterLoss(pred: () => boolean): Promise<void> {
   await waitFor(() => exits.length > 0 || pred(), 20_000);
   expect(exits).toEqual([]);
+}
+
+/** Every node a lane was given — its own and those it was extended with —
+ *  reported `ok` with its log ended. */
+function finish(lane: FakeLane): void {
+  const ids = [...lane.opts.tasks, ...lane.extended].map((task) => task.id);
+  drive(lane, Object.fromEntries(ids.map((id) => [id, "ok"])), ids);
+}
+
+/** The run's exit code — or a failure saying it never settled, rather than a
+ *  suite timeout that says nothing. */
+async function settled(outcome: Promise<unknown>): Promise<unknown> {
+  let done = false;
+  let code: unknown;
+  void outcome.then((value) => {
+    done = true;
+    code = value;
+  });
+  await waitFor(() => done, 20_000).catch(() => {
+    throw new Error("the run never settled");
+  });
+  return code;
 }
 
 const envOf = (lane: FakeLane, id: string): Record<string, string> | undefined =>
@@ -444,21 +482,17 @@ describe.if(hasJust)("a sharded platform that loses a machine", () => {
       h.leases.get(HOST_B)!.die();
       b2.opts.onDead("ssh pipe died");
       await afterLoss(() => h.lanesOn(HOST_C).length === 2);
-      // Give any second move the chance to be wrongly made.
-      await new Promise((r) => setTimeout(r, 150));
+      for (const c of h.lanesOn(HOST_C)) finish(c);
+      drive(a, { prepare: "ok", check: "ok", lint: "ok" }, ["check", "lint"]);
+      expect(await settled(outcome)).toBe(0);
+      expect(exits).toEqual([]);
 
+      // Judged once the run is over, so no second move could still be coming.
       expect(h.burstCalls).toHaveLength(2);
       expect(h.lanesOn(HOST_C)).toHaveLength(2);
       for (const root of ["check", "lint"]) {
         expect(logOf(dir, `${root}[2-of-2]::_ci-setup`)).toContain("(move 1 of 2)");
       }
-
-      for (const c of h.lanesOn(HOST_C)) {
-        drive(c, Object.fromEntries(c.opts.tasks.map((t) => [t.id, "ok"])), c.opts.tasks.map((t) => t.id));
-      }
-      drive(a, { prepare: "ok", check: "ok", lint: "ok" }, ["check", "lint"]);
-      expect(await outcome).toBe(0);
-      expect(exits).toEqual([]);
     } finally {
       await nodes.close();
       await settleOrGiveUp(outcome);
@@ -786,7 +820,10 @@ describe.if(hasJust)("a sharded platform that loses its primary while collecting
   it("moves an extra machine lost after the totals are fixed and before its lane started", async () => {
     const dir = fixture();
     const extending = Promise.withResolvers<void>();
-    const h = harness({ bursts: [[HOST_B], [HOST_C]], holdExtend: extending.promise });
+    const h = harness({
+      bursts: [[HOST_B], [HOST_C]],
+      holdExtend: { host: HOST_A, until: extending.promise },
+    });
     const run = runCommand(runArgs(), h.deps);
     const outcome = run.catch((err: unknown) => err);
     const nodes = await watchNodes(`${dir}/.ci/odu.sock`);
@@ -798,13 +835,10 @@ describe.if(hasJust)("a sharded platform that loses its primary while collecting
       expect(h.lanesOn(HOST_B)).toHaveLength(0);
       h.leases.get(HOST_B)!.die();
       await afterLoss(() => h.lanesOn(HOST_C).length === 1);
-      extending.resolve();
-      // Give the lane loop its turn: it must start nothing on B.
-      await new Promise((r) => setTimeout(r, 150));
-      expect(h.lanesOn(HOST_B)).toHaveLength(0);
-      expect(h.lanesOn(HOST_C)).toHaveLength(1);
-
       const a = h.lanesOn(HOST_A)[0]!;
+      extending.resolve();
+      await waitFor(() => a.extendsAnswered > 0, 20_000);
+
       const c = h.lanesOn(HOST_C)[0]!;
       expect(envOf(c, "check")).toEqual({
         ODU_SHARD_INDEX: "1",
@@ -812,10 +846,193 @@ describe.if(hasJust)("a sharded platform that loses its primary while collecting
       });
       drive(a, { prepare: "ok", check: "ok" }, ["prepare", "check"]);
       drive(c, { prepare: "ok", check: "ok" }, ["prepare", "check"]);
-      expect(await outcome).toBe(0);
+      expect(await settled(outcome)).toBe(0);
       expect(exits).toEqual([]);
+      // Judged once the run is over: the lane loop started nothing on B.
+      expect(h.lanesOn(HOST_B)).toHaveLength(0);
+      expect(h.lanesOn(HOST_C)).toHaveLength(1);
     } finally {
       extending.resolve();
+      await nodes.close();
+      await settleOrGiveUp(outcome);
+    }
+  }, 60_000);
+});
+
+describe.if(hasJust)("what a run does after a machine is lost", () => {
+  it("starts nothing on a lost primary's host, and marks the shard nothing owes", async () => {
+    // `prepare` fails on A, so `check` as shard 1 can never run and nothing
+    // is owed; then A is lost while two extras are collected.
+    const dir = fixture();
+    const collecting = Promise.withResolvers<string[]>();
+    const h = harness({ bursts: [collecting.promise] });
+    const run = runCommand(runArgs(), h.deps);
+    const outcome = run.catch((err: unknown) => err);
+    const nodes = await watchNodes(`${dir}/.ci/odu.sock`);
+    try {
+      await waitForLive(
+        outcome,
+        () => h.burstCalls.length === 1 && h.lanesOn(HOST_A).length === 1,
+      );
+      drive(h.lanesOn(HOST_A)[0]!, { prepare: "failed" }, ["prepare"]);
+      await waitFor(() => nodes.statusOf("prepare") === "failed", 20_000);
+      h.leases.get(HOST_A)!.die();
+      collecting.resolve([HOST_B, HOST_C]);
+      await afterLoss(() => h.lanesOn(HOST_C).length === 1);
+      expect(h.lanesOn(HOST_A)).toHaveLength(1);
+
+      finish(h.lanesOn(HOST_C)[0]!);
+      expect(await settled(outcome)).toBe(1);
+      expect(exits).toEqual([]);
+      expect(h.lanesOn(HOST_A)).toHaveLength(1);
+      expect(h.lanesOn(HOST_B)).toHaveLength(0);
+      const statusOf = await finalStatuses(dir);
+      expect(statusOf("check[1-of-2]")).toBe("skipped");
+      expect(statusOf("check[2-of-2]")).toBe("ok");
+      expect(logOf(dir, "check[1-of-2]")).toContain("machine primary-a lost:");
+    } finally {
+      collecting.resolve([]);
+      await nodes.close();
+      await settleOrGiveUp(outcome);
+    }
+  }, 60_000);
+
+  it("starts one primary lane for a platform whose primary is lost while another platform's lane is extended", async () => {
+    const FIRST = "aarch64-linux";
+    const SECOND = "x86_64-linux";
+    const A1 = "first-a.invalid";
+    const B1 = "first-b.invalid";
+    const A2 = "second-a.invalid";
+    const B2 = "second-b.invalid";
+    const C2 = "second-c.invalid";
+    const checkout = checkoutFixture({
+      prefix: "odu-shard-resurrect-",
+      pools: { [FIRST]: [A1, B1], [SECOND]: [A2, B2, C2] },
+      justfile: ONE_ROOT,
+    });
+    open.push(checkout);
+    const extending = Promise.withResolvers<void>();
+    const asking = Promise.withResolvers<string[]>();
+    const h = harness({
+      bursts: { [FIRST]: [[B1]], [SECOND]: [[B2], asking.promise] },
+      claims: { [FIRST]: [A1], [SECOND]: [A2] },
+      holdExtend: { host: A1, until: extending.promise },
+    });
+    const run = runCommand(runArgs(), h.deps);
+    const outcome = run.catch((err: unknown) => err);
+    try {
+      // The lane loop waits on FIRST's extend; SECOND's totals are fixed.
+      await waitForLive(
+        outcome,
+        () => (h.lanesOn(A1)[0]?.extended.length ?? 0) > 0,
+      );
+      h.leases.get(A2)!.die();
+      await afterLoss(() => h.burstCalls.length === 3);
+      const a1 = h.lanesOn(A1)[0]!;
+      extending.resolve();
+      await waitFor(() => a1.extendsAnswered > 0, 20_000);
+      await afterLoss(() => h.lanesOn(B2).length === 1);
+      expect(h.lanesOn(A2)).toHaveLength(1);
+
+      asking.resolve([C2]);
+      await afterLoss(() => h.lanesOn(C2).length === 1);
+      for (const host of [A1, B1, B2, C2]) finish(h.lanesOn(host)[0]!);
+      expect(await settled(outcome)).toBe(0);
+      expect(exits).toEqual([]);
+      expect(h.lanesOn(A2)).toHaveLength(1);
+      const secondPrimaries = h.lanes.filter(
+        (lane) => lane.opts.platform === SECOND && !isExtra(lane),
+      );
+      expect(secondPrimaries.map((lane) => lane.opts.host)).toEqual([A2, C2]);
+    } finally {
+      extending.resolve();
+      asking.resolve([]);
+      await settleOrGiveUp(outcome);
+    }
+  }, 60_000);
+
+  it("moves a lost primary's work to the machine its ask finds, though the last other machine was lost meanwhile", async () => {
+    const dir = fixture();
+    const asking = Promise.withResolvers<string[]>();
+    const h = harness({ bursts: [[HOST_B], asking.promise] });
+    const run = runCommand(runArgs(), h.deps);
+    const outcome = run.catch((err: unknown) => err);
+    const nodes = await watchNodes(`${dir}/.ci/odu.sock`);
+    try {
+      const { b } = await runningOnAandB(outcome, h, nodes);
+      h.leases.get(HOST_A)!.die();
+      await afterLoss(() => h.burstCalls.length === 2);
+      // B's shard has finished — its log is still on the wire — and then B
+      // is lost too, while the ask for A's replacement is still out.
+      drive(b, { prepare: "ok", check: "ok" }, []);
+      h.leases.get(HOST_B)!.die();
+      await afterLoss(() => nodes.statusOf("check[2-of-2]") === "ok");
+
+      asking.resolve([HOST_C]);
+      await afterLoss(() => h.lanesOn(HOST_C).length === 1);
+      const c = h.lanesOn(HOST_C)[0]!;
+      expect(isExtra(c)).toBe(false);
+      finish(c);
+      expect(await settled(outcome)).toBe(0);
+      expect(exits).toEqual([]);
+      expect(h.leases.get(HOST_C)!.released).toBe(true);
+    } finally {
+      asking.resolve([]);
+      await nodes.close();
+      await settleOrGiveUp(outcome);
+    }
+  }, 60_000);
+
+  it("spends the budget on machines replaced, not on asks that found none", async () => {
+    const dir = fixture(ONE_ROOT, { ODU_MAX_LANE_RESURRECTIONS: "1" });
+    const h = harness({ bursts: [[HOST_B], []] });
+    const run = runCommand(runArgs(), h.deps);
+    const outcome = run.catch((err: unknown) => err);
+    const nodes = await watchNodes(`${dir}/.ci/odu.sock`);
+    try {
+      await runningOnAandB(outcome, h, nodes);
+      h.leases.get(HOST_B)!.die();
+      await afterLoss(() => nodes.statusOf("check[2-of-2]") === "errored");
+
+      // The ask for B found nothing; the one move allowed is still to make.
+      h.leases.get(HOST_A)!.die();
+      await afterLoss(() => h.lanesOn(HOST_D).length === 1);
+      finish(h.lanesOn(HOST_D)[0]!);
+      expect(await settled(outcome)).toBe(1);
+      expect(exits).toEqual([]);
+      expect(logOf(dir, "_ci-setup")).toContain("(move 1 of 1)");
+    } finally {
+      await nodes.close();
+      await settleOrGiveUp(outcome);
+    }
+  }, 60_000);
+
+  it("ends the logs of what a retired machine had finished, saying why", async () => {
+    const dir = fixture();
+    const h = harness({ bursts: [[HOST_B]] });
+    const run = runCommand({ ...runArgs(), runId: "retired-logs" }, h.deps);
+    const outcome = run.catch((err: unknown) => err);
+    const socket = `${dir}/.ci/odu.sock`;
+    const nodes = await watchNodes(socket);
+    const shard = await watchLogEnd(socket, `check[2-of-2]@${PLATFORM}`);
+    const shardSetup = await watchLogEnd(socket, `check[2-of-2]::_ci-setup@${PLATFORM}`);
+    try {
+      const { a, b } = await runningOnAandB(outcome, h, nodes);
+      // B's shard finished `ok`; its log's end is still on the wire when B is
+      // lost, and nothing on B is owed.
+      drive(b, { prepare: "ok", check: "ok" }, []);
+      h.leases.get(HOST_B)!.die();
+      await afterLoss(() => shard.ended() && shardSetup.ended());
+
+      drive(a, { prepare: "ok", check: "ok" }, ["check"]);
+      expect(await settled(outcome)).toBe(0);
+      const recorded = handleFor("retired-logs", { root: `${dir}/.ci/state/runs` });
+      const attempt = readAttemptRecord(recorded, `check[2-of-2]@${PLATFORM}`, 1);
+      expect(attempt?.logComplete).toBe(false);
+      expect(attempt?.logTruncationReason).toContain("extra-b was lost");
+    } finally {
+      await shard.close();
+      await shardSetup.close();
       await nodes.close();
       await settleOrGiveUp(outcome);
     }
