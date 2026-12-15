@@ -47,14 +47,17 @@ import {
   finalStatuses,
   hasJust,
   laneState,
+  journalledPhases,
   logOf as logIn,
   logPath,
   PLATFORM,
   readWhenWritten,
+  rosterLine,
   runArgs,
   settleOrGiveUp,
   sha7Of,
   waitForLive,
+  watchHeader,
   watchNodes,
 } from "./runFixture.testlib";
 
@@ -532,6 +535,48 @@ describe.if(hasJust)("a remote primary lane that dies mid-run", () => {
       expect(await outcome).toBe(0);
     } finally {
       await nodes.close();
+      await settleOrGiveUp(outcome);
+    }
+  }, 60_000);
+
+  it("says leased, claiming, leased in the header while it moves, and never that it has no machine", async () => {
+    const dir = fixture();
+    const socketPath = join(dir, ".ci", "odu.sock");
+    const hold = Promise.withResolvers<void>();
+    const { lanes, claimHosts, deps } = harness({ hold: () => hold.promise });
+
+    const run = runCommand({ ...runArgs(), runId: "moved-roster" }, deps);
+    const outcome = run.catch((err: unknown) => err);
+    const header = await watchHeader(socketPath);
+    const said = (): string => rosterLine(header.latest());
+
+    try {
+      await waitForLive(outcome, () => lanes.length === 1);
+      await waitFor(() => said() === `leased ${HOST_A}`, 20_000);
+      alphaDoneBetaRunning(lanes[0]!);
+      lanes[0]!.opts.onDead("ssh pipe died");
+
+      // The claim for the replacement is out and held: the header says so.
+      await waitFor(() => claimHosts.length === 2, 20_000);
+      await waitFor(() => said() === "claiming", 20_000);
+      hold.resolve();
+      await waitFor(() => said() === `leased ${HOST_B}`, 20_000);
+      finishAll(lanes[1]!);
+      expect(await outcome).toBe(0);
+
+      const lines = header.seen().map((seen) => rosterLine(seen));
+      expect(lines).not.toContain("absent");
+      const changes = lines.filter((line, i) => line !== lines[i - 1]);
+      expect(changes.slice(-3)).toEqual([
+        `leased ${HOST_A}`,
+        "claiming",
+        `leased ${HOST_B}`,
+      ]);
+      // What the terminal printed and the catalog keeps: the same roster,
+      // through the same publication, never "no lanes".
+      expect(journalledPhases(dir, "moved-roster")).not.toContain("no_lanes");
+    } finally {
+      await header.close();
       await settleOrGiveUp(outcome);
     }
   }, 60_000);

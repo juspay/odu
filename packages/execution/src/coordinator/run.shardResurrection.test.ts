@@ -17,8 +17,9 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { readLedger } from "@odu/run-history/legacy/ledger";
 import { handleFor, readAttemptRecord } from "@odu/run-history/store";
-import type { NodeStatus } from "@odu/run-client/surface";
+import { type NodeStatus, runPhase } from "@odu/run-client/surface";
 import { waitFor } from "../common/scaffoldForTest";
 import type { TaskSpec } from "../common/spec";
 import type { Lane, LaneOptions } from "./lane";
@@ -32,12 +33,15 @@ import {
   type Fixture,
   finalStatuses,
   hasJust,
+  journalledPhases,
   laneState,
   logOf,
   PLATFORM,
+  rosterLine,
   runArgs,
   settleOrGiveUp,
   waitForLive,
+  watchHeader,
   watchLogEnd,
   watchNodes,
 } from "./runFixture.testlib";
@@ -1033,6 +1037,50 @@ describe.if(hasJust)("what a run does after a machine is lost", () => {
     } finally {
       await shard.close();
       await shardSetup.close();
+      await nodes.close();
+      await settleOrGiveUp(outcome);
+    }
+  }, 60_000);
+
+  it("keeps a platform whose lost primary nothing replaced in the header and the record", async () => {
+    const dir = fixture();
+    const replacement = Promise.withResolvers<string[]>();
+    const h = harness({ bursts: [[HOST_B], replacement.promise] });
+    const run = runCommand({ ...runArgs(), runId: "unreplaced-roster" }, h.deps);
+    const outcome = run.catch((err: unknown) => err);
+    const socket = `${dir}/.ci/odu.sock`;
+    const nodes = await watchNodes(socket);
+    const header = await watchHeader(socket);
+    const said = (): string => rosterLine(header.latest());
+    try {
+      const { b } = await runningOnAandB(outcome, h, nodes);
+      await waitFor(() => said() === `leased ${HOST_A}`, 20_000);
+
+      h.leases.get(HOST_A)!.die();
+      // The ask for A's replacement is out and held: the header says so.
+      await afterLoss(() => h.burstCalls.length === 2);
+      await waitFor(() => said() === "claiming", 20_000);
+
+      // No free machine. A's work is marked; the extra on B keeps running, and
+      // the platform keeps its place, on the host its primary last ran on.
+      replacement.resolve([]);
+      await afterLoss(() => nodes.statusOf("check[1-of-2]") === "errored");
+      await waitFor(() => said() === `leased ${HOST_A}`, 20_000);
+      expect(b.closed).toBe(false);
+
+      finish(b);
+      expect(await settled(outcome)).toBe(1);
+      const lines = header.seen().map((seen) => rosterLine(seen));
+      expect(lines).not.toContain("absent");
+      expect(header.seen().map((seen) => runPhase(seen))).not.toContain("no_lanes");
+      expect(journalledPhases(dir, "unreplaced-roster")).not.toContain("no_lanes");
+      await waitFor(() => readLedger(dir).length === 1, 20_000);
+      expect(readLedger(dir)[0]!.lanes).toContainEqual({
+        platform: PLATFORM,
+        host: HOST_A,
+      });
+    } finally {
+      await header.close();
       await nodes.close();
       await settleOrGiveUp(outcome);
     }

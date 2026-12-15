@@ -1032,10 +1032,14 @@ async function orchestrate(
     args.hostPins.map((p) => p.split("=")[0]).filter((x): x is string => !!x),
   );
   const agentHeld = liveHeldPlatforms(repoRoot);
-  // Only the platforms that already HAVE a machine are recorded here. "Which
-  // platforms need a claim" is not a second list to keep in step with this one
-  // — it is every active platform this map does not cover, which is what the
-  // header roster says (`claimingLanes(header)`), from one source of truth.
+  // Where each platform's primary LAST RAN — what the header, the journal and
+  // the run's record name. A primary given back keeps its entry here until a
+  // replacement writes its own; whether the run holds that machine NOW is the
+  // machine roster's to say (`heldPrimaryHost`). Only the platforms that
+  // already HAVE a machine are recorded at first. "Which platforms need a
+  // claim" is not a second list to keep in step with this one — it is every
+  // active platform this map does not cover, which is what the header roster
+  // says (`claimingLanes(header)`), from one source of truth.
   const lanesByPlatform: Record<string, string> = {};
   for (const platform of activePlatforms) {
     // A `--host` pin forces the claim path even when an agent holds the lane.
@@ -1125,35 +1129,16 @@ async function orchestrate(
     (tasksByPlatform.get(platform) ?? []).filter(
       (task) => task.shards !== undefined,
     );
-  /** The lane roster for `platforms`, in platform order, from the one source of
-   *  truth (`lanesByPlatform`): a platform with a host is `leased`; one without
-   *  is `claiming` from its candidate pool while the claim is in flight, and
-   *  simply ABSENT once it has resolved. So "claiming" cannot survive the claim
-   *  on any exit path, including ones nobody has thought of yet — it is a
-   *  property of how the roster is built, not a field someone must remember to
-   *  clear. */
-  const rosterFrom = (
-    platforms: readonly string[],
-    beforeClaim: boolean,
-  ): RunLane[] =>
-    platforms.flatMap((platform): RunLane[] => {
-      const host = lanesByPlatform[platform];
-      if (host !== undefined) return [{ state: "leased", platform, host }];
-      // No host yet, so the pool is the honest candidate set: a lane still
-      // claiming is described by the machines it may land on, never by a
-      // placeholder host.
-      return beforeClaim
-        ? [
-            {
-              state: "claiming",
-              platform,
-              pool: (poolsByPlatform[platform] ?? []).map(
-                (entry) => asHostSlot(entry).host,
-              ),
-            },
-          ]
-        : [];
-    });
+  /** A platform waiting on a machine. The pool is the honest candidate set: a
+   *  lane still claiming is described by the machines it may land on, never by
+   *  a placeholder host. */
+  const claimingLane = (platform: string): RunLane => ({
+    state: "claiming",
+    platform,
+    pool: (poolsByPlatform[platform] ?? []).map(
+      (entry) => asHostSlot(entry).host,
+    ),
+  });
 
   // The run environment (the lane roster + commit link + start clock),
   // published on the surface so an `attach`-er paints the same matrix `run`
@@ -1172,7 +1157,12 @@ async function orchestrate(
         : null,
     // Only what is already decided is `leased`: platforms running on an
     // agent-held lease. Everything else is `claiming` until its lease resolves.
-    lanes: rosterFrom(activePlatforms, true),
+    lanes: activePlatforms.map((platform): RunLane => {
+      const host = lanesByPlatform[platform];
+      return host === undefined
+        ? claimingLane(platform)
+        : { state: "leased", platform, host };
+    }),
     hostsSource: hostsConfig.source,
     // One run-start wall-clock, carried on the header so every face (live
     // matrix + attach) counts elapsed from the same instant. Commit identity
@@ -2416,15 +2406,31 @@ async function orchestrate(
     display.setHeader(next);
   };
 
-  /** Republish the lane roster: ONE producer, so `rosterFrom`'s invariant —
-   *  "'claiming' cannot survive the claim on any exit path" — stays a property
-   *  of how the roster is built rather than a call every branch has to
-   *  remember to spell. `beforeClaim` is the only thing a caller decides. */
-  const publishRoster = (beforeClaim: boolean): void => {
-    const lanes = rosterFrom(
-      activePlatforms.filter((platform) => !executions.isCancelled(platform)),
-      beforeClaim,
-    );
+  /** One platform's place in the roster, from what is true of it now: on the
+   *  machine the run holds for its primary, `leased`; without one and with a
+   *  claim, an ask or a collection for it in flight (`claimInFlight`),
+   *  `claiming`; otherwise `leased` on the host its primary last ran on — a
+   *  platform that finished, or whose lost primary nothing replaced, still ran
+   *  there — and absent when there is no machine to name. So "claiming" never
+   *  outlives the claim it describes, and the roster is never emptied by a
+   *  machine being given back. */
+  const rosterLane = (platform: string): RunLane[] => {
+    const held = heldPrimaryHost(platform);
+    if (held === undefined && claimInFlight(platform)) {
+      return [claimingLane(platform)];
+    }
+    const host = held ?? lanesByPlatform[platform];
+    return host === undefined ? [] : [{ state: "leased", platform, host }];
+  };
+
+  /** Republish the lane roster: ONE producer, built per platform by
+   *  `rosterLane`, so a caller decides nothing — it only says the facts may
+   *  have changed. Called wherever a claim window closes on a platform without
+   *  a held primary, or a primary is retired or replaced. */
+  const publishRoster = (): void => {
+    const lanes = activePlatforms
+      .filter((platform) => !executions.isCancelled(platform))
+      .flatMap(rosterLane);
     publishHeader({ ...runtime.ctx.cells.header.get(), lanes });
     // The same roster into the journal, so a face reading the catalog after
     // teardown can say WHICH machine each lane landed on — the fact a failure
@@ -2614,9 +2620,6 @@ async function orchestrate(
   /** The shards an extra lane has been started for, by public root node: the
    *  lane loop starts none twice, whatever a move did while it waited. */
   const shardStarted = new Set<string>();
-  /** Whether the startup claims have all returned — what the roster says of a
-   *  platform with no machine: `claiming` before, absent after. */
-  let startupClaimsReturned = false;
   /** Retire one machine: close every lane under its lease (`close()` never
    *  calls `onDead`), forget their routes, give the lease back, and forget the
    *  lanes in every registry this run keeps one in — a corpse left in any of
@@ -2624,12 +2627,13 @@ async function orchestrate(
    *  stamped on a node about to run again, or a `close()` on the teardown sweep
    *  for an object nothing else references.
    *
-   *  A retired PRIMARY takes its host with it. `lanesByPlatform` is the one
-   *  home for where a platform's primary runs: the roster, the lane loop and
-   *  the startup handoff all read it, so a host left there after its machine
-   *  was given back would be read as "a primary not started yet" — and a lane
-   *  started on a machine the run no longer holds. The replacement writes it
-   *  back when it lands (`restartOn`).
+   *  A retired PRIMARY's host stays where the header and the record read it
+   *  (`lanesByPlatform`: where it last ran), and the run stops holding it the
+   *  moment its lease leaves the machine roster — which is what the lane loop
+   *  and the collection's handoff ask (`heldPrimaryHost`), so neither ever
+   *  starts work on, or steers around, a machine the run gave back. The roster
+   *  is republished by the caller once it knows whether a replacement is being
+   *  sought.
    *
    *  And what the machine FINISHED is sealed here: none of its lanes will ever
    *  write again, so a finished node whose log's end was still on the wire
@@ -2666,10 +2670,7 @@ async function orchestrate(
       }
       sealNodeLogs(id);
     }
-    if (!wasPrimary) return;
-    bump(primaryRetirements, platform, 1);
-    delete lanesByPlatform[platform];
-    publishRoster(!startupClaimsReturned);
+    if (wasPrimary) bump(primaryRetirements, platform, 1);
   };
   const buildLane = deps.startLane ?? startLane;
   /** The venue claim, resolved once: the startup claim and every re-claim for
@@ -2707,6 +2708,18 @@ async function orchestrate(
   const asksOut = new Map<string, number>();
   const countOf = (counts: Map<string, number>, platform: string): number =>
     counts.get(platform) ?? 0;
+  /** The host of the machine the run holds for `platform`'s primary NOW — what
+   *  the lane loop starts and extends on and the collection steers around.
+   *  Only a leased primary is ever retired (`movable`), and the machine roster
+   *  holds a primary's lease exactly while the run does; so once one has been
+   *  retired the roster's word decides, and before that the host the claim
+   *  (or `odu ci lease`) gave is held. `restartOn` writes the replacement's
+   *  host where it adds its lease, so the two never name different machines. */
+  const heldPrimaryHost = (platform: string): string | undefined =>
+    countOf(primaryRetirements, platform) > 0 &&
+    executions.primaryLease(platform) === null
+      ? undefined
+      : lanesByPlatform[platform];
   const bump = (counts: Map<string, number>, platform: string, by: number): void => {
     counts.set(platform, countOf(counts, platform) + by);
   };
@@ -3057,6 +3070,9 @@ async function orchestrate(
     verdicts.releaseAll((id) => routed.has(id));
     retireMachine(platform, machine.lease);
     primaryLostWhileCollecting.set(platform, { lease: machine.lease, reason });
+    // The claim or collection this platform is in is now what will give its
+    // primary a machine: `claiming` until it ends.
+    publishRoster();
     setupLine(
       `[odu] ${lossHead(platform, machine.lease.host, reason)} — its work` +
         " waits until this platform's extra machines are collected",
@@ -3144,6 +3160,9 @@ async function orchestrate(
       // `beginClaim` suppresses every future settle and hangs the run.
       endClaim(platform);
     }
+    // A primary gone: `claiming` while a replacement is sought, its last host
+    // once nothing is.
+    if (machine.primary) publishRoster();
     checkSettled();
   };
 
@@ -3237,8 +3256,6 @@ async function orchestrate(
         // the new runner's setup verdict has somewhere to land.
         updateNode(fanId(SETUP, platform), REOPENED);
         startSetup(platform);
-        // The roster says `claiming` again while it is true.
-        publishRoster(true);
       }
       void (async () => {
         const outcome = await claimOne({
@@ -3252,9 +3269,11 @@ async function orchestrate(
           resolveDrvPath: laneRunnerDrvPath,
         });
         answered();
-        // `claiming` does not survive this claim on ANY exit below.
-        publishRoster(!startupClaimsReturned);
-        if (abandoned(outcome.ok ? outcome.leases : [])) return;
+        if (abandoned(outcome.ok ? outcome.leases : [])) {
+          // `claiming` does not survive this claim on ANY exit.
+          publishRoster();
+          return;
+        }
         const lease = outcome.ok ? outcome.leases[0] : undefined;
         const host = outcome.ok ? outcome.lanes[platform] : undefined;
         if (lease === undefined || host === undefined) {
@@ -3269,10 +3288,12 @@ async function orchestrate(
               ? `${head}\n[odu] the claim answered no machine for ${platform}`
               : `${head}\n[odu] ${outcome.error.message}`,
           );
-          checkSettled();
-          return;
+        } else {
+          restartOn(platform, lease, host, lost, debt, reason);
         }
-        restartOn(platform, lease, host, lost, debt, reason);
+        // Published once what the claim brought is decided, so the roster goes
+        // from `claiming` straight to the machine that replaced the primary.
+        publishRoster();
         checkSettled();
       })();
       return;
@@ -3295,15 +3316,20 @@ async function orchestrate(
         resolveDrvPath: laneRunnerDrvPath,
       }).catch((): LeaseHandle[] => []);
       answered();
-      if (abandoned(found)) return;
+      if (abandoned(found)) {
+        if (lost.primary) publishRoster();
+        return;
+      }
       const [lease, ...surplus] = found;
       for (const extra of surplus) extra.release();
       if (lease === undefined) {
         markLost(platform, lostIds, `${head} — no free machine to move its work to`);
-        checkSettled();
-        return;
+      } else {
+        restartOn(platform, lease, lease.host, lost, debt, reason);
       }
-      restartOn(platform, lease, lease.host, lost, debt, reason);
+      // A primary's ask has answered: the roster leaves `claiming` for the
+      // machine that replaced it, or for the host it last ran on.
+      if (lost.primary) publishRoster();
       checkSettled();
     })();
   };
@@ -3352,8 +3378,8 @@ async function orchestrate(
       for (const task of move.tasks) {
         if (!move.prepared.has(task.id)) reopen(primaryPublicId(platform, task.id));
       }
+      // Where the primary runs now; the caller republishes the roster.
       lanesByPlatform[platform] = host;
-      publishRoster(!startupClaimsReturned);
       const setupId = fanId(SETUP, platform);
       if (store.get().nodes[setupId]?.status !== "running") {
         updateNode(setupId, REOPENED);
@@ -3655,7 +3681,7 @@ async function orchestrate(
       acquiredLeases.push(lease);
       watchLease(platform, lease);
     }
-    publishRoster(true);
+    publishRoster();
     if (executions.isCancelled(platform)) return;
     const host = lanesByPlatform[platform];
     if (host === undefined) return;
@@ -3749,7 +3775,6 @@ async function orchestrate(
   }
 
   const claimResults = await claims;
-  startupClaimsReturned = true;
   // The startup claims are no longer in flight — ONE close for the window
   // opened before them, here where the fact becomes true, on the failing path
   // as well as the succeeding one. Closing it a second time further down used
@@ -3789,17 +3814,24 @@ async function orchestrate(
 
   let outcome: PreparedVenues | Extract<ClaimOutcome, { ok: false }>;
   if (claimedOutcome.ok) {
-    // The public roster can name the primary as soon as mandatory acquisition
-    // has finished; optional workers do not change this platform→host fact.
-    publishRoster(false);
-
     // Start optional acquisition first (the async function runs up to its
     // first await immediately), then primary execution in the same turn. The
     // window is held for the burst requests alone from here — one platform at
     // a time, leaving any resurrection claim's own window alone.
     for (const request of burstRequests) beginClaim(request.platform);
+    // The public roster can name the primary as soon as mandatory acquisition
+    // has finished; optional workers do not change this platform→host fact.
+    // Published with the collection's windows open, so a platform whose
+    // primary was lost before it reads `claiming` while it collects.
+    publishRoster();
     outcome = await prepareVenues({
-      lanes: lanesByPlatform,
+      // The machines the run holds for each primary — never one given back.
+      lanes: Object.fromEntries(
+        activePlatforms.flatMap((platform) => {
+          const host = heldPrimaryHost(platform);
+          return host === undefined ? [] : [[platform, host] as const];
+        }),
+      ),
       heldPrimary: (platform) => executions.primaryLease(platform),
       platforms: activePlatforms,
       bursts: burstRequests,
@@ -3962,11 +3994,12 @@ async function orchestrate(
   );
 
   // ONE republish, on every exit from the claim, built from the lanes that
-  // actually survived it. The roster is `claiming`-free by construction once
-  // the claim has resolved (see `rosterFrom`), so a settled run can never be
-  // reported as "provisioning" for the rest of the coordinator's life — and
-  // there is no second branch that has to remember to say so.
-  publishRoster(false);
+  // actually survived it. With the startup claims and the collection closed,
+  // only a move still in flight reads `claiming` (see `rosterLane`), so a
+  // settled run can never be reported as "provisioning" for the rest of the
+  // coordinator's life — and there is no second branch that has to remember
+  // to say so.
+  publishRoster();
 
   if (!outcome.ok) {
     // Provisioning failed — the run has no lanes and never will. Terminalize
@@ -4012,12 +4045,12 @@ async function orchestrate(
   // terminalize above is the whole of the run's state and the completion path
   // below writes its record and prints its verdict.
   for (const platform of outcome.ok ? survivors : []) {
-    // `lanesByPlatform` says where the primary runs, and a primary retired
-    // meanwhile took its host with it (`retireMachine`): its move starts the
-    // replacement lane with its roots already handed. So no host means no
-    // primary machine — never "a primary not started yet" — and the shards on
-    // the platform's extra machines below still start.
-    const host = lanesByPlatform[platform];
+    // The machine the run holds for the primary NOW (`heldPrimaryHost`), not
+    // where it last ran: a primary retired meanwhile is not held, and its move
+    // starts the replacement lane with its roots already handed. So no host
+    // means no primary machine — never "a primary not started yet" — and the
+    // shards on the platform's extra machines below still start.
+    const host = heldPrimaryHost(platform);
     const baseTasks = tasksByPlatform.get(platform) ?? [];
     const plans = plansFor(platform);
     const lane = primaryLanes.get(platform);

@@ -14,10 +14,12 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type DialedRun, dialRun } from "@odu/run-client/dial";
+import { handleFor, readJournal } from "@odu/run-history/store";
 import {
   type NodeStatus,
   type PipelineState,
   pendingNode,
+  type RunHeader,
 } from "@odu/run-client/surface";
 import { subscribe } from "../common/effectEdge";
 import { waitFor } from "../common/scaffoldForTest";
@@ -234,6 +236,55 @@ export async function watchNodes(
         .map((id) => id.slice(0, id.lastIndexOf("@"))),
     close: () => dialed.close().catch(() => {}),
   };
+}
+
+/** Follow the fan-in `header` cell the way a face does, and keep every roster
+ *  it published: what the terminal's lane line and the run's phase were
+ *  painted from, in order. */
+export async function watchHeader(socketPath: string): Promise<{
+  /** Every header seen, oldest first. */
+  seen: () => readonly RunHeader[];
+  latest: () => RunHeader | undefined;
+  close: () => Promise<void>;
+}> {
+  const dialed = await dialUntilServing(socketPath);
+  const seen: RunHeader[] = [];
+  void (async () => {
+    try {
+      for await (const header of subscribe(
+        dialed.client.surface.header.get(undefined),
+      )) {
+        seen.push(header);
+      }
+    } catch {
+      // The socket closes when the run exits; that is not a failure here.
+    }
+  })();
+  return {
+    seen: () => seen,
+    latest: () => seen.at(-1),
+    close: () => dialed.close().catch(() => {}),
+  };
+}
+
+/** What a header says of `platform`, as a face would print it: `leased <host>`,
+ *  `claiming`, or `absent` when the roster does not list it at all. */
+export function rosterLine(
+  header: RunHeader | undefined,
+  platform = PLATFORM,
+): string {
+  const lane = header?.lanes.find((entry) => entry.platform === platform);
+  if (lane === undefined) return "absent";
+  return lane.state === "leased" ? `leased ${lane.host}` : "claiming";
+}
+
+/** Every phase the run journalled, in order — what `odu ci status` and the
+ *  catalog read the run's progress from after the fact. */
+export function journalledPhases(dir: string, runId: string): string[] {
+  const handle = handleFor(runId, { root: join(dir, ".ci", "state", "runs") });
+  return readJournal(handle).entries.flatMap((entry) =>
+    entry.event.kind === "phase" ? [entry.event.phase] : [],
+  );
 }
 
 /** Follow one node's log on the fan-in the way `odu ci logs -f` does, and say
