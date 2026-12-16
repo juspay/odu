@@ -10,27 +10,31 @@
  * Pre-attach, a bounded number of connect attempts (a down host fails fast
  * instead of retrying forever on ssh's exit 255).
  *
- * What is no longer one-shot is the PLATFORM. A lane is a lane, and rebuilding
- * one on a new box is not something a dead session can do for itself — so the
- * coordinator does it: `run.ts` answers `onDead` on a remote primary lane by
- * claiming a fresh venue and starting a new lane over the unfinished nodes,
- * up to `MAX_LANE_RESURRECTIONS` times. Sharded lanes, localhost lanes and an
- * exhausted budget still take the old road and mark unfinished nodes `errored`.
- * Which is why this module gained no retry loop: the death is reported here,
- * and what a run makes of it belongs to the run.
+ * What is no longer one-shot is the RUN. A lane is a lane, and rebuilding one
+ * on a new box is not something a dead session can do for itself — so the
+ * coordinator does it: `run.ts` reads `onDead` on a claimed remote machine as
+ * that machine lost, and moves what its lanes owed to another machine, within
+ * `maxLaneResurrections()` per platform. Localhost lanes and an exhausted
+ * budget still take the old road and mark unfinished nodes `errored`. Which is
+ * why this module gained no retry loop: the death is reported here, and what a
+ * run makes of it belongs to the run.
  *
- * Nothing here rides a blip out at the transport, and nothing can. A lane
- * rides an ssh session whose liveness watchdog (`@kolu/surface/heartbeat` at
- * its defaults: a 15s probe with a 10s timeout) force-cycles a silent ssh arm
- * at ~25s, with ssh's own dead-peer policy (~30s) beside it and the link's
- * pinger beneath both as a 60–65s backstop — numbers kolu bakes, with the
- * canonical account in `@kolu/surface/keepAlive`. Any of them ends the link,
- * and the lane with it; resurrection is what makes the RUN survive that, at
- * the cost of re-running whichever node was in flight.
+ * A lane's link carries no one-question watchdog (`LINK_LIVENESS` in
+ * `surfaceRemoteOpts.ts`, which is also where the account of who ends a link
+ * lives). Being one-shot is exactly why: a watchdog that force-cycles the ssh
+ * link because a busy machine answered one round trip late would end the
+ * runner, and the lane with it, on a machine that was alive. What ends a lane
+ * instead is a party that knows: the far process exiting (a closed pipe), ssh's
+ * own keepalive giving up on a silently gone machine or network, or kolu's link
+ * keep-alive ending a link that has said nothing for 60s — which the session
+ * does not report, so the lane hears it as its state stream FAILING, and dies
+ * of that. Resurrection is what makes the RUN survive a lane death, at the
+ * cost of re-running whichever node was in flight.
  */
 
 import {
   type AgentClient,
+  type Connector,
   makeSession,
   type SessionState,
   type SshProv,
@@ -48,7 +52,11 @@ import { runUnary, subscribe } from "../common/effectEdge";
 import { type LaneClient, laneSurface } from "../common/laneSurface";
 import type { ResolveRunnerDrv } from "./runnerFlake";
 import { withTimeout } from "../common/withTimeout";
-import { localhostSpawnEnv, pinLaneFace } from "./surfaceRemoteOpts";
+import {
+  LINK_LIVENESS,
+  localhostSpawnEnv,
+  pinLaneFace,
+} from "./surfaceRemoteOpts";
 
 import { uploadSnapshot, type LaneSnapshot } from "./snapshotTransport";
 
@@ -106,6 +114,9 @@ export interface LaneOptions {
   onLogFrame: (nodeId: string, frame: NodeLogFrame, stream: LogStream) => void;
   /** Terminal lane death (never called after `close()`). */
   onDead: (error: string) => void;
+  /** Injected dial — tests supply a stand-in machine; production uses the
+   *  ssh connector to odu-runner on `host`. */
+  dial?: Connector<AgentClient, SshProv>;
 }
 
 /** Why a lane stopped owing output, and what it still owes.
@@ -260,16 +271,19 @@ export function startLane(opts: LaneOptions): Lane {
     // the flat `RpcGroup` to build the wire client, which oRPC could conjure
     // from a type alone. It is also what makes the dialled face and the served
     // group provably the same tag set.
-    connectOnce: sshConnector({
-      surface: laneSurface,
-      host: opts.host,
-      binary: "odu-runner",
-      resolveDrvPath: opts.resolveDrvPath,
-      // Required (kolu#1884 / #1872): localhost arm refuses ambient inherit.
-      // Unused on a real ssh host. See surfaceRemoteOpts.localhostSpawnEnv.
-      localEnv: localhostSpawnEnv(),
-    }),
+    connectOnce:
+      opts.dial ??
+      sshConnector({
+        surface: laneSurface,
+        host: opts.host,
+        binary: "odu-runner",
+        resolveDrvPath: opts.resolveDrvPath,
+        // Required (kolu#1884 / #1872): localhost arm refuses ambient inherit.
+        // Unused on a real ssh host. See surfaceRemoteOpts.localhostSpawnEnv.
+        localEnv: localhostSpawnEnv(),
+      }),
     label: `host:${opts.host}`,
+    liveness: LINK_LIVENESS,
   });
 
   /** Every in-flight drain's progress listener. A SET, not a slot: two drains

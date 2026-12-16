@@ -480,10 +480,12 @@ describe("leaseBurstSlots", () => {
 });
 
 describe("settleLeaseHandoff", () => {
-  it("promotes a surviving burst lease when the primary dies during cold provisioning", async () => {
+  it("reports a primary that does not confirm, and neither releases nor replaces it", async () => {
+    // The primary is the caller's machine — its lane may already be running
+    // there — so losing it is the caller's to act on, not this check's.
     const brokenRelease = jest.fn();
-    const promotedRelease = jest.fn();
-    const otherRelease = jest.fn();
+    const firstRelease = jest.fn();
+    const secondRelease = jest.fn();
     const handoff = await settleLeaseHandoff(
       {
         host: "primary-broke",
@@ -493,34 +495,42 @@ describe("settleLeaseHandoff", () => {
       [
         {
           host: "burst-1",
-          release: promotedRelease,
+          release: firstRelease,
           verifyHeld: async () => true,
         },
         {
           host: "burst-2",
-          release: otherRelease,
+          release: secondRelease,
           verifyHeld: async () => true,
         },
       ],
     );
 
-    expect(handoff?.primary.host).toBe("burst-1");
-    expect(handoff?.extras.map((lease) => lease.host)).toEqual(["burst-2"]);
-    expect(brokenRelease).toHaveBeenCalledTimes(1);
-    expect(promotedRelease).not.toHaveBeenCalled();
-    expect(otherRelease).not.toHaveBeenCalled();
+    expect(handoff.primaryLost).toBe(true);
+    expect(handoff.extras.map((lease) => lease.host)).toEqual([
+      "burst-1",
+      "burst-2",
+    ]);
+    expect(brokenRelease).not.toHaveBeenCalled();
+    expect(firstRelease).not.toHaveBeenCalled();
+    expect(secondRelease).not.toHaveBeenCalled();
   });
 
-  it("returns null when no claimed lane survives the handoff", async () => {
-    const release = jest.fn();
-    const handoff = await settleLeaseHandoff({
-      host: "only-broken-lane",
-      release,
-      verifyHeld: async () => false,
-    }, []);
+  it("releases and drops an extra that does not confirm", async () => {
+    const primaryRelease = jest.fn();
+    const brokenRelease = jest.fn();
+    const handoff = await settleLeaseHandoff(
+      { host: "primary", release: primaryRelease, verifyHeld: async () => true },
+      [
+        { host: "burst-broke", release: brokenRelease, verifyHeld: async () => false },
+        { host: "burst-ok", release: jest.fn(), verifyHeld: async () => true },
+      ],
+    );
 
-    expect(handoff).toBeNull();
-    expect(release).toHaveBeenCalledTimes(1);
+    expect(handoff.primaryLost).toBe(false);
+    expect(handoff.extras.map((lease) => lease.host)).toEqual(["burst-ok"]);
+    expect(brokenRelease).toHaveBeenCalledTimes(1);
+    expect(primaryRelease).not.toHaveBeenCalled();
   });
 });
 

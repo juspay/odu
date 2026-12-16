@@ -10,7 +10,11 @@
  *
  *   - normal finish → lease.release + session.destroy → flock frees;
  *   - crash / SIGKILL → ssh drops → agent dies → flock frees;
- *   - half-open network → session liveness fails → lost fires → shutdown.
+ *   - the machine or the network gone silently → ssh's keepalive gives up, or
+ *     kolu's link keep-alive fails the parked pulse → lost fires;
+ *   - a busy machine that answers late → nothing: a pulse with no answer yet
+ *     decides nothing. Who ends a link, and when, is written once at
+ *     `LINK_LIVENESS` in `surfaceRemoteOpts.ts`.
  *
  * `localhost` is never leased — the checkout socket already serializes local
  * runs, and there is no remote agent to dial for the lock.
@@ -19,6 +23,7 @@
 import { hostname, userInfo } from "node:os";
 import {
   type AgentClient,
+  type Connector,
   isLocalHost,
   makeSession,
   type SessionState,
@@ -41,6 +46,7 @@ import type { ResolveRunnerDrv } from "./runnerFlake";
 import { type TimeoutOpts, withTimeout } from "../common/withTimeout";
 import { runUnary } from "../common/effectEdge";
 import {
+  LINK_LIVENESS,
   lineLogger,
   localhostSpawnEnv,
   pinLaneFace,
@@ -80,25 +86,6 @@ const WAIT_POLL_MS = envNumber("ODU_LEASE_WAIT_POLL_MS", 5_000, 1);
  *  `nix build`'s evaluation phase, which narrates plenty but copies nothing. */
 const CLAIM_TIMEOUT_MS = envNumber("ODU_LEASE_CLAIM_TIMEOUT_MS", 180_000, 1);
 
-/** A burst lease has finished every potentially slow operation before this
- * check: the runner exists, the RPC face is pinned, and the remote flock is
- * held. This short bound therefore classifies only a broken handoff, never a
- * cold Nix bootstrap. It closes the gap where a lease could die while the
- * batch waited for another cold candidate and still be counted in TOTAL. */
-const LEASE_HANDOFF_TIMEOUT_MS = envNumber(
-  "ODU_LEASE_HANDOFF_TIMEOUT_MS",
-  10_000,
-  1,
-);
-
-/** Steady-state ownership checks are transport liveness, not capacity
- * selection. Keep their tuning independent of the one-shot handoff barrier. */
-const LEASE_PULSE_TIMEOUT_MS = envNumber(
-  "ODU_LEASE_PULSE_TIMEOUT_MS",
-  10_000,
-  1,
-);
-
 /** Absolute ceiling on ONE pin, beside the idle bound above.
  *
  *  The idle bound alone has a hole: `forceCycle` narrates through
@@ -117,9 +104,11 @@ const LEASE_PULSE_TIMEOUT_MS = envNumber(
 const PIN_CEILING_MS = envNumber("ODU_LEASE_PIN_CEILING_MS", 45 * 60_000, 1);
 
 /** How often a held lease re-probes its lock, so a lock that is no longer
- *  this run's is noticed within one pulse. It does not keep the link alive:
- *  link liveness is the session watchdog's and kolu's pinger backstop's
- *  (`@kolu/surface/keepAlive`), and a quiet link answers their pings. */
+ *  this run's is noticed within one pulse. A pulse carries no stopwatch of its
+ *  own: one still unanswered stays in flight, the ticks after it skip, and only
+ *  its answer or its failure decides anything. A machine that is merely busy
+ *  answers late and keeps its lease; one that is really gone fails the parked
+ *  pulse when kolu's link keep-alive ends the link (see `LINK_LIVENESS`). */
 const LEASE_PULSE_MS = 2_000;
 
 export interface LeaseIdentity {
@@ -138,16 +127,22 @@ export interface LeaseHandle {
    * exclusivity. Optional so test fakes can omit it.
    */
   readonly lost?: Promise<void>;
-  /** Confirm that the already-acquired remote flock still answers immediately.
-   * Burst acquisition calls this only after all cold provisioning has
-   * completed, immediately before committing a fixed shard total. */
+  /** Ask the machine whether the already-acquired remote flock is still this
+   * run's, and wait for the answer under the held-lease rule: `true` when it
+   * is ours; `false` when it is not, when the question fails, or when the
+   * lease is lost while it waits. A slow answer is waited for — no stopwatch
+   * of odu's own; a really gone machine ends the link under the question (see
+   * `LINK_LIVENESS`). Burst acquisition calls this after all cold
+   * provisioning has completed, before committing a fixed shard total: it
+   * closes the gap where a lease died while the batch waited for another cold
+   * candidate and would still have been counted in TOTAL. */
   readonly verifyHeld?: () => Promise<boolean>;
 }
 
 export interface LeaseHandoff {
-  /** The first surviving lane after the final ownership check. */
-  primary: LeaseHandle;
-  /** Remaining lanes, in their original stable order. */
+  /** The primary did not confirm the lock is still this run's. */
+  primaryLost: boolean;
+  /** The extras that confirmed, in their original stable order. */
   extras: LeaseHandle[];
 }
 
@@ -171,32 +166,37 @@ export function leaseProbeIsOurs(
 /**
  * Recheck a group of held slots together at an ownership handoff. A primary
  * acquired before its peers can disappear while a legitimately cold peer is
- * still provisioning. The first survivor becomes primary; failed handles are
- * released and omitted from the returned capacity.
+ * still provisioning, and an extra can die while the batch waits for another.
+ *
+ * The primary is JUDGED, never released or replaced here: it is the caller's,
+ * the machine its primary lane may already be running on, and losing it is the
+ * caller's to act on (the run retires it like any lost machine). `null` is a
+ * platform with no primary of the run's to judge — agent-held, or being
+ * claimed again. Extras that do not confirm are released and omitted from the
+ * returned capacity.
  */
 export async function settleLeaseHandoff(
-  primary: LeaseHandle,
+  primary: LeaseHandle | null,
   extras: readonly LeaseHandle[],
-): Promise<LeaseHandoff | null> {
-  const candidates = [primary, ...extras];
-  const alive = await Promise.all(
-    candidates.map(async (lease) => {
-      if (lease.verifyHeld === undefined) return true;
-      try {
-        return await lease.verifyHeld();
-      } catch {
-        return false;
-      }
-    }),
-  );
+): Promise<LeaseHandoff> {
+  const confirms = async (lease: LeaseHandle): Promise<boolean> => {
+    if (lease.verifyHeld === undefined) return true;
+    try {
+      return await lease.verifyHeld();
+    } catch {
+      return false;
+    }
+  };
+  const [primaryHeld, extrasHeld] = await Promise.all([
+    primary === null ? true : confirms(primary),
+    Promise.all(extras.map(confirms)),
+  ]);
   const held: LeaseHandle[] = [];
-  for (const [index, lease] of candidates.entries()) {
-    if (alive[index]) held.push(lease);
+  for (const [index, lease] of extras.entries()) {
+    if (extrasHeld[index]) held.push(lease);
     else lease.release();
   }
-  const nextPrimary = held[0];
-  if (nextPrimary === undefined) return null;
-  return { primary: nextPrimary, extras: held.slice(1) };
+  return { primaryLost: !primaryHeld, extras: held };
 }
 
 /** Outcome of one non-blocking claim attempt against a *remote* host.
@@ -316,6 +316,9 @@ export interface AgentDialOpts {
   /** Capacity slot being claimed. The agent names the slot's lock file; this
    *  is the number it needs, not a path computed here. */
   slot?: HostSlot;
+  /** Injected dial — tests supply a stand-in machine; production uses the
+   *  ssh connector to odu-runner on `host`. */
+  dial?: Connector<AgentClient, SshProv>;
 }
 
 /** `/nix/store/<hash>-git-2.55.0-doc` → `git-2.55.0-doc`; anything else
@@ -476,15 +479,18 @@ export async function tryClaim(
   // owns the diagnosis + liveness wiring both dials share.
   const sink = provisionSink(opts.onLog);
   const session = makeSession<AgentClient, SshProv>({
-    connectOnce: sshConnector({
-      surface: laneSurface,
-      host,
-      binary: "odu-runner",
-      resolveDrvPath: opts.resolveDrvPath,
-      localEnv: localhostSpawnEnv(),
-    }),
+    connectOnce:
+      opts.dial ??
+      sshConnector({
+        surface: laneSurface,
+        host,
+        binary: "odu-runner",
+        resolveDrvPath: opts.resolveDrvPath,
+        localEnv: localhostSpawnEnv(),
+      }),
     initialConnection: "probing",
     label: `lease:${shortHost(host)}`,
+    liveness: LINK_LIVENESS,
     // makeSession takes a structured Logger (kolu#1876+); adapt the line sink.
     log: sink.log,
   });
@@ -558,28 +564,25 @@ export async function tryClaim(
       }
     });
 
-    const probeOurs = async (
-      timeoutMs: number,
-      operation: string,
-    ): Promise<boolean> => {
-      const probe = await withTimeout(
-        runUnary(client.surface.lease.probe(leaseKey)),
-        timeoutMs,
-        `${operation} ${shortHost(host)}`,
+    const probeOurs = async (): Promise<boolean> =>
+      leaseProbeIsOurs(
+        await runUnary(client.surface.lease.probe(leaseKey)),
+        identity,
       );
-      return leaseProbeIsOurs(probe, identity);
-    };
     pulse = setInterval(() => {
       if (intentionalRelease || lostResolved || pulseInFlight) return;
       pulseInFlight = true;
-      void probeOurs(LEASE_PULSE_TIMEOUT_MS, "lease pulse")
-        .then((ours) => {
-          if (!ours) markLost();
-        })
-        .catch(() => {
-          // The session state owns transport failure and supplies the useful
-          // diagnosis. Its disconnect transition calls markLost above.
-        })
+      void probeOurs()
+        .then(
+          (ours) => {
+            if (!ours) markLost();
+          },
+          // A FAILED pulse is the machine lost, not a blip to swallow: when
+          // kolu's link keep-alive ends a silent link, the failing calls on it
+          // are the only report — the session itself keeps saying
+          // `connected` (see `LINK_LIVENESS`).
+          () => markLost(),
+        )
         .finally(() => {
           pulseInFlight = false;
         });
@@ -591,16 +594,11 @@ export async function tryClaim(
       lease: {
         host,
         slot: opts.slot?.slot ?? 0,
-        verifyHeld: async () => {
-          try {
-            return await probeOurs(
-              LEASE_HANDOFF_TIMEOUT_MS,
-              "lease handoff",
-            );
-          } catch {
-            return false;
-          }
-        },
+        verifyHeld: () =>
+          Promise.race([
+            probeOurs().catch(() => false),
+            lost.then(() => false),
+          ]),
         release: () => {
           intentionalRelease = true;
           if (pulse !== undefined) clearInterval(pulse);
@@ -638,15 +636,18 @@ export async function probeHost(
   // deadline tracks liveness rather than total elapsed.
   const sink = provisionSink(opts.onLog);
   const session = makeSession<AgentClient, SshProv>({
-    connectOnce: sshConnector({
-      surface: laneSurface,
-      host,
-      binary: "odu-runner",
-      resolveDrvPath: opts.resolveDrvPath,
-      localEnv: localhostSpawnEnv(),
-    }),
+    connectOnce:
+      opts.dial ??
+      sshConnector({
+        surface: laneSurface,
+        host,
+        binary: "odu-runner",
+        resolveDrvPath: opts.resolveDrvPath,
+        localEnv: localhostSpawnEnv(),
+      }),
     initialConnection: "probing",
     label: `lease-probe:${shortHost(host)}`,
+    liveness: LINK_LIVENESS,
     log: sink.log,
   });
 
@@ -1134,7 +1135,7 @@ export async function leaseBurstSlots(
             slot,
             result: {
               kind: "unreachable" as const,
-              error: "burst lease stopped answering during handoff",
+              error: "burst lease was not held at handoff",
             },
           };
         }),
