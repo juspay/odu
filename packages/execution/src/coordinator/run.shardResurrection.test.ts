@@ -81,6 +81,20 @@ const TWO_ROOTS = [
   "",
 ].join("\n");
 
+/** One root over three shards: a primary and two extra machines. */
+const THREE_SHARDS = [
+  '[metadata("ci")]',
+  "default: check",
+  "",
+  "prepare:",
+  "    true",
+  "",
+  '[metadata("odu:shard=3")]',
+  "check: prepare",
+  "    true",
+  "",
+].join("\n");
+
 const open: Fixture[] = [];
 const exits: number[] = [];
 const realExit = process.exit;
@@ -1080,6 +1094,70 @@ describe.if(hasJust)("what a run does after a machine is lost", () => {
         host: HOST_A,
       });
     } finally {
+      await header.close();
+      await nodes.close();
+      await settleOrGiveUp(outcome);
+    }
+  }, 60_000);
+
+  it("leaves `claiming` once the last ask answers, whichever machine it was for", async () => {
+    const dir = fixture(THREE_SHARDS);
+    const primaryAsk = Promise.withResolvers<string[]>();
+    const extraAsk = Promise.withResolvers<string[]>();
+    const h = harness({
+      bursts: [[HOST_B, HOST_C], primaryAsk.promise, extraAsk.promise],
+    });
+    const run = runCommand({ ...runArgs(), runId: "two-asks-roster" }, h.deps);
+    const outcome = run.catch((err: unknown) => err);
+    const socket = `${dir}/.ci/odu.sock`;
+    const nodes = await watchNodes(socket);
+    const header = await watchHeader(socket);
+    const said = (): string => rosterLine(header.latest());
+    try {
+      await waitForLive(
+        outcome,
+        () =>
+          h.lanesOn(HOST_B).length === 1 &&
+          h.lanesOn(HOST_C).length === 1 &&
+          (h.lanesOn(HOST_A)[0]?.extended.length ?? 0) > 0,
+      );
+      const [a, b, c] = [HOST_A, HOST_B, HOST_C].map((host) => h.lanesOn(host)[0]!);
+      for (const lane of [a!, b!, c!]) {
+        drive(lane, { prepare: "ok", check: "running" }, ["prepare"]);
+      }
+      await waitFor(
+        () =>
+          nodes.statusOf("check[1-of-3]") === "running" &&
+          nodes.statusOf("check[2-of-3]") === "running" &&
+          nodes.statusOf("check[3-of-3]") === "running",
+        20_000,
+      );
+
+      // The primary is lost and its ask held; then an extra, its ask held too.
+      h.leases.get(HOST_A)!.die();
+      await afterLoss(() => h.burstCalls.length === 2);
+      await waitFor(() => said() === "claiming", 20_000);
+      h.leases.get(HOST_B)!.die();
+      await afterLoss(() => h.burstCalls.length === 3);
+
+      // The primary's ask answers first, the extra's after it.
+      primaryAsk.resolve([]);
+      await afterLoss(() => nodes.statusOf("check[1-of-3]") === "errored");
+      extraAsk.resolve([]);
+      await afterLoss(() => nodes.statusOf("check[2-of-3]") === "errored");
+      await waitFor(() => said() === `leased ${HOST_A}`, 20_000);
+
+      finish(c!);
+      expect(await settled(outcome)).toBe(1);
+      expect(journalledPhases(dir, "two-asks-roster").at(-1)).toBe("lanes");
+      await waitFor(() => readLedger(dir).length === 1, 20_000);
+      expect(readLedger(dir)[0]!.lanes).toContainEqual({
+        platform: PLATFORM,
+        host: HOST_A,
+      });
+    } finally {
+      primaryAsk.resolve([]);
+      extraAsk.resolve([]);
       await header.close();
       await nodes.close();
       await settleOrGiveUp(outcome);

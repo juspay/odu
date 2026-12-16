@@ -48,6 +48,11 @@ export function preparationNamepath(taskId: string): string {
   return `${SETUP_NAMEPATH}::${taskId}`;
 }
 
+/** Whether `namepath` names such a private node. */
+export function isPreparationNamepath(namepath: string): boolean {
+  return namepath.startsWith(`${SETUP_NAMEPATH}::`);
+}
+
 /**
  * What a lane that lost its machine leaves to run on the next one.
  *
@@ -126,4 +131,56 @@ export function maxLaneResurrections(env = process.env): number {
   if (raw === undefined || raw === "") return 2;
   const n = Number(raw);
   return Number.isInteger(n) && n >= 0 ? n : 2;
+}
+
+/**
+ * One run's move budget, per platform, in machines REPLACED: a unit is spent
+ * when a replacement is in hand, primary or extra alike, so an ask that finds
+ * nothing spends nothing. An ask still out HOLDS a unit until it answers, so
+ * two asks at once never replace past the limit.
+ *
+ * The limit is read ONCE per run: an operator editing
+ * `ODU_MAX_LANE_RESURRECTIONS` mid-run must not have one loss judged against
+ * a different budget than the next, or narrated with a different "of N" than
+ * the move before it.
+ *
+ * Not a latch against one loss being acted on twice. A machine's lease and the
+ * lanes under it die together, so one loss is usually several signs; the first
+ * retires the machine, and the roster no longer knowing its lease is what
+ * drops every later sign.
+ */
+export class MoveBudget {
+  readonly limit: number;
+  readonly #replaced = new Map<string, number>();
+  readonly #asking = new Map<string, number>();
+
+  constructor(limit: number = maxLaneResurrections()) {
+    this.limit = limit;
+  }
+
+  /** May one more machine on `platform` be replaced? */
+  left(platform: string): boolean {
+    return this.replaced(platform) + this.asking(platform) < this.limit;
+  }
+
+  /** Hold a unit while an ask is out. The answer gives it back. */
+  hold(platform: string): () => void {
+    this.#asking.set(platform, this.asking(platform) + 1);
+    return () => this.#asking.set(platform, this.asking(platform) - 1);
+  }
+
+  /** A replacement is in hand: spend a unit, and answer how many now are. */
+  spend(platform: string): number {
+    const replaced = this.replaced(platform) + 1;
+    this.#replaced.set(platform, replaced);
+    return replaced;
+  }
+
+  replaced(platform: string): number {
+    return this.#replaced.get(platform) ?? 0;
+  }
+
+  asking(platform: string): number {
+    return this.#asking.get(platform) ?? 0;
+  }
 }
