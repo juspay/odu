@@ -1077,7 +1077,9 @@ describe("StatusPoster — the later attempt decides", () => {
     (await a.next()).fail("HTTP 502"); // C's copy again, in D's flush
     expect(await a.idle()).toBe(true);
     const owedD = a.poster.health().owed.find((owed) => owed.context === D);
-    expect(owedD?.lastError).toContain("could not read GitHub's statuses");
+    expect(owedD?.lastError).toBe(
+      `not posted: odu could not put a later run's result back on top of ${C} first (HTTP 502)`,
+    );
     expect(owedD?.attempts).toBe(1);
     // D is on the backoff, not stranded: the next wake posts it.
     await advanceTimersByTimeAsync(1_000);
@@ -1087,6 +1089,78 @@ describe("StatusPoster — the later attempt decides", () => {
       "aaaa.1.2 success",
     ]);
     expect(a.poster.health().owed).toEqual([]);
+  });
+
+  it("every debt reason says what happened, for each kind of debt", async () => {
+    const reasons: Record<string, string | null | undefined> = {};
+    const owedOn = (m: Machine, context: string) =>
+      m.poster.health().owed.find((owed) => owed.context === context)?.lastError;
+
+    // post — GitHub refused the post itself.
+    {
+      const a = machine(new MemoryGithub(), "aaaa");
+      a.poster.post(RUNNING);
+      (await a.next()).fail("HTTP 422");
+      expect(await a.idle()).toBe(true);
+      reasons["post refused"] = owedOn(a, C);
+    }
+    // post — the read before the result failed.
+    {
+      const a = machine(new MemoryGithub(), "aaaa");
+      a.poster.post(RUNNING);
+      await a.step("post");
+      a.poster.post(PASSED);
+      (await a.next()).fail("HTTP 502");
+      expect(await a.idle()).toBe(true);
+      reasons["post, read failed"] = owedOn(a, C);
+    }
+    // post — the read worked; another lane's copy failed first.
+    {
+      const github = new MemoryGithub();
+      const { a } = await buriedUnderA(github);
+      a.poster.post(D_PASSED); // its flush waits behind C's check
+      await a.step("read");
+      (await a.next()).fail("HTTP 502"); // C's copy, in C's flush
+      const dRead = await a.next(); // C's flush is over once D's read is asked
+      reasons["repair, copy failed"] = owedOn(a, C);
+      dRead.release();
+      (await a.next()).fail("HTTP 502"); // C's copy again, in D's flush
+      expect(await a.idle()).toBe(true);
+      reasons["post, beside a failed copy"] = owedOn(a, D);
+    }
+    // post — another lane's copy posted, and the read after it failed.
+    {
+      const github = new MemoryGithub();
+      const { a } = await buriedUnderA(github);
+      a.poster.post(D_PASSED);
+      await a.step("read");
+      (await a.next()).fail("HTTP 502"); // C's copy, in C's flush
+      await a.step("read", "post"); // D's read, and C's copy now lands
+      (await a.next()).fail("timed out"); // the read after that copy
+      expect(await a.idle()).toBe(true);
+      reasons["post, beside a failed re-read"] = owedOn(a, D);
+    }
+    // check — the result posted; the read after it failed.
+    {
+      const a = machine(new MemoryGithub(), "aaaa");
+      a.poster.post(RUNNING);
+      await a.step("post");
+      a.poster.post(PASSED);
+      await a.step("read", "post");
+      (await a.next()).fail("timed out");
+      expect(await a.idle()).toBe(true);
+      reasons["check, read failed"] = owedOn(a, C);
+    }
+
+    expect(reasons).toEqual({
+      "post refused": "HTTP 422",
+      "post, read failed": "could not read GitHub's statuses: HTTP 502",
+      "post, beside a failed copy": `not posted: odu could not put a later run's result back on top of ${C} first (HTTP 502)`,
+      "repair, copy failed":
+        "a later run's result sits under an older one and odu could not put it back: HTTP 502",
+      "post, beside a failed re-read": "could not read GitHub's statuses: timed out",
+      "check, read failed": "posted; could not confirm no later run reports this lane: timed out",
+    });
   });
 
   it("finalize's last read failing adds no debt for a lane already read back", async () => {
