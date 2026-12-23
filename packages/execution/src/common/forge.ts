@@ -55,6 +55,11 @@ export interface RemoteStatus {
 
 /** Entries per page of the statuses list — GitHub's maximum. */
 export const STATUS_PAGE_SIZE = 100;
+/** The longest status description GitHub accepts, in characters. GitHub's
+ *  REST reference does not state it; it is the limit GitHub's validation error
+ *  names ("Description is too long (maximum is 140 characters)"), as reported
+ *  by projects that met it. No test here can ask GitHub. */
+export const DESCRIPTION_MAX = 140;
 /** Pages read before a list is refused rather than answered short. */
 export const STATUS_PAGE_CAP = 50;
 
@@ -173,7 +178,11 @@ export function ghForge(opts: { timeoutMs?: number } = {}): Forge {
         let reached = false;
         for (const item of parsed) {
           const row = remoteStatusFromItem(item);
-          if (row === null) continue;
+          // Refused, not skipped: a list answered short reads as "nothing
+          // newer", and a caller ordering by ids must not act on that.
+          if (row === null) {
+            return { ok: false, error: "gh answered a status without an id or a context" };
+          }
           if (request.newerThan !== undefined && row.id <= request.newerThan) {
             reached = true;
             continue;

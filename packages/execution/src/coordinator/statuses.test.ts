@@ -7,35 +7,34 @@ import type {
   RemoteStatus,
   StatusPayload,
 } from "../common/forge";
+import { parseTag } from "./statusOrder";
 import {
-  DESCRIPTION_MAX,
   fetchUrlFor,
   interruptStatus,
   parseGithubRemote,
-  parseTag,
   postingEqual,
   StatusPoster,
   type StatusPosterOptions,
   statusFor,
-  withTag,
 } from "./statuses";
 
 /**
- * The Forge a statuses suite needs: the two status operations, and nothing
- * else. The other three refuse rather than answering a plausible empty result,
- * so a suite that reached one by accident says so.
+ * The Forge a delivery suite needs: the two status operations over one
+ * in-memory GitHub, where every post `send` acknowledges lands — so a check
+ * read finds it. The other operations refuse rather than answering a
+ * plausible empty result, so a suite that reached one by accident says so.
  */
 function forgeOf(parts: {
   send?: (payload: StatusPayload) => Promise<ForgeResult>;
-  list?: () => Promise<readonly RemoteStatus[]>;
 } = {}): Forge {
+  const github = new MemoryGithub();
   return {
-    postStatus: async (request) =>
-      parts.send === undefined ? { ok: true } : parts.send(request.payload),
-    listStatuses: async () =>
-      parts.list === undefined
-        ? { ok: true, value: [] }
-        : { ok: true, value: await parts.list() },
+    postStatus: async (request) => {
+      const result = parts.send === undefined ? { ok: true as const } : await parts.send(request.payload);
+      if (result.ok) github.append(request.payload);
+      return result;
+    },
+    listStatuses: async ({ newerThan }) => ({ ok: true, value: github.list(newerThan) }),
     defaultBranch: async () => ({ ok: false, error: "not a statuses concern" }),
     readRuleset: async () => ({ ok: false, error: "not a statuses concern" }),
     createRuleset: async () => ({ ok: false, error: "not a statuses concern" }),
@@ -49,11 +48,10 @@ function forgeOf(parts: {
 function makePoster(
   opts: Omit<StatusPosterOptions, "forge" | "runTag"> & {
     send?: (payload: StatusPayload) => Promise<ForgeResult>;
-    list?: () => Promise<readonly RemoteStatus[]>;
   },
 ): StatusPoster {
-  const { send, list, ...rest } = opts;
-  return new StatusPoster({ ...rest, runTag: "t", forge: forgeOf({ send, list }) });
+  const { send, ...rest } = opts;
+  return new StatusPoster({ ...rest, runTag: "t", forge: forgeOf({ send }) });
 }
 
 /** bun:test's fake timers advance synchronously — there is no
@@ -177,25 +175,6 @@ function payload(
     ...over,
   };
 }
-
-describe("the run tag", () => {
-  it("ends every description with [r.a.n], shortening the text before it to fit 140 characters", () => {
-    const tag = { run: "k3x9a0bq", attempt: 2, seq: 5 };
-    const short = withTag(payload({ context: C }), tag);
-    expect(short.description).toBe("Succeeded (1s): .ci/x/y.log [k3x9a0bq.2.5]");
-    expect(parseTag(short.description)).toEqual(tag);
-
-    const long = withTag(payload({ context: C, description: "é".repeat(300) }), tag);
-    expect(Array.from(long.description)).toHaveLength(DESCRIPTION_MAX);
-    expect(long.description.endsWith("… [k3x9a0bq.2.5]")).toBe(true);
-    expect(parseTag(long.description)).toEqual(tag);
-  });
-
-  it("reads no tag off a description odu did not tag", () => {
-    expect(parseTag("Succeeded (1s): .ci/x/y.log")).toBeNull();
-    expect(parseTag("Build finished [ci]")).toBeNull();
-  });
-});
 
 describe("StatusPoster — delivery and retry", () => {
   afterEach(() => {
@@ -486,8 +465,10 @@ class MemoryGithub {
 interface Held {
   kind: "read" | "post";
   payload?: StatusPayload;
-  /** Let it through: a post is appended, a read sees the list as it is now. */
-  release(): void;
+  /** Let it through: a post is appended; a read sees the list as it is now,
+   *  or — with `asOf` — only its first `asOf` entries, a list that has not yet
+   *  caught up with what was posted. */
+  release(asOf?: number): void;
   /** Answer it with an error, GitHub untouched. */
   fail(error: string): void;
   /** A post that lands on GitHub and is reported failed anyway. */
@@ -507,16 +488,28 @@ interface Machine {
   idle(): Promise<boolean>;
 }
 
-async function microtasks(): Promise<void> {
-  for (let i = 0; i < 200; i += 1) await Promise.resolve();
-}
-
 function machine(github: MemoryGithub, runTag: string): Machine {
   const waiting: Held[] = [];
+  /** Who is waiting for the poster's next call, if anyone. */
+  let onCall: (() => void) | undefined;
+  const offer = (held: Held): void => {
+    waiting.push(held);
+    onCall?.();
+  };
+  /** Resolves when a call is held — at once if one already is. */
+  const called = (): Promise<"called"> =>
+    waiting.length > 0
+      ? Promise.resolve("called")
+      : new Promise((resolve) => {
+          onCall = () => {
+            onCall = undefined;
+            resolve("called");
+          };
+        });
   const forge: Forge = {
     postStatus: ({ payload }) =>
       new Promise((resolve) => {
-        waiting.push({
+        offer({
           kind: "post",
           payload,
           release: () => {
@@ -532,9 +525,13 @@ function machine(github: MemoryGithub, runTag: string): Machine {
       }),
     listStatuses: ({ newerThan }) =>
       new Promise<ForgeOutcome<readonly RemoteStatus[]>>((resolve) => {
-        waiting.push({
+        offer({
           kind: "read",
-          release: () => resolve({ ok: true, value: github.list(newerThan) }),
+          release: (asOf) =>
+            resolve({
+              ok: true,
+              value: github.list(newerThan).filter((entry) => asOf === undefined || entry.id <= asOf),
+            }),
           fail: (error) => resolve({ ok: false, error }),
           landThenFail: () => {
             throw new Error("a read does not land");
@@ -559,9 +556,23 @@ function machine(github: MemoryGithub, runTag: string): Machine {
     backoffBaseMs: 1_000,
     backoffCapMs: 1_000,
   });
+  /** Resolves when the poster's own queue has finished. A held call keeps it
+   *  open, so this resolving means nothing is held. */
+  const quiet = async (): Promise<"quiet"> => {
+    for (;;) {
+      const queue = poster.settle();
+      await queue;
+      if (poster.settle() === queue) return "quiet";
+    }
+  };
+  /** Whichever comes first: the poster's next call, or its queue finishing
+   *  without one. */
+  const nextOrQuiet = async (): Promise<Held | undefined> => {
+    await Promise.race([called(), quiet()]);
+    return waiting.shift();
+  };
   const next = async (): Promise<Held> => {
-    await microtasks();
-    const held = waiting.shift();
+    const held = await nextOrQuiet();
     if (held === undefined) throw new Error(`${runTag} made no call`);
     return held;
   };
@@ -578,15 +589,15 @@ function machine(github: MemoryGithub, runTag: string): Machine {
     },
     drain: async () => {
       for (;;) {
-        await microtasks();
-        const held = waiting.shift();
+        const held = await nextOrQuiet();
         if (held === undefined) return;
         held.release();
       }
     },
     idle: async () => {
-      await microtasks();
-      return waiting.length === 0;
+      if (waiting.length > 0) return false;
+      const first = await Promise.race([called(), quiet()]);
+      return first === "quiet" && waiting.length === 0;
     },
   };
 }
@@ -595,6 +606,30 @@ const C = "ci::unit@x86_64-linux";
 const RUNNING = payload({ context: C, state: "pending", description: "Running: .ci/x/u.log" });
 const PASSED = payload({ context: C, state: "success", description: "Succeeded (1s): .ci/x/u.log" });
 const FAILED = payload({ context: C, state: "failure", description: "Failed (1s): .ci/x/u.log" });
+/** A second context, for the cases about more than one lane. */
+const D = "ci::nix@x86_64-linux";
+const D_RUNNING = payload({ context: D, state: "pending", description: "Running: .ci/x/n.log" });
+const D_PASSED = payload({ context: D, state: "success", description: "Succeeded (1s): .ci/x/n.log" });
+
+/**
+ * A on context `C` with a superseded result on top of B's: A read alone, B
+ * started and finished, then A's post landed. A's next call is its check read.
+ */
+async function buriedUnderA(github: MemoryGithub): Promise<{ a: Machine; b: Machine }> {
+  const a = machine(github, "aaaa");
+  const b = machine(github, "bbbb");
+  a.poster.post(RUNNING);
+  await a.step("post");
+  a.poster.post(FAILED);
+  await a.step("read");
+  const aPost = await a.next();
+  b.poster.post(RUNNING);
+  await b.step("post");
+  b.poster.post(PASSED);
+  await b.step("read", "post", "read");
+  aPost.release();
+  return { a, b };
+}
 
 /** The run and state of an entry, which is what a test about order compares. */
 function said(entry: RemoteStatus | undefined): string {
@@ -908,5 +943,161 @@ describe("StatusPoster — the later attempt decides", () => {
     await b.step("read", "post", "read");
     expect(await finalized).toEqual([]);
     expect(said(github.top())).toBe("bbbb.1.2 success");
+  });
+
+  it("an attempt whose first entry is its result is the newest when it lands later, and the other yields", async () => {
+    const github = new MemoryGithub();
+    const a = machine(github, "aaaa");
+    const b = machine(github, "bbbb");
+    a.poster.post(RUNNING);
+    await a.step("post");
+    // B's `pending` is replaced before it is sent: its first entry is its result.
+    b.poster.post(RUNNING);
+    b.poster.post(PASSED);
+    await b.step("read", "post", "read");
+    expect(github.by("bbbb").map(said)).toEqual(["bbbb.1.2 success"]);
+    a.poster.post(FAILED);
+    await a.step("read");
+    expect(await a.idle()).toBe(true);
+    expect(said(github.top())).toBe("bbbb.1.2 success");
+  });
+
+  it("a context a later attempt took over is not pending for this run, so an interrupt posts nothing there", async () => {
+    const github = new MemoryGithub();
+    const a = machine(github, "aaaa");
+    const b = machine(github, "bbbb");
+    a.poster.post(RUNNING);
+    await a.step("post");
+    expect(a.poster.pendingContexts()).toEqual([C]);
+    b.poster.post(RUNNING);
+    await b.step("post");
+    a.poster.post(FAILED);
+    await a.step("read");
+    expect(await a.idle()).toBe(true);
+    expect(a.poster.pendingContexts()).toEqual([]);
+  });
+
+  it("two contexts due in one flush share one read before the posts and one after", async () => {
+    const github = new MemoryGithub();
+    const a = machine(github, "aaaa");
+    a.poster.post(RUNNING);
+    a.poster.post(D_RUNNING);
+    await a.step("post", "post");
+    a.poster.post(PASSED);
+    a.poster.post(D_PASSED);
+    await a.step("read", "post", "post", "read");
+    expect(await a.idle()).toBe(true);
+    expect([said(github.top(C)), said(github.top(D))]).toEqual([
+      "aaaa.1.2 success",
+      "aaaa.1.2 success",
+    ]);
+    expect(a.poster.health().owed).toEqual([]);
+  });
+
+  it("a check read that does not hold the result just posted confirms nothing; the retry's read does", async () => {
+    jest.useFakeTimers();
+    const github = new MemoryGithub();
+    const a = machine(github, "aaaa");
+    a.poster.post(RUNNING);
+    await a.step("post");
+    a.poster.post(PASSED);
+    await a.step("read", "post");
+    // The list has not caught up: it holds the pending, not the result.
+    (await a.next()).release(1);
+    expect(await a.idle()).toBe(true);
+    expect(a.poster.health().owed).toEqual([
+      {
+        context: C,
+        lastError:
+          "posted; could not confirm no later run reports this lane: the list does not show it yet",
+        attempts: 1,
+      },
+    ]);
+    await advanceTimersByTimeAsync(1_000);
+    await a.step("read");
+    expect(await a.idle()).toBe(true);
+    expect(a.poster.health().owed).toEqual([]);
+  });
+
+  it("a read that does not hold a copy just posted sends no second copy; the retry's read settles it", async () => {
+    jest.useFakeTimers();
+    const github = new MemoryGithub();
+    const { a } = await buriedUnderA(github);
+    await a.step("read", "post");
+    // The re-read is a list from before the copy landed.
+    (await a.next()).release(github.entries.length - 1);
+    expect(await a.idle()).toBe(true);
+    // A's pending, B's pending and result, A's result, and ONE copy.
+    expect(github.entries.filter((entry) => entry.context === C)).toHaveLength(5);
+    expect(a.poster.health().owed[0]?.lastError).toBe(
+      "a later run's result sits under an older one and odu could not put it back: the list does not show it yet",
+    );
+    await advanceTimersByTimeAsync(1_000);
+    await a.step("read");
+    expect(await a.idle()).toBe(true);
+    expect(said(github.top())).toBe("bbbb.1.2 success");
+    expect(a.poster.health().owed).toEqual([]);
+  });
+
+  it("a copy that fails to post is owed under its own reason, and the backoff retry lands it", async () => {
+    jest.useFakeTimers();
+    const github = new MemoryGithub();
+    const { a } = await buriedUnderA(github);
+    await a.step("read");
+    (await a.next()).fail("HTTP 502");
+    expect(await a.idle()).toBe(true);
+    expect(a.poster.health().owed).toEqual([
+      {
+        context: C,
+        lastError:
+          "a later run's result sits under an older one and odu could not put it back: HTTP 502",
+        attempts: 1,
+      },
+    ]);
+    expect(a.lines.some((line) => line.includes("status post failed"))).toBe(false);
+    await advanceTimersByTimeAsync(1_000);
+    await a.step("read", "post", "read");
+    expect(await a.idle()).toBe(true);
+    expect(said(github.top())).toBe("bbbb.1.2 success");
+    expect(a.poster.health().owed).toEqual([]);
+  });
+
+  it("a repair that cannot finish fails the result due beside it with the reason, and does not strand it", async () => {
+    jest.useFakeTimers();
+    const github = new MemoryGithub();
+    const { a } = await buriedUnderA(github);
+    await a.step("read");
+    (await a.next()).fail("HTTP 502"); // C's copy
+    expect(await a.idle()).toBe(true);
+    // A's other lane finishes while C is still on the backoff.
+    a.poster.post(D_RUNNING);
+    await a.step("post");
+    a.poster.post(D_PASSED);
+    await a.step("read");
+    (await a.next()).fail("HTTP 502"); // C's copy again, in D's flush
+    expect(await a.idle()).toBe(true);
+    const owedD = a.poster.health().owed.find((owed) => owed.context === D);
+    expect(owedD?.lastError).toContain("could not read GitHub's statuses");
+    expect(owedD?.attempts).toBe(1);
+    // D is on the backoff, not stranded: the next wake posts it.
+    await advanceTimersByTimeAsync(1_000);
+    await a.drain();
+    expect([said(github.top(C)), said(github.top(D))]).toEqual([
+      "bbbb.1.2 success",
+      "aaaa.1.2 success",
+    ]);
+    expect(a.poster.health().owed).toEqual([]);
+  });
+
+  it("finalize's last read failing adds no debt for a lane already read back", async () => {
+    const github = new MemoryGithub();
+    const a = machine(github, "aaaa");
+    a.poster.post(RUNNING);
+    await a.step("post");
+    a.poster.post(PASSED);
+    await a.step("read", "post", "read");
+    const finalized = a.poster.finalize();
+    (await a.next()).fail("HTTP 502");
+    expect(await finalized).toEqual([]);
   });
 });

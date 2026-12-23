@@ -205,7 +205,9 @@ function contract(label: string, make: () => Forge): void {
  * a list that never ends. Every call's argv is kept, so a test can say which
  * pages were asked for.
  */
-function pagedGh(list: { count: number } | { endless: true }): () => string[] {
+function pagedGh(
+  list: { count: number } | { endless: true } | { pages: unknown[][] },
+): () => string[] {
   const dir = mkdtempSync(join(tmpdir(), "odu-forge-paged-"));
   trash.push(dir);
   const calls = join(dir, "calls.txt");
@@ -219,11 +221,14 @@ function pagedGh(list: { count: number } | { endless: true }): () => string[] {
       })),
     );
   // Pages written up front, so the fake is a `cat`: the cap case reads fifty.
-  const pages =
-    "endless" in list ? 1 : Math.ceil(list.count / STATUS_PAGE_SIZE);
-  for (let p = 1; p <= pages; p++) {
-    const top = "endless" in list ? 1_000_000 : list.count - (p - 1) * STATUS_PAGE_SIZE;
-    writeFileSync(join(dir, `page-${p}.json`), page(top));
+  if ("pages" in list) {
+    list.pages.forEach((rows, i) => writeFileSync(join(dir, `page-${i + 1}.json`), JSON.stringify(rows)));
+  } else {
+    const pages = "endless" in list ? 1 : Math.ceil(list.count / STATUS_PAGE_SIZE);
+    for (let p = 1; p <= pages; p++) {
+      const top = "endless" in list ? 1_000_000 : list.count - (p - 1) * STATUS_PAGE_SIZE;
+      writeFileSync(join(dir, `page-${p}.json`), page(top));
+    }
   }
   const bin = join(dir, "gh");
   writeFileSync(
@@ -273,6 +278,32 @@ describe("ghForge's statuses list", () => {
     );
     // Page 2 holds ids 150…51, so page 3 is never asked for.
     expect(pages()).toEqual(["1", "2"]);
+  });
+
+  it("reads an entry once when one arriving between two page reads pushes the rest down", async () => {
+    const row = (id: number) => ({ id, context: "ci::n@x", state: "success", description: `d${id}` });
+    const ids = (from: number, to: number) =>
+      Array.from({ length: from - to + 1 }, (_, i) => row(from - i));
+    // 250 entries when page 1 is read; one more arrives before page 2, so page
+    // 2 starts with the last entry page 1 already gave.
+    pagedGh({ pages: [ids(250, 151), ids(151, 52), ids(51, 1)] });
+    const listed = await list();
+    expect(listed.ok).toBe(true);
+    if (!listed.ok) return;
+    expect(listed.value.map((one) => one.id)).toEqual(Array.from({ length: 250 }, (_, i) => 250 - i));
+  });
+
+  it("refuses a list holding an entry without an id, rather than answering it short", async () => {
+    pagedGh({
+      pages: [
+        [
+          { id: 2, context: "ci::n@x", state: "success", description: "d2" },
+          { context: "ci::n@x", state: "success", description: "no id" },
+        ],
+      ],
+    });
+    const listed = await list();
+    expect(listed.ok).toBe(false);
   });
 
   it("refuses a list that reaches the page cap before its end", async () => {

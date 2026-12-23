@@ -72,6 +72,16 @@ export function isRunId(value: string): boolean {
   return RUN_ID_RE.test(value);
 }
 
+/** A run id's random tail — the part after the separator, which is what tells
+ *  two runs started in one millisecond apart. A commit status names its run by
+ *  it. Throws for anything this vocabulary did not mint: a tail made up for a
+ *  string that is not a run id would name no run. */
+export function runIdTail(runId: string): string {
+  const tail = isRunId(runId) ? runId.split("-")[1] : undefined;
+  if (tail === undefined) throw new Error(`not a run id: ${JSON.stringify(runId)}`);
+  return tail;
+}
+
 /** The instant a run id encodes, or `null` when it is not one this vocabulary
  *  minted. Used for retention (an expiry that needs no manifest read) and for
  *  the newest-first listing's tiebreak. */

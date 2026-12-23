@@ -117,7 +117,7 @@ import {
   waitForRunLockFree,
   type RunLockHandle,
 } from "./checkoutLock";
-import { mintRunId } from "@odu/run-history/ids";
+import { mintRunId, runIdTail } from "@odu/run-history/ids";
 import { releaseReservation, reserveNextSeq, writeRunRecord } from "@odu/run-history/legacy/ledger";
 import { snapshotWorkingTree, treeModeFor, type WorkingTreeSnapshot } from "./workingTree";
 import { openRunHistory } from "./history";
@@ -1754,7 +1754,7 @@ async function orchestrate(
     // The `r` of every status tag: the run id's random tail, so two machines
     // posting for one commit can tell their attempts apart in GitHub's list. A
     // run with no catalog record mints one the same way.
-    runTag: (history.runId ?? mintRunId()).split("-")[1] ?? "",
+    runTag: runIdTail(history.runId ?? mintRunId()),
     // Carried from `runCommand`, which bound it: this function orchestrates a
     // run, and which forge a coordinator speaks to is startup configuration.
     forge: ctx.forge,
