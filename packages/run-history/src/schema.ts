@@ -217,6 +217,25 @@ export const RunManifestSchema = Schema.Struct({
    *     never named.
    */
   hostsFile: Schema.optionalKey(Schema.String),
+  /**
+   * Whether this run POSTS A COMMIT STATUS for each node it runs — the run's
+   * own intent, as its coordinator resolved it (a strict run without
+   * `--no-post`).
+   *
+   * A finalized retry inherits it, like the pins beside it: a run that told
+   * GitHub about its lanes has its replay tell GitHub too, and a `--no-post`
+   * run's replay stays as silent as the run was.
+   *
+   * The same three readings as {@link RunManifest.hostPins}:
+   *
+   *   - `true` — this run posted. Its replay posts.
+   *   - `false` — it did not (`--no-post`, a non-strict run). Neither does its
+   *     replay.
+   *   - ABSENT — written before odu recorded it. A replay does NOT post: such a
+   *     run cannot be told from a `--no-post` one, and the wrong guess is a
+   *     GitHub write the person declined.
+   */
+  posts: Schema.optionalKey(Schema.Boolean),
   snapshot: RunSnapshotSchema,
   build: RunBuildSchema,
   /**

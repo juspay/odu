@@ -94,6 +94,10 @@ export interface RunHistoryInit {
    *  this coordinator saw it. `""` is a real answer ("the caller's shell had
    *  none"); see `RunManifestSchema.hostsFile`. */
   hostsFile: string;
+  /** Whether this run posts a commit status per node — its own intent, so a
+   *  finalized retry can inherit it. See `RunManifestSchema.posts`; absence is
+   *  reserved for records an older build wrote. */
+  posts: boolean;
   snapshotMode: "strict" | "live";
   contentSha?: string;
   overlay?: { count: number; paths: string[] };
@@ -397,6 +401,11 @@ export function openRunHistory(init: RunHistoryInit): RunHistory {
         // finalized retry tell "the caller's shell had no `$ODU_HOSTS`" from
         // "nobody wrote down which fleet this ran against".
         hostsFile: init.hostsFile,
+        // ALWAYS written, for the same reason as the two above: absence is
+        // reserved for records an older build wrote, and is what lets a
+        // finalized retry tell "this run declined to post" from "nobody wrote
+        // down whether it posted".
+        posts: init.posts,
         snapshot: {
           mode: init.snapshotMode,
           ...(init.contentSha === undefined ? {} : { contentSha: init.contentSha }),

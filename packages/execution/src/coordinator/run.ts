@@ -976,6 +976,9 @@ async function orchestrate(
     // a replay re-reads the file, which is what makes an edited hosts file
     // visible to a retry rather than frozen into it.
     hostsFile: process.env.ODU_HOSTS ?? "",
+    // Whether this run posts — strict and not `--no-post`, as resolved above.
+    // A finalized retry replays it, so a lane re-run reports where the run did.
+    posts: ctx.posting,
     snapshotMode: ctx.treeMode === "strict" ? "strict" : "live",
     ...(ctx.snapshot?.dirty ? { contentSha: ctx.snapshot.contentSha } : {}),
     ...(ctx.snapshot === null ? {} : { overlay: ctx.snapshot.overlay }),
