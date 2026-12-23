@@ -23,6 +23,7 @@ import {
   cleanup,
   currentNixSystem,
   privateWorld,
+  stopWorldService,
   suitePortFor,
 } from "./harness";
 import { makeWebFixture } from "./webHarness";
@@ -115,15 +116,7 @@ beforeAll(() => {
 }, 600_000);
 
 afterAll(() => {
-  const cell = cli(world.root, ["surface", "get", "service"]);
-  if (cell.status === 0) {
-    const service = JSON.parse(cell.stdout) as { identity: { pid: number } };
-    try {
-      process.kill(service.identity.pid, "SIGTERM");
-    } catch {
-      /* already stopped */
-    }
-  }
+  stopWorldService(odu, world);
   cleanup(world.root);
   for (const dir of fixtures) cleanup(dir);
 });

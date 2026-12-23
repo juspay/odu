@@ -180,6 +180,30 @@ export function suitePortFor(slot: keyof typeof PORT_SLOT): number {
 }
 
 
+/**
+ * Stop the service a private world's calls reached, if one answers: ask it for
+ * its pid, then SIGTERM it. A world whose service already stopped is left as
+ * it is.
+ */
+export function stopWorldService(
+  odu: string,
+  world: { root: string; env: NodeJS.ProcessEnv },
+): void {
+  const cell = spawnSync(odu, ["surface", "get", "service"], {
+    cwd: world.root,
+    env: world.env,
+    encoding: "utf8",
+    maxBuffer: BIG,
+  });
+  if (cell.status !== 0) return;
+  const service = JSON.parse(cell.stdout) as { identity: { pid: number } };
+  try {
+    process.kill(service.identity.pid, "SIGTERM");
+  } catch {
+    /* already stopped */
+  }
+}
+
 export function hostsFile(root: string): string {
   const path = join(root, "hosts.json");
   writeFileSync(path, JSON.stringify({ [currentNixSystem()]: "localhost" }));

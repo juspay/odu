@@ -25,6 +25,7 @@ import {
   currentNixSystem,
   privateWorld,
   scratchDir,
+  stopWorldService,
   suitePortFor,
 } from "./harness";
 import { makeWebFixture, until } from "./webHarness";
@@ -104,18 +105,7 @@ beforeAll(() => {
 
 afterAll(() => {
   for (const world of machines) {
-    const cell = spawnSync(odu, ["surface", "get", "service"], {
-      env: world.env,
-      encoding: "utf8",
-    });
-    if (cell.status === 0) {
-      const service = JSON.parse(cell.stdout) as { identity: { pid: number } };
-      try {
-        process.kill(service.identity.pid, "SIGTERM");
-      } catch {
-        /* already stopped */
-      }
-    }
+    stopWorldService(odu, world);
     cleanup(world.root);
   }
   for (const dir of [...dirs, shared]) cleanup(dir);

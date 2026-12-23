@@ -1199,7 +1199,7 @@ export function Detail(props: {
                 does not post: a posting run is the ordinary case, and a run
                 recorded before odu wrote it down has no answer to give. */}
             <Show when={props.run?.posts === false}>
-              <span class="detail-actor">not posting to GitHub</span>
+              <span class="detail-posts">not posting to GitHub</span>
             </Show>
             <span class="detail-sub">{props.run?.repoRoot ?? ""}</span>
             {/* WHERE THIS RUN'S BUILDS GO (PLAN 4.1) — the bucket, linked to
