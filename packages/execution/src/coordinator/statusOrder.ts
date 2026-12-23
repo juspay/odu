@@ -72,11 +72,16 @@ export function rule(
   entries: readonly RemoteStatus[],
   own: StatusTag | null,
 ): Ruling {
-  const newest = newestAttempt(entries);
+  const attempts = attemptsOf(entries);
+  let newest: Attempt | undefined;
+  for (const attempt of attempts.values()) {
+    if (newest === undefined || attempt.position > newest.position) newest = attempt;
+  }
   const ownKey = own === null ? null : `${own.run}.${own.attempt}`;
-  const ownSeen = ownKey !== null && entries.some((entry) => keyOf(entry).key === ownKey);
   const newer =
-    newest === undefined || !ownSeen || newest.label === ownKey ? null : newest.label;
+    newest === undefined || ownKey === null || !attempts.has(ownKey) || newest.label === ownKey
+      ? null
+      : newest.label;
   const top = topOf(entries);
   const latest = newest?.latest;
   const copy =
@@ -132,7 +137,8 @@ function keyOf(entry: RemoteStatus): { key: string; seq: number } {
     : { key: `${tag.run}.${tag.attempt}`, seq: tag.seq };
 }
 
-function newestAttempt(entries: readonly RemoteStatus[]): Attempt | undefined {
+/** Every attempt on the context, by its label. */
+function attemptsOf(entries: readonly RemoteStatus[]): Map<string, Attempt> {
   const attempts = new Map<string, Attempt>();
   for (const entry of entries) {
     const { key, seq } = keyOf(entry);
@@ -147,11 +153,7 @@ function newestAttempt(entries: readonly RemoteStatus[]): Attempt | undefined {
       known.seq = seq;
     }
   }
-  let newest: Attempt | undefined;
-  for (const attempt of attempts.values()) {
-    if (newest === undefined || attempt.position > newest.position) newest = attempt;
-  }
-  return newest;
+  return attempts;
 }
 
 function topOf(entries: readonly RemoteStatus[]): RemoteStatus | undefined {

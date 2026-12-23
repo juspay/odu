@@ -203,7 +203,12 @@ type PosterPhase = "open" | "finalizing" | "closed";
 
 /** Whether a repair finished; when not, the debt reason for a result that was
  *  due beside it, saying what stopped it. */
-type Unfinished = { ok: true } | { ok: false; reason: string };
+type RepairOutcome = { ok: true } | { ok: false; reason: string };
+
+/** How a read that failed is said, in a log line and in a debt reason. */
+function unread(error: string): string {
+  return `could not read GitHub's statuses: ${error.trim()}`;
+}
 
 export class StatusPoster {
   private readonly posts = new Map<string, ContextPost>();
@@ -434,19 +439,14 @@ export class StatusPoster {
 
     const read = await this.read();
     if (!read.ok) {
-      for (const [context, post] of results) {
-        this.fail(context, post, `could not read GitHub's statuses: ${read.error}`);
-      }
-      for (const context of subjects) {
-        const post = this.posts.get(context);
-        if (post !== undefined) this.fail(context, post, read.error);
-      }
+      this.failEach(results.map(([context]) => context), unread(read.error));
+      this.failEach(subjects, read.error);
       return;
     }
     const repaired = await this.repair(subjects);
     if (!repaired.ok) {
       // A list this flush could not finish repairing decides no result.
-      for (const [context, post] of results) this.fail(context, post, repaired.reason);
+      this.failEach(results.map(([context]) => context), repaired.reason);
       return;
     }
 
@@ -471,10 +471,7 @@ export class StatusPoster {
     if (posted.size === 0 || this.currentPhase() === "closed") return;
     const check = await this.read();
     if (!check.ok) {
-      for (const context of posted) {
-        const post = this.posts.get(context);
-        if (post !== undefined) this.fail(context, post, check.error);
-      }
+      this.failEach(posted, check.error);
       return;
     }
     await this.repair(posted);
@@ -492,7 +489,7 @@ export class StatusPoster {
    * contexts this flush answers for, and every one of them leaves with an
    * outcome; any other context is only tidied when the read can speak for it.
    */
-  private async repair(subjects: Set<string>): Promise<Unfinished> {
+  private async repair(subjects: Set<string>): Promise<RepairOutcome> {
     for (;;) {
       const copies: [string, ContextPost, StatusPayload][] = [];
       for (const [context, post] of this.posts) {
@@ -530,7 +527,6 @@ export class StatusPoster {
       for (const [context, post, copy] of copies) {
         this.opts.onLine(`[odu] ${context}: putting the newest attempt's ${copy.state} back on top`);
         const after = this.highestId;
-        post.sent = true;
         if (post.owed?.kind !== "repair") post.owed = { kind: "repair" };
         subjects.add(context);
         const result = await this.send(copy);
@@ -543,11 +539,7 @@ export class StatusPoster {
         post.owed = { kind: "repair", copy: { payload: copy, after } };
       }
       if (failed !== undefined) {
-        const detail = `the copy for ${failed.context} did not post: ${failed.error}`;
-        for (const context of subjects) {
-          const post = this.posts.get(context);
-          if (post !== undefined && post.owed !== undefined) this.fail(context, post, detail);
-        }
+        this.failEach(subjects, `the copy for ${failed.context} did not post: ${failed.error}`);
         return {
           ok: false,
           reason: `not posted: odu could not put a later run's result back on top of ${failed.context} first (${failed.error})`,
@@ -555,11 +547,8 @@ export class StatusPoster {
       }
       const again = await this.read();
       if (!again.ok) {
-        for (const context of subjects) {
-          const post = this.posts.get(context);
-          if (post !== undefined && post.owed !== undefined) this.fail(context, post, again.error);
-        }
-        return { ok: false, reason: `could not read GitHub's statuses: ${again.error.trim()}` };
+        this.failEach(subjects, again.error);
+        return { ok: false, reason: unread(again.error) };
       }
     }
   }
@@ -591,6 +580,14 @@ export class StatusPoster {
     if (moved) this.ensureWake(post);
     else this.fail(context, post, result.error);
     return false;
+  }
+
+  /** {@link fail} for each of `contexts` that still owes something. */
+  private failEach(contexts: Iterable<string>, detail: string): void {
+    for (const context of contexts) {
+      const post = this.posts.get(context);
+      if (post !== undefined) this.fail(context, post, detail);
+    }
   }
 
   /** Record a failed try at what `post` owes, worded by its kind, and retry on
@@ -629,16 +626,15 @@ export class StatusPoster {
       `gh timed out after ${timeoutMs}ms`,
     );
     if (!listed.ok) {
-      this.opts.onLine(`[odu] could not read GitHub's statuses: ${listed.error.trim()}`);
+      this.opts.onLine(`[odu] ${unread(listed.error)}`);
       return listed;
     }
+    const since = this.highestId;
     for (const entry of listed.value) {
-      if (this.highestId !== undefined && entry.id <= this.highestId) continue;
+      if (since !== undefined && entry.id <= since) continue;
       const entries = this.listed.get(entry.context);
       if (entries === undefined) this.listed.set(entry.context, [entry]);
       else entries.push(entry);
-    }
-    for (const entry of listed.value) {
       if (this.highestId === undefined || entry.id > this.highestId) this.highestId = entry.id;
     }
     return { ok: true };
