@@ -168,6 +168,10 @@ export const PORT_SLOT = {
   starter: 24,
   /** `rerun-status.e2e.test.ts` — posting runs, re-run, against a fake GitHub. */
   rerunStatus: 25,
+  /** `two-machines-status.e2e.test.ts` — two services standing in for two
+   *  machines that post statuses for one commit to one fake GitHub. */
+  twoMachinesA: 26,
+  twoMachinesB: 27,
 } as const;
 
 /** The port for one named slot in THIS suite's block. */

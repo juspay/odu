@@ -97,6 +97,10 @@ On the board, **History** on the run list shows every run. **Maintenance** impor
 
 A run on a clean commit posts a `<recipe>@<platform>` commit status for each node, with the `gh` credentials the service has. `odu ci protect` makes those contexts the branch's required checks.
 
+Each status description ends with a run tag, `[<run>.<attempt>.<n>]`. When two machines run one commit, the attempt GitHub saw start later decides what each context shows, and the earlier attempt drops its result. This holds for machines on this version of odu.
+
+> A machine that stops between posting a result and checking the list can leave an older result on top. A machine on an older odu follows no order at all.
+
 A retry reports each node it runs when the run it retries posted, so a lane that passes on its retry turns green on GitHub. A retry of a `--no-post` run stays silent, and so does a retry of a run recorded before odu kept this. The board shows **not posting to GitHub** on a run that posts nothing, and `run_read` and `run_wait` return it as `posts`.
 
 ```sh

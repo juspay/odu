@@ -308,7 +308,15 @@ Three checks, every time, from the wait answer or the board row:
   commit.
 - **`reportingDebt` — statuses that did not land.** Debt never blocks settle
   (the test verdict is the truth), but an unwritten required context is what
-  blocks a merge. A green run with debt is not a green PR; report it.
+  blocks a merge. A green run with debt is not a green PR; report it. A lane
+  whose result odu posted but could not confirm is debt too ("posted; could not
+  confirm no later run reports this lane").
+- **Two machines on one commit: the later attempt decides.** Every status
+  description ends with a run tag, ` [<run>.<attempt>.<n>]`. Where two odu
+  machines run one commit, the attempt GitHub saw start later decides each
+  context: the earlier one drops its result rather than post over it. A lane
+  that shows another run's result is not debt. A machine on an older odu follows
+  no such rule.
 
 And say `passed` only from `settled: true`.
 

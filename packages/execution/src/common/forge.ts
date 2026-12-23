@@ -43,12 +43,20 @@ export interface StatusPayload {
   description: string;
 }
 
-/** One remote status as returned by GET …/commits/{sha}/status. */
+/** One entry of GitHub's list of statuses for a commit (GET …/statuses/{sha}).
+ *  `id` is GitHub's, and rises with arrival: the list is append-only, and the
+ *  entry with the highest id for a context is what GitHub shows. */
 export interface RemoteStatus {
+  id: number;
   context: string;
   state: string;
   description: string;
 }
+
+/** Entries per page of the statuses list — GitHub's maximum. */
+export const STATUS_PAGE_SIZE = 100;
+/** Pages read before a list is refused rather than answered short. */
+export const STATUS_PAGE_CAP = 50;
 
 /** A call that has no answer beyond whether it worked. */
 export type ForgeResult = { ok: true } | { ok: false; error: string };
@@ -83,9 +91,15 @@ export interface Forge {
   postStatus(
     request: ForgeRepo & { sha: string; payload: StatusPayload },
   ): Promise<ForgeResult>;
-  /** Every status a commit carries, newest first, one per context. */
+  /**
+   * Every entry of a commit's statuses list, newest first, with GitHub's ids —
+   * every entry, not one per context. With `newerThan`, only the entries above
+   * that id, and paging stops at the first page that holds it. A list that
+   * reaches {@link STATUS_PAGE_CAP} pages before its end (or that id) is
+   * refused: a short answer would read as "nothing newer".
+   */
   listStatuses(
-    request: ForgeRepo & { sha: string },
+    request: ForgeRepo & { sha: string; newerThan?: number },
   ): Promise<ForgeOutcome<readonly RemoteStatus[]>>;
   /** The repository's default branch. */
   defaultBranch(request: ForgeRepo): Promise<ForgeOutcome<string>>;
@@ -129,21 +143,21 @@ export function ghForge(opts: { timeoutMs?: number } = {}): Forge {
       ).then((result) => (result.ok ? { ok: true } : result)),
 
     listStatuses: async (request) => {
-      const out: RemoteStatus[] = [];
-      const seen = new Set<string>();
-      // Bound pages so a pathological history cannot hang seed forever.
-      const maxPages = 50;
-      for (let page = 1; page <= maxPages; page++) {
+      // GitHub's list is append-only and newest first, so a caller that has
+      // already read up to `newerThan` needs only the pages above it: the
+      // first page holding an id it has is the last page asked for.
+      const byId = new Map<number, RemoteStatus>();
+      for (let page = 1; page <= STATUS_PAGE_CAP; page++) {
         const result = await runGh(
           [
             "api",
-            `${repoArg(request)}/statuses/${request.sha}?per_page=100&page=${page}`,
+            `${repoArg(request)}/statuses/${request.sha}?per_page=${STATUS_PAGE_SIZE}&page=${page}`,
           ],
           { captureStdout: true, timeoutMs },
         );
         if (!result.ok) return { ok: false, error: result.error };
         const trimmed = result.stdout.trim();
-        if (trimmed === "") break;
+        if (trimmed === "") return { ok: true, value: newestFirst(byId) };
         let parsed: unknown;
         try {
           parsed = JSON.parse(trimmed);
@@ -153,16 +167,29 @@ export function ghForge(opts: { timeoutMs?: number } = {}): Forge {
             error: "gh answered something that is not JSON",
           };
         }
-        if (!Array.isArray(parsed) || parsed.length === 0) break;
+        if (!Array.isArray(parsed)) {
+          return { ok: false, error: "gh answered something that is not a list" };
+        }
+        let reached = false;
         for (const item of parsed) {
           const row = remoteStatusFromItem(item);
-          if (row === null || seen.has(row.context)) continue;
-          seen.add(row.context);
-          out.push(row);
+          if (row === null) continue;
+          if (request.newerThan !== undefined && row.id <= request.newerThan) {
+            reached = true;
+            continue;
+          }
+          // Keyed by id: an entry that arrives between two page reads pushes
+          // the rest down, so a page can repeat the one above it.
+          byId.set(row.id, row);
         }
-        if (parsed.length < 100) break;
+        if (reached || parsed.length < STATUS_PAGE_SIZE) {
+          return { ok: true, value: newestFirst(byId) };
+        }
       }
-      return { ok: true, value: out };
+      return {
+        ok: false,
+        error: `more than ${STATUS_PAGE_CAP * STATUS_PAGE_SIZE} statuses to read for this commit`,
+      };
     },
 
     defaultBranch: async (request) => {
@@ -275,6 +302,10 @@ function remoteStatusFromItem(item: unknown): RemoteStatus | null {
   const state = typeof row.state === "string" ? row.state : "";
   const description =
     typeof row.description === "string" ? row.description : "";
-  if (context === "") return null;
-  return { context, state, description };
+  if (context === "" || typeof row.id !== "number") return null;
+  return { id: row.id, context, state, description };
+}
+
+function newestFirst(byId: ReadonlyMap<number, RemoteStatus>): RemoteStatus[] {
+  return [...byId.values()].sort((a, b) => b.id - a.id);
 }

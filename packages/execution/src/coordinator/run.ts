@@ -117,6 +117,7 @@ import {
   waitForRunLockFree,
   type RunLockHandle,
 } from "./checkoutLock";
+import { mintRunId } from "@odu/run-history/ids";
 import { releaseReservation, reserveNextSeq, writeRunRecord } from "@odu/run-history/legacy/ledger";
 import { snapshotWorkingTree, treeModeFor, type WorkingTreeSnapshot } from "./workingTree";
 import { openRunHistory } from "./history";
@@ -1750,6 +1751,10 @@ async function orchestrate(
     repo: github?.repo ?? "",
     sha,
     enabled: ctx.posting,
+    // The `r` of every status tag: the run id's random tail, so two machines
+    // posting for one commit can tell their attempts apart in GitHub's list. A
+    // run with no catalog record mints one the same way.
+    runTag: (history.runId ?? mintRunId()).split("-")[1] ?? "",
     // Carried from `runCommand`, which bound it: this function orchestrates a
     // run, and which forge a coordinator speaks to is startup configuration.
     forge: ctx.forge,
@@ -2589,8 +2594,8 @@ async function orchestrate(
 
   /** Hand the process to `shutdown` and never come back.
    *
-   *  Between `serveSocket` and the lane loop there are now awaits — `poster.seed`'s
-   *  GitHub round trip, and the venue claim itself — and the socket, the signal
+   *  Between `serveSocket` and the lane loop there are awaits — the venue
+   *  claim above all — and the socket, the signal
    *  handlers and `run.cancel` are all live across them. So a teardown can begin
    *  mid-window, and `shutdown` is the ONLY terminal owner once it has: it
    *  finalizes posted statuses, writes the record from the snapshot it took at
@@ -3652,14 +3657,6 @@ async function orchestrate(
 
   // ── venue claim: one free machine per platform, lock held for the run ──
   //
-  // Read-before-write ahead of the first post: contexts GitHub already shows in
-  // the desired state become no-ops (eliminates the restart "pending wave").
-  // Started ALONGSIDE the claim rather than ahead of it — the two share nothing,
-  // and one is a GitHub round trip while the other is minutes of ssh. The only
-  // real constraint is that the seed precede the first POST, which is
-  // `startSetup`'s `running` transition, so that is where the join is.
-  const seeded =
-    ctx.posting && github !== null ? poster.seed() : Promise.resolve();
   // Claim every original public log before any independently ready primary
   // can emit a frame. Shard-private logs are claimed with their later topology.
   for (const id of store.get().order) logs.claim(id);
@@ -3682,8 +3679,8 @@ async function orchestrate(
     platformsToClaim,
     async (platform) => {
       // Start every platform claim now. Its result is consumed independently
-      // below, after the reporter seed, so a ready Darwin lane does not wait
-      // for a cold Linux pool (or vice versa) before doing useful work.
+      // below, so a ready Darwin lane does not wait for a cold Linux pool (or
+      // vice versa) before doing useful work.
       const pending = claimOne({
         repoRoot,
         pools: resolvedPools,
@@ -3695,7 +3692,6 @@ async function orchestrate(
         onLine: setupLine,
         resolveDrvPath: laneRunnerDrvPath,
       });
-      await seeded;
       if (!shuttingDown) startSetup(platform);
       return await pending;
     },
@@ -3707,9 +3703,8 @@ async function orchestrate(
       acceptClaim(platform, outcome, earlyTasksFor(platform));
     },
   );
-  await seeded;
-  // A cancel during that round trip must not go on to stamp `_ci-setup` running
-  // (posting `pending` to GitHub *after* the interrupt statuses) on a
+  // A teardown that has already begun must not go on to stamp `_ci-setup`
+  // running (posting `pending` to GitHub *after* the interrupt statuses) on a
   // coordinator that is already exiting.
   if (shuttingDown) {
     // Each outstanding claim's own continuation releases a handle that arrives
