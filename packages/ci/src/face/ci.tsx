@@ -521,17 +521,19 @@ export function CiFace(props: CiFaceProps): JSX.Element {
           selectors: [...current.scope.selectors],
           platforms: [...current.scope.platforms],
           noDeps: current.scope.noDeps,
-          // A checkout with no GitHub origin cannot post commit statuses, and
-          // the coordinator REFUSES a posting run there rather than quietly
-          // dropping the reporting. That refusal is right for `odu ci run`,
-          // where a person may simply not have configured a remote yet. It is
-          // wrong HERE: this button repeats a run that already ran in this
-          // checkout, which means it ran with posting off — so asking for it
-          // with posting on is not repeating it, it is asking for something odu
-          // will decline for a reason nobody can act on from this page. `repo`
-          // is the row's own word for "this checkout has a GitHub origin", so
-          // the browser says what it is already holding rather than finding out.
-          ...(current.repo === null ? { noPost: true } : {}),
+          // This button REPEATS a run, so it posts exactly when that run did.
+          // The row says so in `posts` for every run recorded since odu wrote
+          // it down. A run recorded before then has no `posts`, and the row's
+          // `repo` is the next best word: a checkout with no GitHub origin
+          // cannot have posted, and the coordinator REFUSES a posting run there
+          // — right for `odu ci run`, where a person may not have configured a
+          // remote yet, and wrong here, where it would decline a repeat for a
+          // reason nobody can act on from this page.
+          ...(current.posts === undefined
+            ? current.repo === null
+              ? { noPost: true }
+              : {}
+            : { noPost: !current.posts }),
         }),
         (receipt) =>
           receipt.accepted

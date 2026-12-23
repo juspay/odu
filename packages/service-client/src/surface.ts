@@ -231,8 +231,14 @@ export const HOST_CONTRACT_VERSION = "2.5";
  *      therefore reads the fleet only while every machine can take its lock;
  *      a 2.8 reader on a 2.7 daemon never sees the value. The same answer as
  *      `probing` in 2.6: update the reader.
+ * 2.9: a run's `posts` — whether it posts a commit status per node, and so
+ *      whether its re-run does — on a board row and on `run_read`/`run_wait`.
+ *      One optional output field on each; additive. A 2.8 reader ignores it;
+ *      a 2.9 reader on a 2.8 daemon reads it as ABSENT, the answer it gives
+ *      for a run recorded before the field, and the board keeps its older
+ *      rule for **Run again**.
  */
-export const CI_CONTRACT_VERSION = "2.8";
+export const CI_CONTRACT_VERSION = "2.9";
 
 /**
  * THE RUNS' VERSION THAT INTRODUCED `log_read`'s `stream`, named because one
@@ -816,6 +822,13 @@ export const RunRowSchema = Schema.Struct({
    * not grant or withhold anything.
    */
   actor: Schema.optionalKey(Schema.String),
+  /**
+   * Whether this run POSTS A COMMIT STATUS for each node it runs. A finalized
+   * retry inherits it, so this is also whether a re-run of it reports to
+   * GitHub. `optionalKey`: a run recorded before odu wrote it down is a row
+   * WITHOUT the field, which a reader must not read as either answer.
+   */
+  posts: Schema.optionalKey(Schema.Boolean),
   /** A cursor positioned at the row's own reading of the journal, so a caller
    *  that starts watching from the board resumes rather than replaying. */
   cursor: Schema.String,
@@ -1448,6 +1461,12 @@ const AttentionAnswerSchema = Schema.Struct({
    * field.
    */
   actor: Schema.optionalKey(Schema.String),
+  /**
+   * Whether this run POSTS A COMMIT STATUS for each node it runs, and so
+   * whether a re-run of it does. On the answer for the reason `actor` is.
+   * Absent for a run recorded before the field.
+   */
+  posts: Schema.optionalKey(Schema.Boolean),
   /**
    * WHERE THIS RUN PUSHED WHAT IT BUILT (PLAN 4.1) — the bucket a green run
    * warmed, or the sentence saying why it warmed nothing.

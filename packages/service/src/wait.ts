@@ -138,6 +138,7 @@ export function answerOf(attention: Attention): AttentionAnswer {
     })),
     endpoint: attention.endpoint,
     ...(attention.actor === undefined ? {} : { actor: attention.actor }),
+    ...(attention.posts === undefined ? {} : { posts: attention.posts }),
     // THE ONE PLACE THIS FILE COMPUTES ANYTHING ABOUT A PUSH, and it is an
     // addition rather than a reading: the payload holds the two counts apart
     // (`stored`, `present`) and the ANSWER has published their sum as `paths`

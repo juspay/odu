@@ -76,6 +76,11 @@ const LEDGER: ContractLedger = {
   // five literals refuse an error row". A 2.8 reader on a 2.7 daemon never sees
   // the value. Same shape as `probing` in 2.6.
   "2.8": "1622fab2fb9d5ef0",
+  // 2.9 — a run's `posts` on a run row and on a wait/read answer: whether it
+  // posts a commit status per node, which a relaunched retry inherits. One
+  // optional output field on each; additive, so MINOR. Absent means a run
+  // recorded before the field, and a 2.8 daemon's answers read the same way.
+  "2.9": "6c85cb96afcc1f2c",
 };
 
 describe("the ci row's contract", () => {

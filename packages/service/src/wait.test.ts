@@ -203,6 +203,26 @@ describe("run.read", () => {
     expect(before.success.actor).toBeUndefined();
   });
 
+  it("answers whether the run posts, and says nothing for a record that predates it", async () => {
+    const w = open();
+    const catalog = { root: w.catalogRoot };
+    const readPosts = async (posts?: boolean) => {
+      const fixture = registerFixtureRun(w, {
+        repoRoot: `/code/${String(posts)}`,
+        sha: SHA,
+        ...(posts === undefined ? {} : { posts }),
+      });
+      const read = await run(readRun({ runId: fixture.runId }, { catalog }));
+      const waited = await run(waitForRun({ runId: fixture.runId, deadlineMs: 0 }, { catalog }));
+      if (read._tag !== "Success" || waited._tag !== "Success") throw new Error("refused");
+      expect("posts" in waited.success).toBe("posts" in read.success);
+      return { present: "posts" in read.success, posts: read.success.posts, waited: waited.success.posts };
+    };
+    expect(await readPosts(true)).toEqual({ present: true, posts: true, waited: true });
+    expect(await readPosts(false)).toEqual({ present: true, posts: false, waited: false });
+    expect(await readPosts()).toEqual({ present: false, posts: undefined, waited: undefined });
+  });
+
   it("returns at once for a run that is still going, rather than holding", async () => {
     // The whole difference between the two verbs: this one does not hold the
     // call open. A read of a live run answers `still_running` immediately —

@@ -1194,6 +1194,13 @@ export function Detail(props: {
                 <span class="detail-actor">{`started by ${actor()}`}</span>
               )}
             </Show>
+            {/* A run that tells GitHub nothing — and so a re-run of it tells
+                GitHub nothing either. Said only when the run RECORDED that it
+                does not post: a posting run is the ordinary case, and a run
+                recorded before odu wrote it down has no answer to give. */}
+            <Show when={props.run?.posts === false}>
+              <span class="detail-actor">not posting to GitHub</span>
+            </Show>
             <span class="detail-sub">{props.run?.repoRoot ?? ""}</span>
             {/* WHERE THIS RUN'S BUILDS GO (PLAN 4.1) — the bucket, linked to
                 its own page, or the one sentence saying why nothing is being

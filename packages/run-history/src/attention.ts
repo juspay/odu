@@ -197,6 +197,13 @@ export interface Attention {
   actor?: string;
 
   /**
+   * Whether this run POSTS A COMMIT STATUS for each node it runs — and so
+   * whether a re-run of it will. Absent for a run recorded before the field,
+   * which is not the same as a run that declined to post.
+   */
+  posts?: boolean;
+
+  /**
    * WHERE THIS RUN PUSHED WHAT IT BUILT (PLAN 4.1), and how much landed.
    *
    * Absent for a run recorded before the field, which is NOT the same as a
@@ -710,6 +717,9 @@ export function attentionFor(
     // absent: a run recorded before the field has no actor, which is a
     // different answer from "the machine's own owner".
     ...(manifest?.actor === undefined ? {} : { actor: manifest.actor }),
+    // Whether it posts, straight off the manifest. Absent stays absent: an
+    // older record does not know, and a reader must not guess either way.
+    ...(manifest?.posts === undefined ? {} : { posts: manifest.posts }),
     // WHERE THIS RUN PUSHED, and how much it landed (PLAN 4.1): the target
     // off the manifest, the counts summed over the journal's own events. Both
     // survive the coordinator, which is the point of recording them.

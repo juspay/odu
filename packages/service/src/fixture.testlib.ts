@@ -89,6 +89,9 @@ export function registerFixtureRun(
     parentRunId?: string | null;
     /** Who started it, when a suite is about PLAN 4.4's record. */
     actor?: string;
+    /** Whether it posts statuses. Absent writes a record without the key —
+     *  what a build before the field left. */
+    posts?: boolean;
     /** Where this run pushed, when a suite is about PLAN 4.1's record. */
     push?: {
       target: { substituter: string; bucket: string; tokenId: string } | null;
@@ -119,6 +122,7 @@ export function registerFixtureRun(
       parentRunId: opts.parentRunId ?? null,
       requestId: null,
       ...(opts.actor === undefined ? {} : { actor: opts.actor }),
+      ...(opts.posts === undefined ? {} : { posts: opts.posts }),
       ...(opts.push === undefined ? {} : { push: opts.push }),
       ...(opts.branch === undefined ? {} : { branch: opts.branch }),
     },

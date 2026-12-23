@@ -17,6 +17,9 @@ Feature: Retrying a run that has already finished
     Then the board lists two runs of the fixture project
     When I open the run on the board that is not this one
     Then the header reads "replay of"
+    # The parent did not post, and the replay inherits that through the real
+    # binary rather than deciding afresh.
+    And the header reads "not posting to GitHub"
     And there should be no page errors
 
   Scenario: Run again starts a new run at the same commit

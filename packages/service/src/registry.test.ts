@@ -99,6 +99,21 @@ describe("the run registry", () => {
     expect(registry.row(run.runId)?.branch).toBe("feature/x");
   });
 
+  it("says whether the run posts, and nothing for a record that predates it", () => {
+    const w = open();
+    const posting = registerFixtureRun(w, { repoRoot: "/code/a", sha: "a".repeat(40), posts: true });
+    const silent = registerFixtureRun(w, { repoRoot: "/code/b", sha: "b".repeat(40), posts: false });
+    const older = registerFixtureRun(w, { repoRoot: "/code/c", sha: "c".repeat(40) });
+    const registry = createRegistry({ root: w.catalogRoot });
+    registry.refresh();
+    expect(registry.row(posting.runId)?.posts).toBe(true);
+    expect(registry.row(silent.runId)?.posts).toBe(false);
+    // ABSENT, not `false`: the board keeps its older rule for such a run.
+    const row = registry.row(older.runId);
+    expect(row).toBeDefined();
+    expect(row !== undefined && "posts" in row).toBe(false);
+  });
+
   it("reports a record with no branch as null rather than guessing", () => {
     const w = open();
     const run = registerFixtureRun(w, { repoRoot: "/code/app", sha: "e".repeat(40) });

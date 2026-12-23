@@ -45,6 +45,7 @@ odu ci cancel --run latest      # explicit cancellation
 ```
 
 - A retry is a new attempt while the run is live, or a linked replay after it finished. odu decides, and says which.
+- A retry posts a GitHub status for each node it runs when the run it retries posted. A retry of a `--no-post` run posts nothing.
 - `--linger` keeps a finished run answerable, but a replay does not need it.
 - A retry may be refused for an old run without a record of where it ran, or for a run of uncommitted changes. The refusal says why.
 - A source fix is a new run: commit it and run again. Without `--supersede`, odu returns the checkout's live run. With it, odu cancels that run and starts yours.
@@ -95,6 +96,8 @@ On the board, **History** on the run list shows every run. **Maintenance** impor
 ## GitHub statuses and required checks
 
 A run on a clean commit posts a `<recipe>@<platform>` commit status for each node, with the `gh` credentials the service has. `odu ci protect` makes those contexts the branch's required checks.
+
+A retry reports each node it runs when the run it retries posted, so a lane that passes on its retry turns green on GitHub. A retry of a `--no-post` run stays silent, and so does a retry of a run recorded before odu kept this. The board shows **not posting to GitHub** on a run that posts nothing, and `run_read` and `run_wait` return it as `posts`.
 
 ```sh
 odu ci protect --dry-run
