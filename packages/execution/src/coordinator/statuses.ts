@@ -12,43 +12,32 @@
  * infrastructure death — justci's wording for that case was never observed
  * in the wild, so this is a decision, not parity.
  *
- * The CONTEXTS stay justci-compatible. The DESCRIPTION carries one addition:
- * every description odu posts ends with a run tag, ` [<r>.<a>.<n>]` — `r` the
- * random tail of the run id, `a` the attempt on that context (a new one begins
- * at each `pending`), `n` the payloads this run has had for the context. The
- * text before the tag is shortened to fit GitHub's 140 characters; the tag
- * never is.
+ * The CONTEXTS stay justci-compatible. Every DESCRIPTION ends with a run tag,
+ * and which of two machines' attempts decides a context is read from GitHub's
+ * list: the tag and that rule are `./statusOrder`'s. This file DELIVERS:
  *
- * WHY THE TAG: two machines can run one commit, and the only thing they share
- * is GitHub's list of statuses for it — append-only, newest first, every entry
- * an id that rises with arrival, the highest id per context the one GitHub
- * shows. There is no "post only if nothing newer". So the order is read from
- * the list, never from a clock or a timer:
- *
- *   - An attempt's POSITION is the lowest id among its tagged entries; an
- *     untagged entry (an older odu, anything else) is an attempt of its own.
- *     The NEWEST attempt has the highest position, and its LATEST entry is its
- *     highest `n`.
- *   - R1. A `pending` is an attempt's first word and is posted without a read.
- *   - R2. Before a RESULT the poster reads the list, and drops the result when
- *     its attempt is not the newest: a later attempt reports this lane.
- *   - R3. After any read, every context this poster posted to whose newest
- *     attempt's latest entry is a result and is not on top gets a byte-for-byte
- *     copy of that entry, and the poster reads again until the top is right.
- *   - R4. A read that fails, or cannot reach the end of the list, means no
- *     result post: the context stays owed with the reason, and a result posted
- *     whose check read failed stays owed too.
+ *   - A `pending` is posted without a read. Before a result the poster reads
+ *     the list and posts it, or drops it when `rule` names a later attempt.
+ *   - After a read, a context whose top is wrong gets the copy `rule` names.
+ *   - A READ MUST SHOW THE POST. A read checks a result only when it holds that
+ *     result by its exact tag, and a copy only as an entry above the highest id
+ *     read before it was sent. A read that does not show the post, or that
+ *     fails, finds nothing out: no result is posted on it, no second copy.
+ *   - What a context still owes is one value with a kind — a payload to post,
+ *     a result to check, a lane to repair — and its debt reason says which,
+ *     and what happened. It is retried on the backoff while the run lives,
+ *     once in `finalize`, then recorded as `unposted` debt.
  *
  * What this cannot close: a poster that dies or loses GitHub between its post
- * and its repair can leave an older result on top, and a machine on an older
- * odu follows none of this. Nothing here waits to paper over either.
+ * and its repair can leave an older result on top, and a machine whose
+ * statuses carry no tag follows none of this. Nothing here waits to paper
+ * over either.
  *
  * Posts go through the {@link Forge} port over `gh api` (the `$ODU_GH_BIN`
  * override is baked to the pinned gh in the nix wrapper) from the coordinator
  * only — lane hosts never see credentials. Posting is diff-driven off the
- * fan-in state. Debounce and backoff are delivery timing only: a failed send is
- * retried with exponential backoff for the life of the run, and the forge kills
- * the `gh` child after a timeout so one hung TCP can't wedge the post queue.
+ * fan-in state. Debounce and backoff are delivery timing only, and the forge
+ * kills the `gh` child after a timeout so one hung TCP can't wedge the queue.
  */
 
 import { logPathFor } from "@odu/run-client/nodeId";
@@ -212,8 +201,9 @@ interface ContextPost {
 
 type PosterPhase = "open" | "finalizing" | "closed";
 
-/** Why a flush could not finish its reading of the list. */
-type Unfinished = { ok: true } | { ok: false; detail: string };
+/** Whether a repair finished; when not, the debt reason for a result that was
+ *  due beside it, saying what stopped it. */
+type Unfinished = { ok: true } | { ok: false; reason: string };
 
 export class StatusPoster {
   private readonly posts = new Map<string, ContextPost>();
@@ -455,10 +445,8 @@ export class StatusPoster {
     }
     const repaired = await this.repair(subjects);
     if (!repaired.ok) {
-      // R4: a list this flush could not finish reading decides no result.
-      for (const [context, post] of results) {
-        this.fail(context, post, `could not read GitHub's statuses: ${repaired.detail}`);
-      }
+      // A list this flush could not finish repairing decides no result.
+      for (const [context, post] of results) this.fail(context, post, repaired.reason);
       return;
     }
 
@@ -538,7 +526,7 @@ export class StatusPoster {
         this.emitHealth();
         return { ok: true };
       }
-      let failed: string | undefined;
+      let failed: { context: string; error: string } | undefined;
       for (const [context, post, copy] of copies) {
         this.opts.onLine(`[odu] ${context}: putting the newest attempt's ${copy.state} back on top`);
         const after = this.highestId;
@@ -547,7 +535,7 @@ export class StatusPoster {
         subjects.add(context);
         const result = await this.send(copy);
         if (!result.ok) {
-          failed = `putting ${context}'s newest result back failed: ${result.error.trim()}`;
+          failed = { context, error: result.error.trim() };
           subjects.delete(context);
           this.fail(context, post, result.error);
           continue;
@@ -555,11 +543,15 @@ export class StatusPoster {
         post.owed = { kind: "repair", copy: { payload: copy, after } };
       }
       if (failed !== undefined) {
+        const detail = `the copy for ${failed.context} did not post: ${failed.error}`;
         for (const context of subjects) {
           const post = this.posts.get(context);
-          if (post !== undefined && post.owed !== undefined) this.fail(context, post, failed);
+          if (post !== undefined && post.owed !== undefined) this.fail(context, post, detail);
         }
-        return { ok: false, detail: failed };
+        return {
+          ok: false,
+          reason: `not posted: odu could not put a later run's result back on top of ${failed.context} first (${failed.error})`,
+        };
       }
       const again = await this.read();
       if (!again.ok) {
@@ -567,7 +559,7 @@ export class StatusPoster {
           const post = this.posts.get(context);
           if (post !== undefined && post.owed !== undefined) this.fail(context, post, again.error);
         }
-        return { ok: false, detail: again.error.trim() };
+        return { ok: false, reason: `could not read GitHub's statuses: ${again.error.trim()}` };
       }
     }
   }
