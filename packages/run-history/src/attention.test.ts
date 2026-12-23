@@ -723,6 +723,17 @@ describe("the run's push answer", () => {
     expect(answer.push?.failedOn).toEqual([UNIT, E2E]);
   });
 
+  it("carries whether the run posts straight off the manifest, and nothing when it is absent", () => {
+    const empty = journal({ kind: "roster", order: [UNIT] });
+    expect(attentionFor(sources({ manifest: { ...manifest, posts: true }, journal: empty })).posts).toBe(
+      true,
+    );
+    expect(attentionFor(sources({ manifest: { ...manifest, posts: false }, journal: empty })).posts).toBe(
+      false,
+    );
+    expect("posts" in attentionFor(sources({ manifest, journal: empty }))).toBe(false);
+  });
+
   it("puts a node the roster never listed after the ones it did", () => {
     // A roster that does not name a node is a torn or partial journal, not a
     // licence to drop the node or to hoist it: it keeps the order it had,

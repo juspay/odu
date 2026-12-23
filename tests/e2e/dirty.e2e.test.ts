@@ -18,6 +18,7 @@ import {
   currentNixSystem,
   makeFixture,
   privateWorld,
+  stopWorldService,
   suitePortFor,
 } from "./harness";
 
@@ -48,15 +49,7 @@ beforeAll(() => {
 }, 600_000);
 afterAll(() => {
   for (const world of worlds) {
-    const cell = cli(world, world.root, ["surface", "get", "service"]);
-    if (cell.status === 0) {
-      const service = JSON.parse(cell.stdout) as { identity: { pid: number } };
-      try {
-        process.kill(service.identity.pid, "SIGTERM");
-      } catch {
-        /* already stopped */
-      }
-    }
+    stopWorldService(odu, world);
     cleanup(world.root);
   }
   for (const dir of fixtures) cleanup(dir);

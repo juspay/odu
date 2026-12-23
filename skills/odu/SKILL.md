@@ -266,6 +266,10 @@ odu surface run_retry --input '{"runId":"'"$RUN"'","selector":"ci::unit@x86_64-l
 - **Watch `effectiveRun`, not the run you asked about**, and use the receipt's
   `cursor`. A `relaunched` retry is a NEW run; your old cursor belongs to its
   parent and will be refused.
+- **A retry tells GitHub what its run would.** Either mode posts a status for
+  each node it runs when the run posted (`posts: true` on `run_read`); a
+  `relaunched` retry of a `noPost` run, or of a run recorded before odu kept
+  `posts`, posts nothing.
 - **Siblings are preserved.** `roots` are the nodes actually reset and
   `resetDependants` their consequence; every other lane keeps running, keeps its
   venue and keeps its statuses.
@@ -304,7 +308,15 @@ Three checks, every time, from the wait answer or the board row:
   commit.
 - **`reportingDebt` — statuses that did not land.** Debt never blocks settle
   (the test verdict is the truth), but an unwritten required context is what
-  blocks a merge. A green run with debt is not a green PR; report it.
+  blocks a merge. A green run with debt is not a green PR; report it. A lane
+  whose result odu posted but could not confirm is debt too ("posted; could not
+  confirm no later run reports this lane").
+- **Two machines on one commit: the later attempt decides.** Every status
+  description ends with a run tag, ` [<run>.<attempt>.<n>]`. Where two odu
+  machines run one commit, the attempt GitHub saw start later decides each
+  context: the earlier one drops its result rather than post over it. A lane
+  that shows another run's result is not debt. A machine on an older odu follows
+  no such rule.
 
 And say `passed` only from `settled: true`.
 
@@ -315,7 +327,7 @@ And say `passed` only from `settled: true`.
 | Verb | argv | MCP tool | Input | Answers |
 | --- | --- | --- | --- | --- |
 | start | `odu surface run_start --input '{…}' --json` | `run_start` | `checkout`, `expectedSha`, `requestId`, `selectors?`, `platforms?`, `hostPins?`, `hostsFile?` (a terminal's own `$ODU_HOSTS`; agents omit it), `root?`, `noDeps?`, `noStrict?`, `noSnapshot?`, `noPost?`, `supersede?` | `accepted`, `runId`, `replayed`, `sha`, `scope`, `endpoint`, `cursor`, `existing?` |
-| wait | `odu surface run_wait --input '{…}' --json` | `run_wait` | `runId`, `after?`, `deadlineMs?` (30s default), `settle?`, `limit?` | `reason`, `settled`, `passed`, `outcome`, `failures[]`, `failuresTotal`, `cursor`, `remaining`, `reportingDebt[]`, `scope`, `sha`, `contentSha?`, `dirty?`, `actor?` (who started it) |
+| wait | `odu surface run_wait --input '{…}' --json` | `run_wait` | `runId`, `after?`, `deadlineMs?` (30s default), `settle?`, `limit?` | `reason`, `settled`, `passed`, `outcome`, `failures[]`, `failuresTotal`, `cursor`, `remaining`, `reportingDebt[]`, `scope`, `sha`, `contentSha?`, `dirty?`, `actor?` (who started it), `posts?` (whether it posts statuses; its retry inherits it) |
 | diagnose | `odu surface log_read --input '{…}' --json` | `log_read` | `key`, `offset?` (negative = tail), `limit?`, `waitMs?` (follow), `stream?` (`"recipe"` default, `"push"` for the cache push) | `text`, `offset`, `size`, `nextOffset`, `eof`, `complete`, `open` |
 | retry | `odu surface run_retry --input '{…}' --json` | `run_retry` | `runId`, `selector`, `requestId`, `expectAttempt?` | `mode`, `effectiveRun`, `parentRun`, `roots[]`, `resetDependants[]`, `scope`, `sha`, `cursor` |
 | cancel | `odu surface run_cancel --input '{…}' --json` | `run_cancel` | `runId`, `scope`, `requestId` | `effective`, `detail` |
@@ -607,7 +619,8 @@ told because four things change for an agent.
   are read from the branch its checkout is on, and a detached HEAD pins
   nothing.
 
-- **A run records who started it.** `run_read` answers `actor` — the token's
+- **A run records who started it,** and whether it posts. `run_read` answers
+  `posts` (absent on a run recorded before odu kept it) beside `actor` — the token's
   login, or `@local` on a loopback daemon — and the board and `odu ci history
   list --all` show `started by <login>` (`--all`, because such a run's
   checkout is a path on the server, not yours). Provenance, not authority:
@@ -880,7 +893,8 @@ declares.
   `$ODU_WEB_ORIGIN`; the check is naming, not distance — the default is the
   daemon for where you stand). Your `$ODU_HOSTS` is still sent. Every run
   also records `actor` — the connection's principal, a login or `@local` —
-  answered by `run_read` and shown as `started by <login>` on the board and
+  and `posts` — whether it posts statuses, which its retry inherits —
+  answered by `run_read`, `actor` shown as `started by <login>` on the board and
   in `odu ci history list --all`. It is provenance, not
   authority: a revoked token stops the next call, not a launched run.
 - **THE SERVICE WILL MOVE ITS OWN CLONE** (`ci` 2.7, PLAN 4.4): `run_start`

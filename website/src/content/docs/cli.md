@@ -59,7 +59,7 @@ odu ci run [recipe[@platform]…] [flags]
 | `--checkout ABS`, `--sha SHA` | Runs a checkout on the service's machine at that commit. Needs the service named by `--origin` or `ODU_WEB_ORIGIN`. |
 | `--branch NAME` | With `--checkout`, lets the service fetch and move its clone onto `NAME` at `--sha`. |
 | `--no-deps` | Runs only the named recipes, not what they need. |
-| `--no-post` | Posts no GitHub statuses. |
+| `--no-post` | Posts no GitHub statuses, and neither does a retry of this run. |
 | `--no-strict` | Runs a snapshot of the working tree. Posts nothing. |
 | `--no-snapshot` | Runs the working tree in place, on localhost only. |
 | `--no-wait` | Starts the run and returns. |

@@ -1,3 +1,9 @@
 {
-  "extends": "astro/tsconfigs/strict"
+  "extends": "astro/tsconfigs/strict",
+  "compilerOptions": {
+    // The site's global types are exactly these, from website/node_modules.
+    // Without a list TypeScript loads every @types package in every enclosing
+    // node_modules, the repository root's included.
+    "types": ["node"]
+  }
 }

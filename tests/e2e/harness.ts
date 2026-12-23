@@ -166,6 +166,12 @@ export const PORT_SLOT = {
   /** `lifecycle.e2e.test.ts` — a foreground `odu web` and the process that
    *  started it. */
   starter: 24,
+  /** `rerun-status.e2e.test.ts` — posting runs, re-run, against a fake GitHub. */
+  rerunStatus: 25,
+  /** `two-machines-status.e2e.test.ts` — two services standing in for two
+   *  machines that post statuses for one commit to one fake GitHub. */
+  twoMachinesA: 26,
+  twoMachinesB: 27,
 } as const;
 
 /** The port for one named slot in THIS suite's block. */
@@ -173,6 +179,30 @@ export function suitePortFor(slot: keyof typeof PORT_SLOT): number {
   return suitePort() + PORT_SLOT[slot];
 }
 
+
+/**
+ * Stop the service a private world's calls reached, if one answers: ask it for
+ * its pid, then SIGTERM it. A world whose service already stopped is left as
+ * it is.
+ */
+export function stopWorldService(
+  odu: string,
+  world: { root: string; env: NodeJS.ProcessEnv },
+): void {
+  const cell = spawnSync(odu, ["surface", "get", "service"], {
+    cwd: world.root,
+    env: world.env,
+    encoding: "utf8",
+    maxBuffer: BIG,
+  });
+  if (cell.status !== 0) return;
+  const service = JSON.parse(cell.stdout) as { identity: { pid: number } };
+  try {
+    process.kill(service.identity.pid, "SIGTERM");
+  } catch {
+    /* already stopped */
+  }
+}
 
 export function hostsFile(root: string): string {
   const path = join(root, "hosts.json");

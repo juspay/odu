@@ -26,13 +26,20 @@
  * that read the wall clock, is a suite nobody can run twice.
  */
 
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "bun:test";
 import { encodeNodeKey, isRunId } from "@odu/run-history/ids";
 import { claimOwnership, OWNERSHIP_GRACE_MS } from "@odu/run-history/owner";
-import { ATTEMPT_FILES, attemptDir } from "@odu/run-history/paths";
+import { ATTEMPT_FILES, attemptDir, RUN_FILES } from "@odu/run-history/paths";
 import {
   attemptsFor,
   handleFor,
@@ -84,6 +91,7 @@ function init(root: string, over: Partial<RunHistoryInit> = {}): RunHistoryInit 
     scope: { selectors: ["e2e"], platforms: [], noDeps: false },
     hostPins: [],
     hostsFile: "",
+    posts: true,
     snapshotMode: "strict",
     dirty: false,
     runnerFlake: null,
@@ -234,6 +242,25 @@ describe("registering a run", () => {
     // record with no answer to "who started this", which is a different fact
     // from "the machine's own owner did" and must stay distinguishable from it.
     expect(readManifest(started().handle)?.actor).toBeUndefined();
+  });
+
+  it("records whether the run posts, and an older record without the key still reads", () => {
+    // Both values are written, because a finalized retry inherits this and
+    // must tell "declined to post" from "nobody wrote it down".
+    expect(readManifest(started({ posts: true }).handle)?.posts).toBe(true);
+    expect(readManifest(started({ posts: false }).handle)?.posts).toBe(false);
+
+    // A record an older build wrote has no `posts` at all. It still decodes —
+    // no record-format bump — and reads as ABSENT, not as either answer.
+    const { handle } = started();
+    const path = join(handle.dir, RUN_FILES.manifest);
+    const { posts: _dropped, ...older } = JSON.parse(readFileSync(path, "utf8"));
+    chmodSync(path, 0o644);
+    writeFileSync(path, JSON.stringify(older));
+    const manifest = readManifest(handle);
+    expect(manifest).not.toBeNull();
+    expect(manifest?.runId).toBe(handle.runId);
+    expect(manifest !== null && "posts" in manifest).toBe(false);
   });
 
   it("mints a run id, and publishes under an explicit one verbatim", () => {

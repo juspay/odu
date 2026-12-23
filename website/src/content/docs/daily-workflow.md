@@ -45,6 +45,7 @@ odu ci cancel --run latest      # explicit cancellation
 ```
 
 - A retry is a new attempt while the run is live, or a linked replay after it finished. odu decides, and says which.
+- A retry posts a GitHub status for each node it runs when the run it retries posts, which `run_read` returns as `posts: true`. A retry of a `--no-post` run posts nothing, and so does a retry of a run whose `run_read` returns no `posts`. The board shows **not posting to GitHub** on a run that posts nothing.
 - `--linger` keeps a finished run answerable, but a replay does not need it.
 - A retry may be refused for an old run without a record of where it ran, or for a run of uncommitted changes. The refusal says why.
 - A source fix is a new run: commit it and run again. Without `--supersede`, odu returns the checkout's live run. With it, odu cancels that run and starts yours.
@@ -102,3 +103,13 @@ odu ci protect
 ```
 
 Read the dry run first. It works out the contexts without contacting GitHub, so its repository and branch may be null. On the board, **Maintenance** → **Apply protection** does the same.
+
+A retry posts when the run it retries does. See [Retry, cancel, or start again](#retry-cancel-or-start-again).
+
+### Two machines on one commit
+
+Each status description ends with a run tag, `[<run>.<attempt>.<n>]`: the run that posted it, its attempt at that node, and how many statuses that run has posted for the node. When two machines run one commit, the attempt GitHub saw start later decides what each context shows, and the earlier attempt drops its result.
+
+Both machines must post tagged statuses for this to hold. A status without a tag counts as an attempt of its own, and nothing holds back the machine that posted it.
+
+> A later attempt that never finishes leaves its lane showing running, even when the earlier attempt passed. A machine that stops between posting a result and checking the list can leave an older result on top.

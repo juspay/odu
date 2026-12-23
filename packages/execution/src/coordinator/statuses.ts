@@ -12,16 +12,32 @@
  * infrastructure death — justci's wording for that case was never observed
  * in the wild, so this is a decision, not parity.
  *
+ * The CONTEXTS stay justci-compatible. Every DESCRIPTION ends with a run tag,
+ * and which of two machines' attempts decides a context is read from GitHub's
+ * list: the tag and that rule are `./statusOrder`'s. This file DELIVERS:
+ *
+ *   - A `pending` is posted without a read. Before a result the poster reads
+ *     the list and posts it, or drops it when `rule` names a later attempt.
+ *   - After a read, a context whose top is wrong gets the copy `rule` names.
+ *   - A READ MUST SHOW THE POST. A read checks a result only when it holds that
+ *     result by its exact tag, and a copy only as an entry above the highest id
+ *     read before it was sent. A read that does not show the post, or that
+ *     fails, finds nothing out: no result is posted on it, no second copy.
+ *   - What a context still owes is one value with a kind — a payload to post,
+ *     a result to check, a lane to repair — and its debt reason says which,
+ *     and what happened. It is retried on the backoff while the run lives,
+ *     once in `finalize`, then recorded as `unposted` debt.
+ *
+ * What this cannot close: a poster that dies or loses GitHub between its post
+ * and its repair can leave an older result on top, and a machine whose
+ * statuses carry no tag follows none of this. Nothing here waits to paper
+ * over either.
+ *
  * Posts go through the {@link Forge} port over `gh api` (the `$ODU_GH_BIN`
  * override is baked to the pinned gh in the nix wrapper) from the coordinator
  * only — lane hosts never see credentials. Posting is diff-driven off the
- * fan-in state: after any gap, the next snapshot re-derives exactly the
- * transitions that were missed.
- *
- * Dedup is confirm-then-record: `confirmed` updates only after a successful
- * `postStatus`, so a failed send is re-derived and retried. Transient failures
- * retry with exponential backoff for the life of the run; the forge kills the
- * `gh` child after a timeout so one hung TCP can't wedge the post queue.
+ * fan-in state. Debounce and backoff are delivery timing only, and the forge
+ * kills the `gh` child after a timeout so one hung TCP can't wedge the queue.
  */
 
 import { logPathFor } from "@odu/run-client/nodeId";
@@ -37,40 +53,21 @@ import { formatGoDuration } from "../common/duration";
 import {
   DEFAULT_GH_TIMEOUT_MS,
   type Forge,
+  type ForgeOutcome,
   type ForgeResult,
   type RemoteStatus,
   type StatusPayload,
 } from "../common/forge";
 import { projectUnposted, type UnpostedEntry } from "@odu/run-history/legacy/record";
+import { holds, parseTag, rule, withTag } from "./statusOrder";
 
 export type { GithubState, OwedStatus, PostingHealth, UnpostedEntry };
-
-/** GitHub commit-status `state` values the statuses API accepts. */
-const GITHUB_STATES = new Set<string>([
-  "pending",
-  "success",
-  "failure",
-  "error",
-]);
-
-function isGithubState(state: string): state is GithubState {
-  return GITHUB_STATES.has(state);
-}
 
 /** Default debounce: rapid pending→failed→pending flips collapse to latest. */
 export const DEFAULT_DEBOUNCE_MS = 1_500;
 /** First backoff after a failed send; doubles per attempt, capped. */
 export const DEFAULT_BACKOFF_BASE_MS = 5_000;
 export const DEFAULT_BACKOFF_CAP_MS = 60_000;
-
-/** Pure structural equality for status payloads. */
-export function payloadEqual(a: StatusPayload, b: StatusPayload): boolean {
-  return (
-    a.state === b.state &&
-    a.context === b.context &&
-    a.description === b.description
-  );
-}
 
 /** The status to post for a node transition; `null` = nothing to post
  *  (pending resets and skips post nothing — a skipped required context stays
@@ -131,6 +128,8 @@ export interface StatusPosterOptions {
   repo: string;
   sha: string;
   enabled: boolean;
+  /** The `r` of every tag this poster writes: the random tail of the run id. */
+  runTag: string;
   onLine: (line: string) => void;
   /** Fired whenever posting health changes (owed set / last error / attempts). */
   onHealth?: (health: PostingHealth) => void;
@@ -144,37 +143,83 @@ export interface StatusPosterOptions {
   backoffCapMs?: number;
 }
 
-/** Per-context posting state — one map entry owns desired/confirmed/debt/wake. */
-interface ContextPost {
-  desired?: StatusPayload;
-  confirmed?: StatusPayload;
-  /**
-   * The payload of a send currently on the wire for this context.
-   *
-   * `confirmed` is what GitHub had when the last send finished, so while a send
-   * is in flight it is stale — it does not yet reflect the payload about to
-   * land. Dedup against it in that window and a status gets dropped as
-   * redundant against a state GitHub is in the act of leaving.
-   */
-  inFlight?: StatusPayload;
-  lastError?: string;
+/** Why the last try at what a context owes failed, and how many tries failed. */
+interface Failure {
+  reason: string;
   attempts: number;
+}
+
+/**
+ * WHAT ONE CONTEXT STILL OWES, as a value that says its kind. `health`, the
+ * reason text and the retry each read the kind rather than a pair of flags.
+ */
+type Owed =
+  /** A payload this run accepted and has not had acknowledged — not sent yet,
+   *  or sent and refused. */
+  | { kind: "post"; payload: StatusPayload; failure?: Failure }
+  /** This run's result was acknowledged, and no read since has held it. */
+  | { kind: "check"; payload: StatusPayload; failure?: Failure }
+  /** A later run's result sits under an older one. `copy` is the copy last
+   *  acknowledged, and `after` the highest id read before it was sent: only an
+   *  entry above that proves the copy landed. */
+  | {
+      kind: "repair";
+      copy?: { payload: StatusPayload; after: number | undefined };
+      failure?: Failure;
+    };
+
+/** The words a failure is owed with, by what is owed. */
+function reasonFor(kind: Owed["kind"], detail: string): string {
+  switch (kind) {
+    case "post":
+      return detail;
+    case "check":
+      return `posted; could not confirm no later run reports this lane: ${detail}`;
+    case "repair":
+      return `a later run's result sits under an older one and odu could not put it back: ${detail}`;
+  }
+}
+
+/** Per-context posting state. */
+interface ContextPost {
+  /** Payloads {@link StatusPoster.post} was handed for this context — `n`. */
+  handed: number;
+  /** The attempt the latest payload belongs to — `a`. */
+  attempt: number;
+  owed?: Owed;
+  /** This run's latest standing word on the context: its last acknowledged
+   *  post, or nothing once a later attempt took the context over. */
+  lastWord?: StatusPayload;
+  /** True once anything was sent here: the contexts a repair looks after. */
+  sent: boolean;
+  /** Set when a wake fires (debounce, backoff) or `finalize` asks: the next
+   *  flush handles this context. */
+  due: boolean;
   /** Single wake timer: debounce before first send, or backoff after failure. */
   wake?: ReturnType<typeof setTimeout>;
-  /**
-   * True once this run has called {@link StatusPoster.post} for the context.
-   * Seed alone does not set it — foreign GitHub contexts (Actions, other bots)
-   * stay in `confirmed` for dedup but must not enter the interrupt worklist.
-   */
-  owned: boolean;
 }
 
 type PosterPhase = "open" | "finalizing" | "closed";
 
+/** Whether a repair finished; when not, the debt reason for a result that was
+ *  due beside it, saying what stopped it. */
+type RepairOutcome = { ok: true } | { ok: false; reason: string };
+
+/** How a read that failed is said, in a log line and in a debt reason. */
+function unread(error: string): string {
+  return `could not read GitHub's statuses: ${error.trim()}`;
+}
+
 export class StatusPoster {
   private readonly posts = new Map<string, ContextPost>();
+  /** Every entry of GitHub's list read so far, by context. The list is
+   *  append-only, so a read asks only for what is newer than `highestId`. */
+  private readonly listed = new Map<string, RemoteStatus[]>();
+  private highestId: number | undefined;
   private queue: Promise<void> = Promise.resolve();
   private phase: PosterPhase = "open";
+  /** `finalize`'s one attempt per owed thing. */
+  private readonly finalAttempts = new Set<string>();
 
   constructor(private readonly opts: StatusPosterOptions) {}
 
@@ -185,7 +230,7 @@ export class StatusPoster {
   private entry(context: string): ContextPost {
     let post = this.posts.get(context);
     if (post === undefined) {
-      post = { attempts: 0, owned: false };
+      post = { handed: 0, attempt: 0, sent: false, due: false };
       this.posts.set(context, post);
     }
     return post;
@@ -198,54 +243,10 @@ export class StatusPoster {
     }
   }
 
-  private clearDebt(post: ContextPost): void {
-    post.lastError = undefined;
-    post.attempts = 0;
-  }
-
-  /** Desired payload still needing a confirmed send, or `undefined` if settled. */
-  private owedDesired(post: ContextPost): StatusPayload | undefined {
-    const d = post.desired;
-    if (d === undefined) return undefined;
-    if (post.confirmed !== undefined && payloadEqual(post.confirmed, d)) {
-      return undefined;
-    }
-    return d;
-  }
-
-  /** Drop a post entry when it holds nothing useful. */
-  private prune(context: string, post: ContextPost): void {
-    if (
-      post.desired === undefined &&
-      post.confirmed === undefined &&
-      post.wake === undefined &&
-      post.attempts === 0 &&
-      post.lastError === undefined &&
-      !post.owned
-    ) {
-      this.posts.delete(context);
-    }
-  }
-
-  /** Clear desired + debt after a confirmed match; emit health. */
-  private settleDesired(context: string, post: ContextPost): void {
-    post.desired = undefined;
-    this.clearDebt(post);
-    this.clearWake(post);
-    this.prune(context, post);
-    this.emitHealth();
-  }
-
-  /**
-   * Schedule a follow-up send when desired moved mid-flight and no wake is armed.
-   * Debounce while open; immediate enqueue while finalizing.
-   */
-  private ensureWake(context: string, post: ContextPost): void {
-    if (post.wake !== undefined) return;
-    const phase = this.currentPhase();
-    if (phase === "closed") return;
-    if (phase === "finalizing") this.enqueue(context);
-    else this.scheduleDebounce(context);
+  /** Owed on the surface: a payload not yet acknowledged, or anything whose
+   *  last try failed. A check or a repair still in hand is not yet debt. */
+  private shown(owed: Owed | undefined): owed is Owed {
+    return owed !== undefined && (owed.kind === "post" || owed.failure !== undefined);
   }
 
   /** Current posting health for the live surface. */
@@ -253,11 +254,11 @@ export class StatusPoster {
     if (!this.opts.enabled) return EMPTY_POSTING;
     const owed: OwedStatus[] = [];
     for (const [context, post] of this.posts) {
-      if (this.owedDesired(post) === undefined) continue;
+      if (!this.shown(post.owed)) continue;
       owed.push({
         context,
-        lastError: post.lastError ?? null,
-        attempts: post.attempts,
+        lastError: post.owed.failure?.reason ?? null,
+        attempts: post.owed.failure?.attempts ?? 0,
       });
     }
     return { owed };
@@ -268,163 +269,83 @@ export class StatusPoster {
     return projectUnposted(this.health().owed);
   }
 
-  /**
-   * Seed `confirmed` from GitHub's statuses for this SHA so a restart does not
-   * re-post contexts already showing the desired state (eliminates the
-   * "pending wave" of ~N writes on coordinator start). Soft-fails to an empty
-   * seed on any list error.
-   *
-   * Only real GitHub states (`pending|success|failure|error`) are accepted —
-   * unknown/empty remote `state` values are skipped rather than cast into
-   * {@link StatusPayload}. Seed never marks a context `owned`: foreign pending
-   * checks stay for dedup only and are excluded from interrupt error posts.
-   */
-  async seed(): Promise<void> {
-    if (!this.opts.enabled) return;
-    try {
-      const listed = await this.opts.forge.listStatuses({
-        owner: this.opts.owner,
-        repo: this.opts.repo,
-        sha: this.opts.sha,
-      });
-      // A failed seed is tolerated the way it always was — continuing with an
-      // empty `confirmed` costs a wave of re-posts, never a lost status — and
-      // the forge's sentence is what gets said.
-      if (!listed.ok) throw new Error(listed.error);
-      // GitHub returns newest-first; keep the first sighting per context.
-      const seen = new Set<string>();
-      let seeded = 0;
-      for (const s of listed.value) {
-        if (s.context === "" || seen.has(s.context)) continue;
-        seen.add(s.context);
-        if (!isGithubState(s.state)) continue;
-        const post = this.entry(s.context);
-        post.confirmed = {
-          state: s.state,
-          context: s.context,
-          description: s.description ?? "",
-        };
-        seeded += 1;
-      }
-      this.opts.onLine(
-        `[odu] seeded ${seeded} commit status(es) from GitHub`,
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.opts.onLine(`[odu] status seed failed (continuing): ${msg}`);
-    }
-  }
-
-  /** Post the payload unless this exact (context, state, description) was the
-   *  last *confirmed* post for the context. Desired state is coalesced; the
-   *  actual send is debounced so rapid re-run flips collapse to the latest.
-   *  During {@link finalize}, posts enqueue immediately (no debounce). */
+  /** Accept the next payload for a context: tag it, and send it after the
+   *  debounce (at once during {@link finalize}). A `pending` begins a new
+   *  attempt; the first payload is attempt 1 whatever its state. */
   post(payload: StatusPayload): void {
     if (!this.opts.enabled || this.phase === "closed") return;
     const post = this.entry(payload.context);
-    post.owned = true;
-    if (
-      post.inFlight === undefined &&
-      post.confirmed !== undefined &&
-      payloadEqual(post.confirmed, payload)
-    ) {
-      // Incoming matches confirmed: GitHub already shows exactly this, so there
-      // is nothing to send. What matters is the desired still queued behind it.
-      // post() sees transitions in order, so a *different* desired is older
-      // than `payload` and describes a state this one supersedes.
-      //
-      // Drop it when it is non-terminal. A `pending` left armed here is the
-      // stuck-check bug: seed loads the previous run's success as confirmed, a
-      // warm-cache node finishes inside its own debounce and re-posts a
-      // byte-identical success, and the un-sent pending then fires and moves
-      // GitHub *backwards* from a terminal status to "Running" — blocking the
-      // merge on a node that has finished, with nothing owed to show for it.
-      //
-      // A terminal desired stays: it may be a failure waiting behind a
-      // redundant success re-post, and dropping that would report a red node
-      // green. Losing a "was running" blip is free; losing a failure is not.
-      const stale = post.desired;
-      if (
-        stale !== undefined &&
-        (payloadEqual(stale, payload) || stale.state === "pending")
-      ) {
-        this.settleDesired(payload.context, post);
-      }
-      return;
-    }
-    post.desired = payload;
+    post.handed += 1;
+    if (post.handed === 1) post.attempt = 1;
+    else if (payload.state === "pending") post.attempt += 1;
+    const tagged = withTag(payload, {
+      run: this.opts.runTag,
+      attempt: post.attempt,
+      seq: post.handed,
+    });
+    post.owed = { kind: "post", payload: tagged };
     this.emitHealth();
     if (this.phase === "finalizing") {
-      // Final drain: skip debounce so interrupt transitions still get an attempt.
       this.clearWake(post);
-      this.enqueue(payload.context);
+      this.finalAttempts.add(finalMark(payload.context, post.owed));
+      post.due = true;
+      this.enqueue();
       return;
     }
-    this.scheduleDebounce(payload.context);
+    this.scheduleDebounce(post);
   }
 
   /**
-   * Contexts this run owns that are still `pending` (desired and/or confirmed)
-   * — the interrupt finalizer's worklist for posting `error`.
-   *
-   * Only {@link ContextPost.owned} contexts (this run called {@link post}) are
-   * included. Seeded foreign/third-party pending checks (CI Actions, other bots)
-   * must never receive an interrupt `error` POST.
+   * Contexts whose latest word from this run is still `pending` — the
+   * interrupt finalizer's worklist for posting `error`. A context a later
+   * attempt took over has no word from this run.
    */
   pendingContexts(): string[] {
     if (!this.opts.enabled) return [];
-    const out = new Set<string>();
+    const out: string[] = [];
     for (const [context, post] of this.posts) {
-      if (!post.owned) continue;
-      if (post.desired?.state === "pending") out.add(context);
-      if (post.confirmed?.state !== "pending") continue;
-      const d = post.desired;
-      // Confirmed pending with no newer desired terminal, or desired still pending.
-      if (d === undefined || d.state === "pending") out.add(context);
+      const latest = post.owed?.kind === "post" ? post.owed.payload : post.lastWord;
+      if (latest?.state === "pending") out.push(context);
     }
-    return [...out];
+    return out;
   }
 
   /**
-   * Flush debounced posts, cancel backoff, make final attempts at everything
-   * owed (including posts that arrive mid-drain), then stop retrying. Returns
-   * contexts that still failed to post.
+   * Flush debounced posts, cancel backoff, make one final attempt at everything
+   * owed (including posts that arrive mid-drain), read the list once more to
+   * repair what a later run left under an older result, then stop. Returns the
+   * contexts still owed.
    */
   async finalize(): Promise<UnpostedEntry[]> {
     if (!this.opts.enabled) return [];
     this.phase = "finalizing";
-    // Cancel pending backoffs/debounces — enqueue immediate final attempts.
-    for (const [context, post] of this.posts) {
-      if (post.wake !== undefined) {
-        this.clearWake(post);
-        this.enqueue(context);
-      }
-    }
-    // Drain until the queue is stable and every current unconfirmed desired
-    // has been attempted once. No fixed pass cap — bound by unique
-    // (context, payload) pairs that appear as desired during the drain.
-    const attempted = new Set<string>();
+    for (const post of this.posts.values()) this.clearWake(post);
     for (;;) {
+      let marked = false;
       for (const [context, post] of this.posts) {
-        const d = this.owedDesired(post);
-        if (d === undefined) continue;
-        const mark = attemptMark(d);
-        if (attempted.has(mark)) continue;
-        attempted.add(mark);
-        this.enqueue(context);
+        if (post.owed === undefined) continue;
+        const mark = finalMark(context, post.owed);
+        if (this.finalAttempts.has(mark)) continue;
+        this.finalAttempts.add(mark);
+        post.due = true;
+        marked = true;
       }
+      if (marked) this.enqueue();
       const q = this.queue;
       await q;
       if (this.queue !== q) continue;
-      let more = false;
-      for (const [, post] of this.posts) {
-        const d = this.owedDesired(post);
-        if (d !== undefined && !attempted.has(attemptMark(d))) {
-          more = true;
-          break;
-        }
-      }
-      if (!more) break;
+      if (!marked) break;
+    }
+    // The last read: a superseded run's result may have landed on top after
+    // this run's own check, and this is the newest run's chance to repair it.
+    // A read that fails here adds no debt: every lane this run owes nothing
+    // for was read back once already.
+    if ([...this.posts.values()].some((post) => post.sent)) {
+      this.queue = this.queue.then(async () => {
+        const read = await this.read();
+        if (read.ok) await this.repair(new Set());
+      });
+      await this.queue;
     }
     this.phase = "closed";
     for (const post of this.posts.values()) this.clearWake(post);
@@ -437,93 +358,286 @@ export class StatusPoster {
     return this.queue;
   }
 
-  private scheduleDebounce(context: string): void {
-    const post = this.entry(context);
+  private scheduleDebounce(post: ContextPost): void {
     this.clearWake(post);
     const ms = this.opts.debounceMs ?? DEFAULT_DEBOUNCE_MS;
     if (ms <= 0) {
-      this.enqueue(context);
+      post.due = true;
+      this.enqueue();
       return;
     }
+    this.arm(post, ms);
+  }
+
+  /** One wake for one context: when it fires, the context is due. */
+  private arm(post: ContextPost, ms: number): void {
     const t = setTimeout(() => {
       post.wake = undefined;
-      if (this.phase === "open") this.enqueue(context);
+      if (this.phase !== "open") return;
+      post.due = true;
+      this.enqueue();
     }, ms);
     t.unref?.();
     post.wake = t;
   }
 
-  private enqueue(context: string): void {
-    this.queue = this.queue.then(() => this.sendLatest(context));
+  /** A follow-up for a context whose payload moved while a send was out. */
+  private ensureWake(post: ContextPost): void {
+    if (post.wake !== undefined) return;
+    const phase = this.currentPhase();
+    if (phase === "closed") return;
+    if (phase === "finalizing") {
+      post.due = true;
+      this.enqueue();
+    } else this.scheduleDebounce(post);
   }
 
-  private async sendLatest(context: string): Promise<void> {
-    // Read via getter so control-flow narrowing does not stick across `await`
-    // (phase can advance to closed while a send is in flight).
+  private enqueue(): void {
+    this.queue = this.queue.then(() => this.flush());
+  }
+
+  /**
+   * Handle every context that is due, in one pass, and leave each with an
+   * outcome — sent, dropped, or failed with a reason and on the backoff. The
+   * `pending`s go first, without a read; then ONE read serves every result and
+   * every check or repair due now, the repairs it shows, each result posted or
+   * dropped, and one more read checks what was posted.
+   */
+  private async flush(): Promise<void> {
     if (this.currentPhase() === "closed") return;
-    const post = this.posts.get(context);
-    if (post === undefined) return;
-    const payload = this.owedDesired(post);
-    if (payload === undefined) {
-      // Desired matches confirmed (or is absent) — drop any stale desired.
-      if (post.desired !== undefined) this.settleDesired(context, post);
-      return;
+    const due: [string, ContextPost][] = [];
+    for (const [context, post] of this.posts) {
+      if (!post.due) continue;
+      post.due = false;
+      due.push([context, post]);
     }
+    if (due.length === 0) return;
+    // What each context owed when this flush began. A payload `post()` hands
+    // over while this flush is out arms a flush of its own, so it is left to
+    // that one rather than handled twice.
+    const began = new Map(due.map(([context, post]) => [context, post.owed]));
 
-    post.inFlight = payload;
-    const result = await this.send(payload);
-    post.inFlight = undefined;
-    // Record the send before the phase check, not after: a status that reached
-    // GitHub as the poster closed is still on GitHub, and dropping the
-    // confirmation makes `unposted` report reporting debt (attempts: 0) for a
-    // status nobody owes — a green run that looks like it failed to report.
-    if (result.ok) post.confirmed = payload;
-    if (this.currentPhase() === "closed") return;
-
-    // Desired may have moved while the request was in flight.
-    const still = post.desired;
-    const desiredMoved =
-      still !== undefined && !payloadEqual(still, payload);
-
-    if (result.ok) {
-      // Confirmed above — recorded even when desired moved mid-flight, so the
-      // next comparison is against what GitHub actually has.
-      if (!desiredMoved) {
-        this.settleDesired(context, post);
-        return;
+    for (const [context, post] of due) {
+      const owed = post.owed;
+      if (owed?.kind === "post" && owed.payload.state === "pending") {
+        await this.deliver(context, post, owed.payload);
       }
-      // Keep the newer desired; arm a follow-up if post() did not already.
+    }
+    if (this.currentPhase() === "closed") return;
+    const results = due.filter(
+      ([context, post]) =>
+        post.owed?.kind === "post" &&
+        post.owed === began.get(context) &&
+        post.owed.payload.state !== "pending",
+    );
+    const subjects = new Set(
+      due
+        .filter(([, post]) => post.owed?.kind === "check" || post.owed?.kind === "repair")
+        .map(([context]) => context),
+    );
+    if (results.length === 0 && subjects.size === 0) return;
+
+    const read = await this.read();
+    if (!read.ok) {
+      this.failEach(results.map(([context]) => context), unread(read.error));
+      this.failEach(subjects, read.error);
+      return;
+    }
+    const repaired = await this.repair(subjects);
+    if (!repaired.ok) {
+      // A list this flush could not finish repairing decides no result.
+      this.failEach(results.map(([context]) => context), repaired.reason);
+      return;
+    }
+
+    const posted = new Set<string>();
+    for (const [context, post] of results) {
+      const owed = post.owed;
+      if (owed?.kind !== "post") continue;
+      const { newer } = rule(context, this.listed.get(context) ?? [], parseTag(owed.payload.description));
+      if (newer !== null) {
+        // A later attempt reports this lane: not owed, and not this run's word.
+        this.opts.onLine(
+          `[odu] ${context}: not posting ${owed.payload.state} — a later attempt (${newer}) reports this lane`,
+        );
+        post.owed = undefined;
+        post.lastWord = undefined;
+        this.clearWake(post);
+        this.emitHealth();
+        continue;
+      }
+      if (await this.deliver(context, post, owed.payload)) posted.add(context);
+    }
+    if (posted.size === 0 || this.currentPhase() === "closed") return;
+    const check = await this.read();
+    if (!check.ok) {
+      this.failEach(posted, check.error);
+      return;
+    }
+    await this.repair(posted);
+  }
+
+  /**
+   * After a read: settle every check and repair the read can speak for, and
+   * put the newest attempt's latest result back on top wherever something
+   * else is there — then read again, until a read shows every top right.
+   *
+   * A read speaks for a context only when it HOLDS this run's last post there:
+   * its result by its exact tag, a copy as an entry above the highest id read
+   * before it was sent. A read that does not is "cannot find out" for the
+   * context — owed, on the backoff, and no second copy. `subjects` are the
+   * contexts this flush answers for, and every one of them leaves with an
+   * outcome; any other context is only tidied when the read can speak for it.
+   */
+  private async repair(subjects: Set<string>): Promise<RepairOutcome> {
+    for (;;) {
+      const copies: [string, ContextPost, StatusPayload][] = [];
+      for (const [context, post] of this.posts) {
+        const owed = post.owed;
+        if (!post.sent || owed?.kind === "post") continue;
+        const entries = this.listed.get(context) ?? [];
+        const unheld =
+          (owed?.kind === "check" && !holds(entries, owed.payload)) ||
+          (owed?.kind === "repair" &&
+            owed.copy !== undefined &&
+            !holds(entries, owed.copy.payload, owed.copy.after));
+        if (unheld) {
+          if (subjects.has(context)) {
+            subjects.delete(context);
+            this.fail(context, post, "the list does not show it yet");
+          }
+          continue;
+        }
+        const { copy } = rule(context, entries, null);
+        if (copy === null) {
+          if (owed !== undefined) {
+            post.owed = undefined;
+            this.clearWake(post);
+          }
+          subjects.delete(context);
+          continue;
+        }
+        copies.push([context, post, copy]);
+      }
+      if (copies.length === 0) {
+        this.emitHealth();
+        return { ok: true };
+      }
+      let failed: { context: string; error: string } | undefined;
+      for (const [context, post, copy] of copies) {
+        this.opts.onLine(`[odu] ${context}: putting the newest attempt's ${copy.state} back on top`);
+        const after = this.highestId;
+        if (post.owed?.kind !== "repair") post.owed = { kind: "repair" };
+        subjects.add(context);
+        const result = await this.send(copy);
+        if (!result.ok) {
+          failed = { context, error: result.error.trim() };
+          subjects.delete(context);
+          this.fail(context, post, result.error);
+          continue;
+        }
+        post.owed = { kind: "repair", copy: { payload: copy, after } };
+      }
+      if (failed !== undefined) {
+        this.failEach(subjects, `the copy for ${failed.context} did not post: ${failed.error}`);
+        return {
+          ok: false,
+          reason: `not posted: odu could not put a later run's result back on top of ${failed.context} first (${failed.error})`,
+        };
+      }
+      const again = await this.read();
+      if (!again.ok) {
+        this.failEach(subjects, again.error);
+        return { ok: false, reason: unread(again.error) };
+      }
+    }
+  }
+
+  /** Post one payload this run accepted. True when GitHub acknowledged it. */
+  private async deliver(
+    context: string,
+    post: ContextPost,
+    payload: StatusPayload,
+  ): Promise<boolean> {
+    post.sent = true;
+    const owedAtSend = post.owed;
+    const result = await this.send(payload);
+    // Recorded before the phase check: a status that reached GitHub as the
+    // poster closed is still on GitHub.
+    if (result.ok) post.lastWord = payload;
+    const moved = post.owed !== owedAtSend;
+    if (result.ok && !moved) {
+      post.owed = payload.state === "pending" ? undefined : { kind: "check", payload };
+      this.clearWake(post);
+    }
+    if (this.currentPhase() === "closed") return result.ok;
+    if (result.ok) {
+      if (moved) this.ensureWake(post);
       this.emitHealth();
-      this.ensureWake(context, post);
-      return;
+      return true;
     }
+    // A failure about a payload that has since been replaced is not debt.
+    if (moved) this.ensureWake(post);
+    else this.fail(context, post, result.error);
+    return false;
+  }
 
-    if (desiredMoved) {
-      // Failure was about the old payload; leave debt/attempts for the new desired.
-      this.ensureWake(context, post);
-      return;
+  /** {@link fail} for each of `contexts` that still owes something. */
+  private failEach(contexts: Iterable<string>, detail: string): void {
+    for (const context of contexts) {
+      const post = this.posts.get(context);
+      if (post !== undefined) this.fail(context, post, detail);
     }
+  }
 
-    post.attempts += 1;
-    post.lastError = result.error;
+  /** Record a failed try at what `post` owes, worded by its kind, and retry on
+   *  the backoff while the run is open. During `finalize` there is no retry:
+   *  what is still owed becomes debt. */
+  private fail(context: string, post: ContextPost, detail: string): void {
+    const owed = post.owed;
+    if (owed === undefined) return;
+    const attempts = (owed.failure?.attempts ?? 0) + 1;
+    owed.failure = { reason: reasonFor(owed.kind, detail.trim()), attempts };
     this.opts.onLine(
-      `[odu] status post failed for ${context} (attempt ${post.attempts}): ${result.error.trim()}`,
+      owed.kind === "post"
+        ? `[odu] status post failed for ${context} (attempt ${attempts}): ${owed.failure.reason}`
+        : `[odu] status for ${context} still owed (attempt ${attempts}): ${owed.failure.reason}`,
     );
     this.emitHealth();
-
-    // No infinite retry during finalize — one final attempt, then record debt.
     if (this.currentPhase() !== "open") return;
-
     const base = this.opts.backoffBaseMs ?? DEFAULT_BACKOFF_BASE_MS;
     const cap = this.opts.backoffCapMs ?? DEFAULT_BACKOFF_CAP_MS;
-    const delay = Math.min(base * 2 ** (post.attempts - 1), cap);
     this.clearWake(post);
-    const t = setTimeout(() => {
-      post.wake = undefined;
-      if (this.phase === "open") this.enqueue(context);
-    }, delay);
-    t.unref?.();
-    post.wake = t;
+    this.arm(post, Math.min(base * 2 ** (attempts - 1), cap));
+  }
+
+  /** Bring {@link listed} up to date with GitHub: only the entries newer than
+   *  the highest id already read. */
+  private async read(): Promise<ForgeResult> {
+    const timeoutMs = this.opts.timeoutMs ?? DEFAULT_GH_TIMEOUT_MS;
+    const listed = await withTimeout(
+      this.opts.forge.listStatuses({
+        owner: this.opts.owner,
+        repo: this.opts.repo,
+        sha: this.opts.sha,
+        ...(this.highestId === undefined ? {} : { newerThan: this.highestId }),
+      }),
+      timeoutMs,
+      `gh timed out after ${timeoutMs}ms`,
+    );
+    if (!listed.ok) {
+      this.opts.onLine(`[odu] ${unread(listed.error)}`);
+      return listed;
+    }
+    const since = this.highestId;
+    for (const entry of listed.value) {
+      if (since !== undefined && entry.id <= since) continue;
+      const entries = this.listed.get(entry.context);
+      if (entries === undefined) this.listed.set(entry.context, [entry]);
+      else entries.push(entry);
+      if (this.highestId === undefined || entry.id > this.highestId) this.highestId = entry.id;
+    }
+    return { ok: true };
   }
 
   private emitHealth(): void {
@@ -552,19 +666,21 @@ export class StatusPoster {
   }
 }
 
-function attemptMark(payload: StatusPayload): string {
-  return `${payload.context}\0${payload.state}\0${payload.description}`;
+/** `finalize`'s key for one owed thing: a payload by its tagged text, a check
+ *  of one, or a repair. */
+function finalMark(context: string, owed: Owed): string {
+  return `${context}\0${owed.kind}\0${owed.kind === "repair" ? "" : owed.payload.description}`;
 }
 
 /** Race a promise against a timeout; does not cancel the underlying work. */
-function withTimeout<T extends ForgeResult>(
+function withTimeout<T extends ForgeResult | ForgeOutcome<unknown>>(
   attempt: Promise<T>,
   timeoutMs: number,
   error: string,
-): Promise<ForgeResult> {
+): Promise<T | { ok: false; error: string }> {
   return new Promise((resolve) => {
     let settled = false;
-    const done = (r: ForgeResult): void => {
+    const done = (r: T | { ok: false; error: string }): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
