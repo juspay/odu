@@ -117,7 +117,7 @@ import {
   waitForRunLockFree,
   type RunLockHandle,
 } from "./checkoutLock";
-import { mintRunId, runIdTail } from "@odu/run-history/ids";
+import { isRunId, mintRunId, runIdTail } from "@odu/run-history/ids";
 import { releaseReservation, reserveNextSeq, writeRunRecord } from "@odu/run-history/legacy/ledger";
 import { snapshotWorkingTree, treeModeFor, type WorkingTreeSnapshot } from "./workingTree";
 import { openRunHistory } from "./history";
@@ -1753,8 +1753,11 @@ async function orchestrate(
     enabled: ctx.posting,
     // The `r` of every status tag: the run id's random tail, so two machines
     // posting for one commit can tell their attempts apart in GitHub's list. A
-    // run with no catalog record mints one the same way.
-    runTag: runIdTail(history.runId ?? mintRunId()),
+    // run with no catalog record, or registered under an id odu did not mint
+    // (the catalog takes any `--run-id`), takes the tail of a freshly minted one.
+    runTag: runIdTail(
+      history.runId !== null && isRunId(history.runId) ? history.runId : mintRunId(),
+    ),
     // Carried from `runCommand`, which bound it: this function orchestrates a
     // run, and which forge a coordinator speaks to is startup configuration.
     forge: ctx.forge,
