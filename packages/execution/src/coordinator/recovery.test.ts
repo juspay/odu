@@ -143,8 +143,9 @@ function tmpCatalog(): string {
 type ManifestInput = Omit<RunManifest, "version" | "registeredBy">;
 
 /**
- * A manifest, with two sentinels: passing `hostPins: undefined` or
- * `hostsFile: undefined` OMITS that field rather than writing an empty one.
+ * A manifest, with three sentinels: passing `hostPins: undefined`,
+ * `hostsFile: undefined` or `posts: undefined` OMITS that field rather than
+ * writing an empty one.
  *
  * The two are different records and the difference is the whole of the
  * placement contract — `[]` is a run that asked for no pins, ABSENT is a run
@@ -160,6 +161,7 @@ function manifest(over: Partial<ManifestInput> = {}): ManifestInput {
   const built = { ...manifestBase(over) } as Record<string, unknown>;
   if ("hostPins" in over && over.hostPins === undefined) delete built.hostPins;
   if ("hostsFile" in over && over.hostsFile === undefined) delete built.hostsFile;
+  if ("posts" in over && over.posts === undefined) delete built.posts;
   return built as unknown as ManifestInput;
 }
 
@@ -183,6 +185,9 @@ function manifestBase(over: Partial<ManifestInput> = {}): ManifestInput {
     // from the field being absent, which is what the inventory tests below are
     // about.
     hostsFile: "",
+    // A run that posted a status per node, which every strict run without
+    // `--no-post` records today. Absent is the older record, tested below.
+    posts: true,
     snapshot: { mode: "strict", expectedSha: SHA, dirty: false, retryable: true },
     build: { oduVersion: "0.1.0", self: "/nix/store/x/bin/odu", runnerFlake: null },
     parentRunId: null,
@@ -627,9 +632,6 @@ describe("relaunching a finalized run", () => {
     // NEVER today's HEAD: the child's own strict gate refuses a checkout that
     // has moved on rather than quietly running something else.
     expect(request.expectedSha).toBe(SHA);
-    // A replay does not post. A selection's statuses would overwrite the full
-    // run's contexts with a partial verdict.
-    expect(request.noPost).toBe(true);
     // The SELECTION, with its dependency closure. `noDeps` is deliberately not
     // carried from the parent: a replay of one node needs what that node needs.
     expect(request.scope.selectors).toEqual(["unit"]);
@@ -639,6 +641,32 @@ describe("relaunching a finalized run", () => {
     // verdict as the pipeline's.
     expect(out.receipt.scope.selectors).toEqual(["unit"]);
     expect(out.receipt.scope.noDeps).toBe(false);
+  });
+
+  it("posts exactly when its parent recorded that it posted", async () => {
+    // Three readings. `true` posts; `false` (a `--no-post` run) does not; and
+    // ABSENT — a record written before odu recorded it — does not either,
+    // because it cannot be told from a `--no-post` run.
+    const cases: Array<[boolean | undefined, boolean]> = [
+      [true, false],
+      [false, true],
+      [undefined, true],
+    ];
+    for (const [posts, noPost] of cases) {
+      const root = tmpCatalog();
+      aFinishedRun(root, { posts });
+      const launcher = stubLauncher();
+      accepted(
+        await retry({
+          runId: PARENT_RUN,
+          selector: "unit",
+          catalog: { root },
+          launcher: launcher.launcher,
+          now: () => T0 + 10,
+        }),
+      );
+      expect({ posts, noPost: launcher.calls[0]?.noPost }).toEqual({ posts, noPost });
+    }
   });
 
   it("carries the recorded root and the parent's strict mode through", async () => {

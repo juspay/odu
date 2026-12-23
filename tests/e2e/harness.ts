@@ -166,6 +166,8 @@ export const PORT_SLOT = {
   /** `lifecycle.e2e.test.ts` — a foreground `odu web` and the process that
    *  started it. */
   starter: 24,
+  /** `rerun-status.e2e.test.ts` — posting runs, re-run, against a fake GitHub. */
+  rerunStatus: 25,
 } as const;
 
 /** The port for one named slot in THIS suite's block. */

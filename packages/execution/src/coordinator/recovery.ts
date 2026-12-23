@@ -817,12 +817,14 @@ async function relaunch(
     expectedSha: manifest.sha,
     noStrict: manifest.snapshot.mode === "live",
     noSnapshot: manifest.snapshot.mode === "live",
-    // Posting is a property of the ORIGINAL run's intent, and the manifest does
-    // not record it. A replay does not post: a selection's statuses would
-    // overwrite the full run's contexts with a partial verdict, which is
-    // exactly the "a passing selection implies a passing pipeline" confusion
-    // this policy refuses elsewhere.
-    noPost: true,
+    // THE PARENT'S OWN INTENT, verbatim, like the pins beside it. A run that
+    // posted a status per node has its replay post for each node it runs —
+    // statuses are per node, never an aggregate, so a selection's posts touch
+    // only the contexts it re-ran. A `--no-post` parent's replay stays silent.
+    // ABSENT (a record written before odu recorded it) does NOT post: such a
+    // run cannot be told from a `--no-post` one, and the wrong guess is a
+    // GitHub write the person declined.
+    noPost: manifest.posts !== true,
     // The parent's own constraint, verbatim. Carried for the same reason
     // `scope.platforms` is: a replay that resolved placement afresh would be a
     // different run wearing the same lineage.
