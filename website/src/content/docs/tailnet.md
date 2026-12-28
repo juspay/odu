@@ -18,7 +18,7 @@ The steps that rest on Tailscale and GitHub have not yet been run on a real tail
 
 The [tailnet check](https://github.com/juspay/odu/pull/186#issuecomment-6994878439) on the pull request that added this page says how to run each one, and what it should show.
 
-Commands are written with the [`odu` shorthand](/docs/#quick-start). The machine is `odu` on the tailnet `example`, so its full name is `odu.example.com`.
+Commands are written with the [`odu` shorthand](/docs/#quick-start). The machine is `odu` on the tailnet `example`, so its full name is `odu.example.ts.net`.
 
 ## Install odu on NixOS
 
@@ -39,8 +39,8 @@ Import odu's NixOS module and give it the root token from a secret file:
   services.odu = {
     enable = true;
     rootTokenFile = config.age.secrets.odu-root-token.path;
-    publicOrigin = "https://odu.example.com";
-    allowedOrigins = [ "https://odu.example.com" ];
+    publicOrigin = "https://odu.example.ts.net";
+    allowedOrigins = [ "https://odu.example.ts.net" ];
   };
 }
 ```
@@ -72,8 +72,8 @@ StateDirectoryMode=0700
 Environment=ODU_STATE_DIR=/var/lib/odu
 Environment=HOME=/var/lib/odu
 Environment=ODU_WEB_ORIGIN=http://127.0.0.1:18440
-Environment=ODU_PUBLIC_ORIGIN=https://odu.example.com
-Environment=ODU_WEB_ALLOWED_ORIGINS=https://odu.example.com
+Environment=ODU_PUBLIC_ORIGIN=https://odu.example.ts.net
+Environment=ODU_WEB_ALLOWED_ORIGINS=https://odu.example.ts.net
 Environment=PATH=/nix/var/nix/profiles/default/bin:/usr/bin:/bin
 LoadCredential=root-token:/etc/odu/root-token
 # The root token stays out of the unit: systemd copies the file into %d.
@@ -99,7 +99,7 @@ sudo systemctl enable --now odu-web
 sudo tailscale serve --bg http://127.0.0.1:18440
 ```
 
-With `--bg`, it keeps serving after a reboot. odu is then at `https://odu.example.com`.
+With `--bg`, it keeps serving after a reboot. odu is then at `https://odu.example.ts.net`.
 
 Set `publicOrigin` (or `ODU_PUBLIC_ORIGIN`) to exactly that address, with `https://` and the full name. odu publishes every bucket under it, and session cookies are marked `Secure` because it starts with `https://`.
 
@@ -119,13 +119,13 @@ To check:
 
 1. On the odu machine, `ss -ltn | grep 18440` lists `127.0.0.1:18440` and nothing else.
 2. On the odu machine, `tailscale funnel status` shows no Funnel.
-3. From a machine that is not on the tailnet, `curl -sS --max-time 10 https://odu.example.com/` fails.
+3. From a machine that is not on the tailnet, `curl -sS --max-time 10 https://odu.example.ts.net/` fails.
 
 ## Sign in to the board
 
 Without sign-in, everyone on the tailnet controls CI. Turn on [server mode](/docs/server-mode/) before you hand the address out.
 
-Create the GitHub App as that page says, with the callback URL `https://odu.example.com/auth/github/callback`. Then add the App's settings to the module:
+Create the GitHub App as that page says, with the callback URL `https://odu.example.ts.net/auth/github/callback`. Then add the App's settings to the module:
 
 ```nix
 services.odu.github = {
@@ -146,7 +146,7 @@ On the board, as an admin:
 1. Open **Cache** → **New bucket**, name it `main` and click **Create bucket**. A bucket the board creates is public.
 2. On the bucket's page, in the **Tokens** panel, choose write scope and click **Mint token**. The cache token is shown once, so copy it.
 
-The bucket's address is `https://odu.example.com/cache/main`, and its **Set up** panel shows the address and the key. [Tokens](/docs/cache/tokens/) has the API verbs for both steps.
+The bucket's address is `https://odu.example.ts.net/cache/main`, and its **Set up** panel shows the address and the key. [Tokens](/docs/cache/tokens/) has the API verbs for both steps.
 
 ## Set up a team member's machine
 
@@ -156,7 +156,7 @@ On NixOS or nix-darwin:
 
 ```nix
 nix.settings = {
-  extra-substituters = [ "https://odu.example.com/cache/main" ];
+  extra-substituters = [ "https://odu.example.ts.net/cache/main" ];
   extra-trusted-public-keys = [ "main-1:<public-key>" ];
 };
 ```
@@ -164,11 +164,11 @@ nix.settings = {
 With plain Nix, add the same two lines to `/etc/nix/nix.conf` and restart the Nix daemon:
 
 ```ini
-extra-substituters = https://odu.example.com/cache/main
+extra-substituters = https://odu.example.ts.net/cache/main
 extra-trusted-public-keys = main-1:<public-key>
 ```
 
-`odu cache use main --origin https://odu.example.com` prints both forms, with the real key.
+`odu cache use main --origin https://odu.example.ts.net` prints both forms, with the real key.
 
 ## Set up a CI lane
 
@@ -191,15 +191,15 @@ Each repository's `flake.nix` names the bucket with the full address, as [Use od
 From a laptop, save the write cache token once, then push:
 
 ```sh
-odu cache login https://odu.example.com       # paste the write cache token
-odu cache push --cache https://odu.example.com/cache/main ./result
+odu cache login https://odu.example.ts.net       # paste the write cache token
+odu cache push --cache https://odu.example.ts.net/cache/main ./result
 ```
 
 A run pushes what each recipe built to the bucket its `flake.nix` names, with a cache token that ends with the run. Start one from any shell on the tailnet with your personal token:
 
 ```sh
-odu auth login https://odu.example.com        # paste your personal token
-odu ci run --origin https://odu.example.com \
+odu auth login https://odu.example.ts.net        # paste your personal token
+odu ci run --origin https://odu.example.ts.net \
   --checkout /var/lib/odu/checkouts/<repo> --sha "$(git rev-parse HEAD)" --no-post
 ```
 
