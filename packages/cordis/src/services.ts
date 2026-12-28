@@ -409,7 +409,8 @@ export interface GrantedBucket {
   readonly substituter: string;
 }
 
-/** What the cache row registers — the three questions, less the broker's own
+/** What a cache registers — the cache row in this process, or the host's client
+ *  of a separate cache's push API — the three questions, less the broker's own
  *  absent-answerer defaults. A registered grantor is itself the answer to
  *  `serves`. */
 export interface CacheGrantor {

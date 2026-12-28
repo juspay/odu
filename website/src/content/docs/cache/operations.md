@@ -2,7 +2,7 @@
 title: Operate the cache
 description: Where odu keeps the cache's files, how much disk it needs, what to back up, and every line the cache logs.
 section: Binary cache
-order: 8
+order: 9
 ---
 
 This page is for whoever runs the server: where the cache's files are, how big they get, what to back up, and what each log line means. To set up a server, see [Self-host on NixOS](/docs/self-host/).

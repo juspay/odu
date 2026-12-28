@@ -9,7 +9,9 @@ Status: living, 2026-11-10.
 - **Landed out of order:** 6.2 (#156) — metrics needed no org model, and a
   deployment that is already public wanted numbers before it wanted tenancy;
   4.1, 4.2 and 4.4 — the run pushes, pins and provenance, the pod runs CI —
-  all bounded by the operator until 3.1.
+  all bounded by the operator until 3.1; and #204, the cache served on its own
+  (`odu cache serve`), where a `grant`-scope token's bucket glob bounds which
+  buckets a separate odu's runs may push to, again until 3.1 says it.
 - **Every consumer is on master** (kolu, olai, agent-distro): one odu per
   repository, the push action without `cache:` or `pin:`, `odu:pin` on the
   recipes whose outputs the default branch must serve.
@@ -69,7 +71,21 @@ object storage plus a lane pool. Hosting comes later, at a monthly price.
   pipeline.
 - **Hosting v1 is one process on one machine.** It ships as the
   `services.odu` NixOS module, and our own deployment is a K3s pod where every
-  PR is dogfooded.[^pod]
+  PR is dogfooded.[^pod] The module still runs exactly that one process; the
+  cache-alone shape (#204) is a second root for a machine that serves no runs,
+  not a split of the server shape.
+- **A cache alone may face a network; its administration may not** (#204).
+  `odu cache serve` mounts the cache row and nothing else, so its listener
+  (`$ODU_CACHE_ORIGIN`) carries no control over the machine — F2 is why the
+  board and the runs are not there. Administration (`$ODU_CACHE_ADMIN_ORIGIN`)
+  is refused anywhere but loopback, so the root token is never typed into a
+  page another machine served. `/metrics` is on both, token-gated. Home and
+  state are its own namespace (`odu-cache`), beside `odu web`'s, so both run
+  on one machine. A separate odu's runs ask the push API for a run's write
+  token with a `grant`-scope token rather than holding the root token.
+  Deferred: a root token and bucket generated at first start, a reachable name
+  detected, a launchd/nix-darwin module, `odu cache use --apply`, a disk
+  budget, and a bucket backed by `/nix/store`.
 - **Identity before public exposure.** The board cannot face the internet
   before odu knows who is asking.
 - **The web face and web API are the product.** A verb that exists only in the
@@ -127,6 +143,7 @@ object storage plus a lane pool. Hosting comes later, at a monthly price.
   | Shape | What it is |
   | --- | --- |
   | Small team | One NixOS machine as cache, board and lane |
+  | A cache with no CI | `odu cache serve` on one machine: the cache LAN-facing, administration on loopback, and any `odu web` may push its runs' builds to it |
   | Ours | The pod, plus tailnet lanes |
   | Large team | Cache nodes on S3 and Postgres, plus a lane pool |
   | Hosted | The large shape, multi-org and metered |

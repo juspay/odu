@@ -2,7 +2,7 @@
 title: A domain for a bucket
 description: Give a bucket a domain of its own, which odu wires through a Cloudflare tunnel with no port opened.
 section: Binary cache
-order: 6
+order: 7
 ---
 
 A bucket is served at `https://<your odu>/cache/<bucket>`. Give it a domain of its own, and that is the URL people put in `nix.conf`, and it stays the same when the server moves. odu does the wiring through Cloudflare: you hand it one API token and set the domain.

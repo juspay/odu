@@ -16,16 +16,18 @@ odu surface cache token_mint --input '{"rootToken":"'"$ODU_ROOT_TOKEN"'","bucket
 odu surface cache token_mint --input '{"rootToken":"'"$ODU_ROOT_TOKEN"'","bucket":"main","bucketGlob":"team-*","scope":"write"}' --json
 ```
 
-On the board, a bucket's **Tokens** panel mints one with **Mint token**, with write or read scope. The cache token is shown once. odu keeps only its hash.
+On the board, a bucket's **Tokens** panel mints one with **Mint token**, with write, read or grant scope. The cache token is shown once. odu keeps only its hash.
 
 | A cache token carries | What it is |
 | --- | --- |
 | a bucket glob | the buckets it works on, such as `main` or `team-*` |
-| a scope | `read`, `write` or `admin` |
+| a scope | `read`, `write`, `grant` or `admin`. Each covers the one before it, so an admin token writes and reads. |
 | an expiry | 90 days by default on the board, where "never" is a choice. With `token_mint`, `expiresDays` sets it, and absent means never, the shape a CI secret wants. |
 | a last use | when it was last presented |
 
 A refusal for an expired cache token names the date it expired.
+
+A grant cache token is what a separate `odu web` holds for this cache, listed as **grant — a separate odu's runs push here**. It may ask the push API for a run's own write token, and administers nothing. Its bucket glob is the set of buckets those runs may push to: see [Let another odu's runs push here](/docs/cache/alone/#let-another-odus-runs-push-here).
 
 A pusher hands `odu cache push` the cache token as [Push](/docs/cache/push/#give-it-a-cache-token) says. A reader of a private bucket sends it in netrc or as `Authorization: Bearer`: see [Private buckets](/docs/cache/#private-buckets).
 

@@ -2,10 +2,10 @@
 title: Command reference
 description: Every odu cache command, cache API verb and board control, what each does, and the verbs renamed since odu 1.5.
 section: Binary cache
-order: 10
+order: 11
 ---
 
-The CLI keeps the four cache commands a shell is the natural place for. Everything else is the board or an API verb, called as `odu surface cache <verb> --input '{…}' --json`, with `rootToken` a field of the input.
+The CLI keeps the five cache commands a shell is the natural place for. Everything else is the board or an API verb, called as `odu surface cache <verb> --input '{…}' --json`, with `rootToken` a field of the input.
 
 Commands are written with the [`odu` shorthand](/docs/#quick-start).
 
@@ -13,10 +13,34 @@ Commands are written with the [`odu` shorthand](/docs/#quick-start).
 
 | Command | API verb | On the board | What it does |
 | --- | --- | --- | --- |
+| [`odu cache serve`](#odu-cache-serve) | — | — (it is the process) | Serves this cache on its own, with no runs beside it. |
 | `odu cache use <bucket>` | `bucket_describe` | a bucket's **Set up** block | Prints the substituter and key settings and the `nixConfig` block, the netrc lines for a private bucket, and says where they go ([Use it](/docs/cache/#use-it)). No account for a public bucket. |
 | `odu cache login <origin>` | — | — (a machine's disk) | Saves a cache token for an origin in `~/.config/odu/cache/credentials`. |
 | [`odu cache push`](#odu-cache-push) | — | — (a build machine's job) | Uploads only the paths the bucket is missing. |
 | `odu cache target` | — | — (reads this checkout) | Prints the one odu substituter `./flake.nix`'s `nixConfig` names, and nothing else, refusing no flake, none or two. `-o json` gives `{cache, origin, bucket}`. The push action uses it when `cache:` is left out. |
+
+### `odu cache serve`
+
+Serves this cache on its own, in this terminal, with no runs and no board for them. <kbd>Ctrl</kbd> + <kbd>C</kbd> stops it, and it ends when the program that started it ends.
+
+```
+odu cache serve [-o json]
+```
+
+| Variable | What it sets |
+| --- | --- |
+| `ODU_CACHE_ORIGIN` | the cache, `http://127.0.0.1:18441` by default: the Nix protocol, the push API, each bucket's page and `/metrics`. Everything else there is a 404. Bind it to the address clients reach. |
+| `ODU_CACHE_ADMIN_ORIGIN` | administration, `http://127.0.0.1:18442` by default: the board's **Cache** view, the API over the websocket, `/mcp` and `/metrics`. An address that is not loopback is refused. |
+| `ODU_PUBLIC_ORIGIN` | the address bucket URLs and pushes are published under. Binding every interface without it is refused. |
+| `ODU_ROOT_TOKEN` | the root token. Without it every verb that takes a `rootToken` is refused with `no_root_token`, and reads and pushes keep working. |
+| `ODU_OBJECT_STORES` | a JSON file of declared S3 stores, as for `odu web`. |
+| `ODU_STATE_DIR` | where it keeps its own buckets, under `<state>/odu-cache`. |
+
+- The address it bound is printed on stdout. `-o json` prints `{ok, action, origin, admin, pid}`.
+- Its buckets are its own, so it runs beside an `odu web` on one machine. One process serves the cache under a state directory, and a second is refused.
+- A run verb sent to the administration address is refused: this process mounts no runs.
+
+Starting it, and pointing clients and another odu at it: [Serve the cache on its own](/docs/cache/alone/).
 
 ### `odu cache push`
 
@@ -62,7 +86,7 @@ A service started without `$ODU_ROOT_TOKEN` refuses the verbs that take a `rootT
 | `bucket_retention` | a bucket → **Retention** | Changes how long a bucket keeps what nobody wants. |
 | `bucket_migrate` | a bucket → **Move to another store** → **Start move** | Moves a bucket's objects to another declared store. Returns the bucket, whose `migration` is the progress. It serves from the old store until the copy is done. |
 | [`bucket_delete`](#bucket_delete) | a bucket → **Delete this bucket** | Deletes a bucket, its objects first. |
-| `token_mint` | a bucket → **Tokens** → **Mint token** (write or read) | Mints a cache token, returned once. `scope` is `read`, `write` or `admin`. |
+| `token_mint` | a bucket → **Tokens** → **Mint token** (write, read or grant) | Mints a cache token, returned once. `scope` is `read`, `write`, `grant` or `admin`. |
 | `token_list` | a bucket → **Tokens** | Lists cache tokens with scope, expiry and last use. |
 | `token_revoke` | a bucket → **Tokens** → **revoke** | Revokes one cache token. |
 | `pin_create` | a bucket → **Pins** → **Pin closure** | Pins a closure against garbage collection. A name that exists is re-pointed. |

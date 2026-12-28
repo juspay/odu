@@ -12,7 +12,7 @@ Commands are written with the [`odu` shorthand](/docs/#quick-start).
 ```
 odu ci <run|wait|rerun|cancel|logs|history|status|attach|hosts|lease|release|dump|graph|protect>
 odu ci history <list|show|import|prune>
-odu cache <use|login|push|target>
+odu cache <serve|use|login|push|target>
 odu auth login <origin> [--token T]
 odu web [--background] [--upgrade]
 odu surface <row> <verb…>
@@ -35,7 +35,7 @@ The board and the API do everything the `ci` commands do. The cache, auth and we
 | `odu ci hosts [PLAT…]`, `odu ci lease`, `odu ci release` | `venue_probe`, `venue_hold`, `venue_release` | **Machines** | Shows the machines and who holds them, and holds or releases one. Naming platforms probes only those. `lease --no-wait` does not queue behind a holder. |
 | `odu ci dump`, `odu ci graph` | `pipeline_read` | **New run** → **Preview pipeline** | Prints the resolved pipeline, as JSON or as Mermaid. |
 | `odu ci protect` | `protect_apply` | **Maintenance** → **Apply protection** | Sets GitHub's required checks. Preview with `--dry-run`. `--branch B` picks another branch than the default, `--platform P` the platforms, and `--create` makes the branch's ruleset if it has none. |
-| `odu cache use`, `login`, `push`, `target` | — | — | The cache's four shell commands. See the cache's [command reference](/docs/cache/reference/#commands). |
+| `odu cache serve`, `use`, `login`, `push`, `target` | — | — | The cache's five shell commands. `serve` serves a cache on its own. See the cache's [command reference](/docs/cache/reference/#commands). |
 | `odu auth login <origin>` | — | — (a machine's disk) | Saves a personal token in `~/.config/odu/auth/credentials`. |
 | `odu web` | — | — | Serves the board. See [The web service and the board](/docs/web-service/). |
 | `odu surface <row> <verb…>` | every verb | — | Calls any API verb from a shell. |

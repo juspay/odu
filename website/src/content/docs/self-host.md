@@ -114,6 +114,8 @@ A container, or any host without systemd, runs the same one process from the env
 | `ODU_OBJECT_STORES` | a JSON file of declared S3 stores, the shape the module writes. See [Keep a bucket on S3](/docs/cache/s3/#declare-the-store). |
 | `ODU_WEB_ALLOWED_ORIGINS` | browser origins the service accepts besides its own. The module's `allowedOrigins`. |
 | `ODU_CLOUDFLARE_API_TOKEN_FILE` | a file holding the Cloudflare API token. The module's `cloudflare.apiTokenFile`. |
+| `ODU_CACHE_SERVER` | the origin of a separate cache this service's runs push to, instead of one of its own. See [Serve the cache on its own](/docs/cache/alone/). |
+| `ODU_CACHE_SERVER_TOKEN_FILE` | a file holding the grant cache token that cache issued. It and `ODU_CACHE_SERVER` go together. |
 | `ODU_CACHE_STORE` | the old Nix store, only while [upgrading from a store-backed cache](#upgrade-from-a-store-backed-cache) |
 
 Sign-in is set with `ODU_GITHUB_*`: see [Server mode](/docs/server-mode/). Where the files go, how big they get and what to back up is on [Operate the cache](/docs/cache/operations/).

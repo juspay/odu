@@ -2,7 +2,7 @@
 title: How the cache works
 description: Why odu's cache keeps the NARs it is sent, signs them itself, sends readers to the store, and answers 404 where you might expect 401.
 section: Binary cache
-order: 7
+order: 8
 ---
 
 This page explains why odu's cache behaves as it does: what it keeps, who signs, where a read is served from, and why some answers are what they are. The how-to pages say what to do; this one says why.
