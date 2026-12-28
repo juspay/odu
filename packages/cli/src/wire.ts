@@ -29,6 +29,7 @@ import {
   CI_NEEDS,
   ifMounted,
   oduServiceSurface,
+  requires,
   type RowNeeds,
 } from "@odu/service-client/surface";
 import { CACHE_ROW } from "@odu/cache/surface";
@@ -85,6 +86,21 @@ export const EVERY_ROW_NEEDS: RowNeeds = {
   ...CI_NEEDS,
   ...Object.fromEntries(SIBLING_ROWS.map((row) => [row.name, ifMounted(row.contract)])),
 };
+
+/**
+ * WHAT ONE `odu surface` INVOCATION READS — the row its first word names, or
+ * every row.
+ *
+ * `odu surface cache bucket_create` reads the cache and nothing else, so it is
+ * admitted by a daemon that mounts the cache with no runs beside it (`odu
+ * cache serve`'s administration address, issue #204) — and refused, by name,
+ * by an `odu web` whose cache is a separate process. A bare verb is the runs'
+ * row, and `get`/`watch` may read any member, so those keep reading every row.
+ */
+export function needsOf(argv: readonly string[]): RowNeeds {
+  const row = SIBLING_ROWS.find((one) => one.key !== null && one.key === argv[0]);
+  return row === undefined ? EVERY_ROW_NEEDS : { [row.name]: requires(row.contract) };
+}
 
 /**
  * REACH THE SERVICE AS THE CREDENTIAL THIS MACHINE HOLDS FOR IT.

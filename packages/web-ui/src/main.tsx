@@ -76,7 +76,6 @@ render(
     <div class="root">
       <App
         client={connection.core}
-        runs={rows.includes(CI_ROW)}
         cache={connection.clients.cache}
         auth={connection.clients.auth}
         cloudflare={connection.clients.cloudflare}

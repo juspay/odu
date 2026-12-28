@@ -119,7 +119,6 @@ import {
   type TokenFacts,
   tokenFacts,
   type TokenVerdict,
-  verifyCredential,
   verifyToken,
 } from "./tokens";
 
@@ -2746,7 +2745,7 @@ export function createCache(options: CacheOptions): Cache {
         return { ok: false, status: 401, message: "asking for a run's grant needs a grant token" };
       }
       if (rootTokenMatches(options.rootToken, presented)) return { ok: true, covers: () => true };
-      const verdict = verifyCredential(repo, presented, "grant", now());
+      const verdict = verifyToken(repo, presented, null, "grant", now());
       if (!verdict.ok) return { ok: false, status: 403, message: refusalOf(verdict, "grant") };
       const glob = verdict.token.bucketGlob;
       return { ok: true, covers: (bucket) => globMatches(glob, bucket) };

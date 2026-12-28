@@ -53,53 +53,18 @@ import {
   type Logger,
 } from "@kolu/surface-daemon";
 import { serveSurfaceApp } from "@kolu/surface-app/serve";
-import type { ServedSurfaceMcp } from "@kolu/surface-mcp";
 import {
   implementRootedSurfaces,
   inMemoryStore,
   type RootedSurfacesRuntime,
 } from "@kolu/surface/server";
-import {
-  closeHost,
-  mountPlugin,
-  offered,
-  openHost,
-  provide,
-  rowReport,
-  settled,
-  standing,
-} from "@olai/effect-cordis";
-import { Effect, Exit, Layer, Scope } from "effect";
+import { offered } from "@olai/effect-cordis";
+import { Effect, Exit, Scope } from "effect";
 import { join } from "node:path";
 import { cacheRowRecord, readCacheStores, storeConfigMessage } from "@odu/cache/server";
-import { CACHE_KEY, CACHE_ROW } from "@odu/cache/surface";
-import { localBroker, LOCAL_ADMISSION, PrincipalBroker } from "@odu/cordis/principal";
-import { metricsBroker } from "@odu/cordis/metrics";
-import {
-  METRICS_AGENT,
-  METRICS_KEY,
-  METRICS_ROW,
-  oduMetricsSurface,
-} from "@odu/cordis/metricsSurface";
-import {
-  BoundOrigin,
-  BucketDomains,
-  Bundle,
-  CacheGrants,
-  CachePurge,
-  type ClaimedRoutes,
-  grantsBroker,
-  type HttpRoutes,
-  Log,
-  Metrics,
-  NixStore,
-  PublicOrigin,
-  purgeBroker,
-  RootToken,
-  Routes,
-  type RowRoutes,
-  StateDir,
-} from "@odu/cordis/services";
+import { CACHE_NARRATION } from "@odu/cache/surface";
+import { localBroker, LOCAL_ADMISSION } from "@odu/cordis/principal";
+import { BucketDomains } from "@odu/cordis/services";
 import { assertPackaged, bakedBuild } from "@odu/launch/webDaemonLaunch";
 import { readProcessIdentity, selfProcessIdentity } from "@odu/launch/processIdentity";
 import { stateRoot } from "@odu/run-history/paths";
@@ -117,24 +82,20 @@ import {
   type ServiceCell,
 } from "@odu/service-client/surface";
 import { bucketDomainGate } from "./bucketDomain";
-import { mcpGetRoute, mcpRoute, RouteTransport, serveServiceMcpInProcess } from "./mcpRoute";
-import { metricsFragment } from "./metricsFragment";
-import { metricsRoute } from "./metricsRoute";
-import { openMetricsTokens } from "./metricsTokens";
-import {
-  admissionDispatch,
-  admissionStore,
-  connectionLayer,
-  doorRoute,
-  liveDispatch,
-  rowsRoute,
-  UPGRADE_HEADERS,
-} from "./principal";
+import { connectionLayer, UPGRADE_HEADERS } from "./principal";
 import { serveRoutes } from "./routesListener";
 import { servingOptions } from "./serving";
 import { readStarter } from "./starter";
-import { brokenRoster, configured, exitCodeOf, foregroundNarration } from "./tenure";
-import { installUnhandledGuard, unhandledReading } from "./unhandled";
+import {
+  configured,
+  exitCodeOf,
+  foregroundNarration,
+  type HostDoors,
+  hostDoors,
+  mountRoster,
+  openTenure,
+} from "./tenure";
+import { installUnhandledGuard } from "./unhandled";
 
 /**
  * THE TWO ADDRESSES, and the two halves of the split are the reason there are
@@ -210,7 +171,7 @@ export function readCacheAddresses(env: Record<string, string | undefined>): Add
 export async function cacheServeCommand(opts: { json: boolean }): Promise<number> {
   // FIRST, before anything awaits (see `./starter`).
   const starter = readStarter();
-  const log = foregroundNarration((message) => message.startsWith(`odu ${CACHE_KEY}:`));
+  const log = foregroundNarration((message) => message.startsWith(CACHE_NARRATION));
   if (starter.kind === "gone") {
     log.warn({}, "odu cache serve: the process that started it has ended, so it is not serving");
     return 0;
@@ -281,121 +242,89 @@ async function serveCache(tenure: {
   // ── THE ROSTER: the cache, and nothing else ──────────────────────────────
   const ROWS = [cacheRowRecord(cacheStores.stores)];
   const build = bakedBuild();
-  const startedAt = Date.now();
-  /** The identity every client adopts a daemon on. The runs' fields say there
-   *  are none: no catalog, no record format. */
-  const identity: ServiceCell = {
-    identity: {
-      pid: process.pid,
-      startedAt,
-      home: home.dir,
-      // WHERE THE SURFACE IS: a client that read this cell dialled the
-      // administration address, and that is the address it should report.
-      origin: addresses.admin,
-      catalog: "",
-      protocolVersion: HOST_CONTRACT_VERSION,
-      storageVersion: 0,
-      rows: Object.fromEntries([
-        ...ROWS.map((row) => [row.name, row.contract]),
-        [METRICS_ROW.name, METRICS_ROW.contract],
-      ]),
-    },
+  // NO DOOR: administration is loopback, so its caller is the local owner, and
+  // the cache row's own rule — the root token — is what administers.
+  const principals = localBroker({ door: false });
+  /** The bundle this root builds, once the tenure hands it the versions. */
+  let runtime: RootedSurfacesRuntime<never> | null = null;
+  // Nothing fronts these URLs and nothing asks this tenure's broker for a
+  // grant: a separate odu asks over the push API.
+  const tenureHost = await openTenure({
+    rows: ROWS,
+    stateDir,
+    rootToken,
+    nixStore: configured(process.env.ODU_CACHE_STORE),
+    home: home.dir,
+    boundOrigin: addresses.served,
+    publicOrigin: addresses.published,
     build,
-    // READY AT BIND: rows settle before either listener binds, and there are
-    // no runs to reconcile first.
-    readiness: { state: "ready", since: startedAt, reconciled: 0 },
-  };
-  const runtime = implementRootedSurfaces(
-    oduHostSurface,
-    {},
-    { cells: { service: { store: inMemoryStore<ServiceCell>(identity) } } },
-  );
-  // A runtime that has faulted answers nothing while the process and its
-  // sockets stay up — the zombie `@kolu/surface` documents. Fatal, as the runs'
-  // row treats its own.
-  runtime.done.catch((err: unknown) => {
-    log.error({ err: String(err) }, "odu cache serve: surface runtime faulted");
-    process.exit(1);
-  });
-
-  const run = standing();
-  const host = await run(openHost);
-  const layers: ClaimedRoutes[] = [];
-  const routes: HttpRoutes = {
-    add: (layer) => {
-      layers.push(layer);
-      return () => {
-        const at = layers.indexOf(layer);
-        if (at !== -1) layers.splice(at, 1);
+    log,
+    shutdown: () => controller.abort(),
+    principals,
+    unhandled,
+    bundle: (contracts) => {
+      const startedAt = Date.now();
+      /** The identity every client adopts a daemon on. The runs' fields say
+       *  there are none: no catalog, no record format. */
+      const identity: ServiceCell = {
+        identity: {
+          pid: process.pid,
+          startedAt,
+          home: home.dir,
+          // WHERE THE SURFACE IS: a client that read this cell dialled the
+          // administration address, and that is the address it should report.
+          origin: addresses.admin,
+          catalog: "",
+          protocolVersion: HOST_CONTRACT_VERSION,
+          storageVersion: 0,
+          rows: { ...contracts },
+        },
+        build,
+        // READY AT BIND: rows settle before either listener binds, and there
+        // are no runs to reconcile first.
+        readiness: { state: "ready", since: startedAt, reconciled: 0 },
       };
+      const built = implementRootedSurfaces(
+        oduHostSurface,
+        {},
+        { cells: { service: { store: inMemoryStore<ServiceCell>(identity) } } },
+      );
+      // A runtime that has faulted answers nothing while the process and its
+      // sockets stay up — the zombie `@kolu/surface` documents. Fatal, as the
+      // runs' row treats its own.
+      built.done.catch((err: unknown) => {
+        log.error({ err: String(err) }, "odu cache serve: surface runtime faulted");
+        process.exit(1);
+      });
+      runtime = built as unknown as RootedSurfacesRuntime<never>;
+      return runtime;
     },
-    layers: () => layers,
-  };
-  let mcp: ServedSurfaceMcp | null = null;
-  let metricsMounted: { drop: () => Promise<void> } | null = null;
+  });
+  let doors: HostDoors | null = null;
   const scope = Scope.makeUnsafe();
   try {
-    // NO DOOR: administration is loopback, so its caller is the local owner,
-    // and the cache row's own rule — the root token — is what administers.
-    const principals = localBroker({ door: false });
-    const admissions = admissionStore(LOCAL_ADMISSION);
-    const metrics = metricsBroker();
-    stopHandlers.push(
-      metrics.add({ name: "host/unhandled", read: () => unhandledReading(unhandled) }),
-    );
-    const metricsTokens = openMetricsTokens(stateDir);
-    await run(provide(host, PrincipalBroker, () => principals));
-    // Nothing fronts these URLs and nothing asks for a grant in this process:
-    // the brokers stand so the row's `needs` are met, and with nobody
-    // registered they answer nothing. A separate odu asks over the push API.
-    await run(provide(host, CachePurge, () => purgeBroker()));
-    await run(provide(host, CacheGrants, () => grantsBroker()));
-    await run(provide(host, StateDir, () => stateDir));
-    await run(provide(host, RootToken, () => rootToken));
-    await run(provide(host, NixStore, () => configured(process.env.ODU_CACHE_STORE)));
-    await run(provide(host, BoundOrigin, () => addresses.served));
-    await run(provide(host, PublicOrigin, () => addresses.published));
-    await run(provide(host, Log, () => log));
-    await run(provide(host, Routes, () => routes));
-    await run(provide(host, Metrics, () => metrics));
-    await run(provide(host, Bundle, () => runtime as unknown as RootedSurfacesRuntime<never>));
-
-    for (const row of ROWS) await run(mountPlugin(host, row.plugin));
-    await run(settled(host, ROWS.map((row) => row.name)));
-    const refusal = brokenRoster(await run(rowReport(host, ROWS.map((row) => row.name))));
-    if (refusal !== null) {
-      process.stderr.write(refusal);
+    const mounted = await mountRoster(tenureHost, ROWS);
+    if (!mounted.ok) {
+      process.stderr.write(mounted.message);
       return 1;
     }
-    metricsMounted = runtime.mount(
-      METRICS_KEY,
-      oduMetricsSurface,
-      metricsFragment({ tokens: metricsTokens, rootToken }),
-    );
-
-    // THE AGENT'S DOOR, on the administration address: no core — there are no
-    // runs — and the cache and the metrics fragment as the siblings they are.
-    const transport = new RouteTransport();
-    mcp = await serveServiceMcpInProcess({
-      path: SERVICE_MCP_PATH,
-      dispatch: admissionDispatch(liveDispatch(() => runtime.handlers), admissions),
+    const bundle = mounted.runtime;
+    // THE AGENT'S DOOR and the host routes, on the administration address: no
+    // core — there are no runs — and the cache and the metrics fragment as
+    // the siblings they are.
+    doors = await hostDoors(tenureHost, {
+      runtime: bundle,
+      handlers: () => bundle.handlers,
+      rows: ROWS,
+      principals,
+      fallback: LOCAL_ADMISSION,
+      hasDoor: false,
+      allowedOrigins: [],
+      mcpPath: SERVICE_MCP_PATH,
+      rootToken,
       version: build.oduVersion,
-      transport,
-      core: null,
-      siblings: { [CACHE_KEY]: CACHE_ROW.agent, [METRICS_KEY]: METRICS_AGENT },
     });
-    const scrape = metricsRoute({ sources: metrics, rootToken, tokens: metricsTokens });
-    const rowRoutes = (base: RowRoutes): RowRoutes =>
-      routes.layers().reduce<RowRoutes>((all, one) => Layer.merge(all, one.layer), base);
-    const adminRoutes = rowRoutes(
-      Layer.mergeAll(
-        mcpRoute(transport, [], SERVICE_MCP_PATH, { store: admissions, broker: principals }),
-        mcpGetRoute(SERVICE_MCP_PATH),
-        doorRoute(false),
-        rowsRoute([...ROWS.map((row) => row.name), METRICS_KEY]),
-        scrape,
-      ),
-    );
+    const adminRoutes = tenureHost.routes.composed(doors.routes);
 
     let admin: string;
     let bound: string;
@@ -404,7 +333,7 @@ async function serveCache(tenure: {
       admin = await Effect.runPromise(
         serveSurfaceApp(
           servingOptions({
-            live: () => ({ group: runtime.group, handlers: runtime.handlers }),
+            live: () => ({ group: bundle.group, handlers: bundle.handlers }),
             dist,
             host: adminHost,
             port: adminPort,
@@ -420,9 +349,9 @@ async function serveCache(tenure: {
         serveRoutes({
           host: cacheHost,
           port: cachePort,
-          routes: rowRoutes(scrape),
+          routes: tenureHost.routes.composed(doors.scrape),
           // A bucket's own name still serves only that bucket, as on `odu web`.
-          middleware: bucketDomainGate(() => offered(host, BucketDomains)),
+          middleware: bucketDomainGate(() => offered(tenureHost.host, BucketDomains)),
         }).pipe(Scope.provide(scope)),
       );
     } catch (err) {
@@ -438,8 +367,8 @@ async function serveCache(tenure: {
       gate,
       processIdentity: selfProcessIdentity(),
       readProcessIdentity,
-      group: runtime.group,
-      handlers: runtime.handlers,
+      group: bundle.group,
+      handlers: bundle.handlers,
       lifetime: tenure.lifetime,
       log,
       signal: controller.signal,
@@ -465,11 +394,12 @@ async function serveCache(tenure: {
     // THE LISTENERS FIRST, THEN THE ROWS, THEN THE BUNDLE THEY MOUNTED ON: the
     // cache row's finalizer drops its mount and closes its database, and the
     // runtime it mounted on is this root's to close, after it.
-    await mcp?.close();
-    await metricsMounted?.drop();
+    await doors?.mcp.close();
+    await doors?.metricsMounted.drop();
     await Effect.runPromise(Scope.close(scope, Exit.void));
-    await run(closeHost(host));
-    await runtime.close();
+    await tenureHost.close();
+    // Assigned inside the `bundle` callback, which the compiler cannot see run.
+    await (runtime as RootedSurfacesRuntime<never> | null)?.close();
     gate.release();
   }
 }

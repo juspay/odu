@@ -125,6 +125,11 @@ const declaration = {
       // The bucket-domain gate: the page rewrite's `/cache/` and its own
       // 404 sentence. The path GRAMMAR moved to the row's `bucketOf` fact.
       "packages/host/src/bucketDomain.ts": 2,
+      // THE TENURE EVERY ROOT SHARES provides the two shared ports a cache
+      // meets on — `CachePurge` and `CacheGrants`, `@odu/cordis`'s tags — so
+      // a row settles under `odu web` and `odu cache serve` alike. It names no
+      // row's package, verb or database.
+      "packages/host/src/tenure.ts": 5,
       // The same header on the shared door reader's one request — and TWO
       // PORTS: the purge broker a CDN row registers on, and the GRANT broker
       // the runs' row asks for a run's write token through (PLAN 4.1). Both
@@ -386,7 +391,7 @@ describe("the row's word", () => {
     for (const file of FACES) {
       // The constant, or the row's own record that carries it (`CACHE_ROW`).
       expect(source(file), `${file} names neither CACHE_KEY nor CACHE_ROW`).toMatch(
-        /\bCACHE_(KEY|ROW)\b/,
+        /\bCACHE_(KEY|ROW|NARRATION)\b/,
       );
       // …and none of them spells the word itself as a SIBLING KEY.
       //

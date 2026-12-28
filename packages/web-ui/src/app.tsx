@@ -174,12 +174,8 @@ function hashOf(route: Route): string {
 export function App(props: {
   /** THE WIRE'S CORE. On a daemon with no runs (`odu cache serve`) the core is
    *  the host's identity alone, and only its `service` cell — the one member
-   *  every root serves under the same tag — is ever read through this; `runs`
-   *  says which daemon this is. */
+   *  every root serves under the same tag — is ever read through this. */
   client: CiClient;
-  /** ARE THE RUNS MOUNTED? `GET /_odu/rows` names `ci` when they are. A board
-   *  with none draws no Runs or Machines row and opens no runs subscription. */
-  runs: boolean;
   /** ASKS THE HOST WHETHER IT HAS A DOOR, once more — `main.tsx` owns the
    *  request (it is a host route, and the fence keeps host routes to the
    *  entry), and this component owns the moment to make it. */
@@ -198,9 +194,9 @@ export function App(props: {
   /** Does this daemon have a DOOR? The host answers `GET /_odu/door` before
    *  the first render; `null` means the answer did not arrive. */
   door: DoorState;
-  /** WHICH ROWS ARE MOUNTED, from `GET /_odu/rows`. A row that is not here
-   *  gets no switch and no subscription — the door's pattern for a presence
-   *  fact. */
+  /** WHICH ROWS ARE MOUNTED, from `GET /_odu/rows` — the runs' included, by
+   *  name. A row that is not here gets no switch and no subscription — the
+   *  door's pattern for a presence fact. */
   rows: ReadonlyArray<string>;
   readout: SurfaceReadout;
   onReload: () => void;
@@ -229,6 +225,10 @@ export function App(props: {
   const [now, setNow] = createSignal(Date.now());
   const clock = setInterval(() => setNow(Date.now()), 1000);
   onCleanup(() => clearInterval(clock));
+
+  /** THE RUNS' PRESENCE. A daemon with none (`odu cache serve`) draws no Runs
+   *  or Machines row and opens no runs subscription. */
+  const runsRow = createMemo(() => props.rows.includes("ci"));
 
   // ── the tab ──
   //
@@ -346,7 +346,7 @@ export function App(props: {
     // page that can see runs: built before the door is known they are refused
     // on every accept, and left standing when the board hides they keep
     // receiving frames nobody draws. A detachable owner is what lets it go.
-    if (props.runs && boardShown() && ambient() === null) {
+    if (runsRow() && boardShown() && ambient() === null) {
       createRoot((dispose) => {
         ambientRoot = dispose;
         setAmbient(ciAmbient(props.client));
@@ -368,7 +368,7 @@ export function App(props: {
   const atTunnel = createMemo(() => route().at === "tunnel");
   const atProfile = createMemo(() => route().at === "profile");
   const atPeople = createMemo(() => route().at === "people");
-  const atMachines = createMemo(() => props.runs && route().at === "machines");
+  const atMachines = createMemo(() => runsRow() && route().at === "machines");
   /** THE TUNNEL ROW'S PRESENCE. Without its token the row is not mounted, and
    *  a switch would open a subscription nothing answers. */
   const tunnelRow = createMemo(() => props.rows.includes("cloudflare"));
@@ -380,7 +380,7 @@ export function App(props: {
   const atCache = createMemo(
     () =>
       cacheRow() &&
-      (route().at === "cache" || (!props.runs && !atTunnel() && !atProfile() && !atPeople())),
+      (route().at === "cache" || (!runsRow() && !atTunnel() && !atProfile() && !atPeople())),
   );
   /** THE PEOPLE PAGE IS AN OWNER'S, drawn for a signed-in owner only: a local
    *  owner has no door, so there is no role table to read. */
@@ -399,7 +399,7 @@ export function App(props: {
   /** The runs are showing when nothing else is. One reading, because the rail
    *  and the face switch must never disagree about which screen is up. */
   const atRuns = createMemo(
-    () => props.runs && !atCache() && !atTunnel() && !atProfile() && !atPeople(),
+    () => runsRow() && !atCache() && !atTunnel() && !atProfile() && !atPeople(),
   );
 
   /** What the connection indicator says, and in which hue — one call, because
@@ -496,7 +496,7 @@ export function App(props: {
                 arriving with a screen reader hears "Cache, pressed" rather
                 than a navigation menu's worth of ceremony. */}
             <nav class="nav" aria-label="board rows">
-              <Show when={props.runs}>
+              <Show when={runsRow()}>
                 <RailRow
                   label="Runs"
                   pressed={atRuns() && !atMachines()}
@@ -511,7 +511,7 @@ export function App(props: {
                   onPick={() => go({ at: "cache", bucket: null })}
                 />
               </Show>
-              <Show when={props.runs}>
+              <Show when={runsRow()}>
                 <RailRow
                   label="Machines"
                   pressed={atMachines()}

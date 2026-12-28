@@ -20,7 +20,7 @@ import { isReserved, reservedPaths } from "./reserved";
 
 /** The path form and no grants: these suites read the layer's shape and its
  *  404s, never an address. */
-const NO_ADDRESSES = { urlFor: (name: string) => `/cache/${name}`, bucketAt: () => null };
+const NO_ADDRESSES = { substituterUrl: (name: string) => `/cache/${name}`, bucketAt: () => null };
 
 /** Every path a layer registers, read by building it against a recorder. No
  *  handler runs, so the rows' dependencies are never touched. */

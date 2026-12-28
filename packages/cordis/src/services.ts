@@ -61,12 +61,13 @@ export const NixStore = serviceTag<string | null>("odu:nixStore");
  *  module names no row: the four fields are that contract's `ServiceBuild`, and
  *  a tag whose type came from a row would make this package the second thing a
  *  row cannot import. */
-export const Build = serviceTag<{
+export interface BuildFacts {
   readonly oduVersion: string;
   readonly commit: string | null;
   readonly buildId: string | null;
   readonly self: string | null;
-}>("odu:build");
+}
+export const Build = serviceTag<BuildFacts>("odu:build");
 
 /**
  * EVERY MOUNTED ROW'S CONTRACT VERSION, by row name — the roster's `contract`

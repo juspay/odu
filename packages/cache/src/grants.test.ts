@@ -57,7 +57,7 @@ beforeEach(async () => {
       : { name: row.name, publicKey: row.publicKey, origin: ORIGIN, substituter };
   };
   const web = HttpRouter.toWebHandler(
-    cacheRoutes(cache, { urlFor: (name) => `${ORIGIN}/cache/${name}`, bucketAt }).layer,
+    cacheRoutes(cache, { substituterUrl: (name) => `${ORIGIN}/cache/${name}`, bucketAt }).layer,
     { disableLogger: true },
   );
   dispose = web.dispose;

@@ -83,7 +83,7 @@ if (path === "routes") {
   const handler = await runtime.runPromise(
     Effect.gen(function* () {
       const httpEffect = yield* HttpRouter.toHttpEffect(
-        cacheRoutes(cache, { urlFor: (name) => `${CACHE_MOUNT}/${name}`, bucketAt: () => null }).layer,
+        cacheRoutes(cache, { substituterUrl: (name) => `${CACHE_MOUNT}/${name}`, bucketAt: () => null }).layer,
       );
       return yield* NodeHttpServer.makeHandler(httpEffect, { scope });
     }).pipe(Effect.provideService(Scope.Scope, scope)),

@@ -1138,6 +1138,11 @@ export const ODU_CACHE_MCP_INSTRUCTIONS = [
  */
 export const CACHE_KEY = "cache";
 
+/** WHAT EVERY OPERATIONAL LINE THIS ROW LOGS BEGINS WITH — the contract a
+ *  foreground tenure keys on to show a person the cache's facts and none of
+ *  the spine's. */
+export const CACHE_NARRATION = `odu ${CACHE_KEY}:`;
+
 /**
  * THIS ROW'S OWN CONTRACT VERSION, `major.minor` — the cache's surface above and
  * nothing served beside it. The host publishes it on the identity cell's `rows`;

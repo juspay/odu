@@ -589,7 +589,7 @@ export { CACHE_ROUTE_PATHS } from "./paths";
  */
 export interface BucketAddresses {
   /** The substituter URL a bucket publishes. */
-  urlFor(name: string): string;
+  substituterUrl(name: string): string;
   /** Which bucket a substituter URL names here, decided from the URL alone
    *  (`@odu/cordis`'s `GrantedBucket`) — what a separate odu asks before it
    *  mints a run's grant. */
@@ -603,7 +603,7 @@ export function cacheRoutes(
   return { layer: cacheLayer(cache, addresses), paths: CACHE_ROUTE_PATHS };
 }
 
-function cacheLayer(cache: Cache, { urlFor, bucketAt }: BucketAddresses) {
+function cacheLayer(cache: Cache, { substituterUrl: urlFor, bucketAt }: BucketAddresses) {
   /** The public page and its JSON form — one handler for both spellings. */
   const consumerFacts = (request: HttpServerRequest.HttpServerRequest) =>
     Effect.gen(function* () {

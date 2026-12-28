@@ -54,11 +54,11 @@ import { serviceOrigin } from "@odu/service-client/endpoint";
 import { composedClients } from "@odu/cordis/compose";
 import {
   connectToService,
-  EVERY_ROW_NEEDS,
+  needsOf,
   SERVICE_SIBLINGS,
   SIBLING_ROWS,
 } from "./wire";
-import { oduServiceSurface, requires, type RowNeeds } from "@odu/service-client/surface";
+import { oduServiceSurface, type RowNeeds } from "@odu/service-client/surface";
 import { ODU_SERVICE_EXPOSE } from "@odu/service-client/verbs";
 import { Effect } from "effect";
 import { Command, Flag } from "effect/cli";
@@ -70,20 +70,6 @@ import { Command, Flag } from "effect/cli";
 const endpointFlags = {
   origin: Flag.String("origin").pipe(Flag.withDefault(serviceOrigin())),
 };
-
-/**
- * WHAT ONE INVOCATION READS — the row its first word names, or every row.
- *
- * `odu surface cache bucket_create` reads the cache and nothing else, so it is
- * admitted by a daemon that mounts the cache with no runs beside it (`odu
- * cache serve`'s administration address, issue #204) — and refused, by name,
- * by an `odu web` whose cache is a separate process. A bare verb is the runs'
- * row, and `get`/`watch` may read any member, so those keep reading every row.
- */
-function needsOf(argv: readonly string[]): RowNeeds {
-  const row = SIBLING_ROWS.find((one) => one.key !== null && one.key === argv[0]);
-  return row === undefined ? EVERY_ROW_NEEDS : { [row.name]: requires(row.contract) };
-}
 
 const endpointFor = (needs: RowNeeds): EndpointSeam<typeof endpointFlags> => ({
   flags: endpointFlags,

@@ -67,7 +67,15 @@ import {
   type Logger,
   stderrLogger,
 } from "@kolu/surface-daemon";
-import { brokenRoster, configured, exitCodeOf, foregroundNarration } from "./tenure";
+import {
+  configured,
+  exitCodeOf,
+  foregroundNarration,
+  type HostDoors,
+  hostDoors,
+  mountRoster,
+  openTenure,
+} from "./tenure";
 import { parseAllowedOrigins } from "@kolu/surface/ws-origin";
 import { serveSurfaceApp } from "@kolu/surface-app/serve";
 import {
@@ -79,39 +87,14 @@ import {
 } from "@odu/service-client/endpoint";
 import { readCacheServer, remoteGrantor } from "@odu/cache/grants";
 import { stateRoot } from "@odu/run-history/paths";
-import { Effect, Exit, Layer, Scope } from "effect";
-import {
-  closeHost,
-  mountPlugin,
-  offered,
-  openHost,
-  provide,
-  rowReport,
-  settled,
-  standing,
-} from "@olai/effect-cordis";
+import { Effect, Exit, Scope } from "effect";
+import { offered } from "@olai/effect-cordis";
 import { readProcessIdentity, selfProcessIdentity } from "@odu/launch/processIdentity";
-import { mcpGetRoute, mcpRoute, RouteTransport, serveServiceMcpInProcess } from "./mcpRoute";
-import {
-  LOCAL_ADMISSION,
-  localBroker,
-  NOBODY_ADMISSION,
-  PrincipalBroker,
-} from "@odu/cordis/principal";
+import { LOCAL_ADMISSION, localBroker, NOBODY_ADMISSION } from "@odu/cordis/principal";
 import { authRowRecord, readGithubConfig, signInPageHtml } from "@odu/auth/server";
 import { cloudflareRowRecord, readCloudflareConfig } from "@odu/cloudflare/server";
 import { AUTH_ANONYMOUS_TAGS } from "@odu/auth/surface";
-import {
-  admissionDispatch,
-  admissionStore,
-  connectionLayer,
-  doorGate,
-  doorRoute,
-  rowsRoute,
-  gatedHandlers,
-  liveDispatch,
-  UPGRADE_HEADERS,
-} from "./principal";
+import { connectionLayer, doorGate, gatedHandlers, UPGRADE_HEADERS } from "./principal";
 import type { SurfaceHandlers } from "@kolu/surface/server";
 import { SERVICE_MCP_PATH } from "@odu/service-client/endpoint";
 import { bucketDomainGate } from "./bucketDomain";
@@ -119,46 +102,11 @@ import { reservedPaths } from "./reserved";
 import { servingOptions } from "./serving";
 import { ciRowRecord } from "@odu/ci/row";
 import { cacheRowRecord, readCacheStores, storeConfigMessage } from "@odu/cache/server";
-import { CACHE_KEY } from "@odu/cache/surface";
+import { CACHE_NARRATION } from "@odu/cache/surface";
 import type { RowNeeds } from "@odu/service-client/surface";
-import type { RootedSurfacesRuntime } from "@kolu/surface/server";
-import {
-  BoundOrigin,
-  BucketDomains,
-  Build,
-  Bundle,
-  CacheGrants,
-  CachePurge,
-  DaemonHome,
-  Log,
-  Metrics,
-  type HttpRoutes,
-  type ClaimedRoutes,
-  type Row,
-  type RowRoutes,
-  type RowAgent,
-  NixStore,
-  PublicOrigin,
-  grantsBroker,
-  purgeBroker,
-  RootToken,
-  RowContracts,
-  Routes,
-  Shutdown,
-  StateDir,
-} from "@odu/cordis/services";
-import { metricsBroker } from "@odu/cordis/metrics";
-import {
-  METRICS_AGENT,
-  METRICS_KEY,
-  METRICS_ROW,
-  oduMetricsSurface,
-} from "@odu/cordis/metricsSurface";
-import { metricsFragment } from "./metricsFragment";
+import { BucketDomains, type Row } from "@odu/cordis/services";
 import { readStarter } from "./starter";
-import { metricsRoute } from "./metricsRoute";
-import { openMetricsTokens } from "./metricsTokens";
-import { installUnhandledGuard, unhandledReading } from "./unhandled";
+import { installUnhandledGuard } from "./unhandled";
 import {
   assertPackaged,
   bakedBuild,
@@ -282,11 +230,17 @@ export async function serveWebService(tenure: Tenure): Promise<number> {
     process.stderr.write(`${cacheServer.message}\n`);
     return 1;
   }
-  if (cacheServer.kind === "separate" && (cacheStores.stores.size > 0 || cloudflare.kind === "config")) {
+  if (cacheServer.kind === "separate" && cacheStores.stores.size > 0) {
     process.stderr.write(
-      `odu: this daemon's cache is the separate one at ${cacheServer.origin}, so it ` +
-        `${cacheStores.stores.size > 0 ? "has no buckets to keep in the declared stores" : "has no bucket domains for a tunnel to route"}` +
-        " — declare them on that cache instead\n",
+      `odu: this daemon's cache is the separate one at ${cacheServer.origin}, so it has ` +
+        "no buckets to keep in the declared stores — declare them on that cache instead\n",
+    );
+    return 1;
+  }
+  if (cacheServer.kind === "separate" && cloudflare.kind === "config") {
+    process.stderr.write(
+      `odu: this daemon's cache is the separate one at ${cacheServer.origin}, so it has ` +
+        "no bucket domains for a tunnel to route — declare them on that cache instead\n",
     );
     return 1;
   }
@@ -367,182 +321,70 @@ export async function serveWebService(tenure: Tenure): Promise<number> {
         ]
       : []),
   ];
-  // THE ROOT ROW, read off its own record rather than off its POSITION: `key:
-  // null` is what makes a row the root, and a roster that grew a row above this
-  // one would otherwise hand the `/mcp` door the wrong surface as its core.
-  const coreAgent = (): RowAgent => {
-    const root = ROWS.find((row) => row.key === null);
-    if (root === undefined) throw new Error("odu: the roster has no root row");
-    return root.agent;
-  };
-
   // ── THE HOST ────────────────────────────────────────────────────────────
   //
   // One Cordis context for the tenure, and the rows mounted on it. The host
-  // PROVIDES the facts — the state root, the bound and public origins, the
-  // build, the logger, the store URI, the way to end, the composed bundle and
-  // the router mount — and each SIBLING row is a plugin that names what it
-  // needs. Nothing below this line reads an environment.
-  const run = standing();
-  const host = await run(openHost);
+  // PROVIDES the facts (`./tenure`'s `openTenure`, the same set every root
+  // provides), and each row is a plugin that names what it needs. Nothing
+  // below this line reads an environment.
+  //
+  // THE PRINCIPAL BROKER is built from the DOOR FACT: a row that knows how to
+  // sign somebody in registers its resolver on it in its own `apply`; with
+  // none registered, this daemon is either the local owner (loopback mode) or
+  // nobody at all (a door that is not answering) — the two arms `localBroker`
+  // states.
+  const hasDoor = github.kind === "config";
+  const principals = localBroker({ door: hasDoor });
+  // THE OPERATOR'S CREDENTIAL, derived ONCE: the tags carry it to the rows,
+  // and the host's own metrics fragment and route read it from here.
+  const rootToken = configured(process.env.ODU_ROOT_TOKEN);
   const build = bakedBuild();
-  // THE ROUTE LAYERS, collected for this tenure and read once, at bind, so
-  // `layers` is this list and dies with the tenure. The LIST is here rather than
-  // in `@odu/cordis` for the same reason the roster is: the tag and the
-  // interface a row registers into are shared vocabulary, a mutable list is one
-  // daemon's.
-  const layers: ClaimedRoutes[] = [];
-  const routes: HttpRoutes = {
-    add: (layer) => {
-      layers.push(layer);
-      return () => {
-        const at = layers.indexOf(layer);
-        if (at !== -1) layers.splice(at, 1);
-      };
-    },
-    layers: () => layers,
-  };
-  /** The `/mcp` adapter, once the rows are composed; `null` before that, and on
-   *  every path that never reached a listener. */
-  let mcp: Awaited<ReturnType<typeof serveServiceMcpInProcess>> | null = null;
-  /** The host's own metrics fragment on the composed bundle, once there is a
-   *  bundle to mount it on. Dropped with the rows, for the same reason they
-   *  are: a fragment answering out of a runtime nobody drives is a verb that
-   *  reads a token file after the tenure that owned it ended. */
-  let metricsMounted: { drop: () => Promise<void> } | null = null;
-  let closed = false;
-  const closeHostOnce = async (): Promise<void> => {
-    if (closed) return;
-    closed = true;
-    await run(closeHost(host));
-  };
+  const tenureHost = await openTenure({
+    rows: ROWS,
+    stateDir: stateRoot(process.env),
+    rootToken,
+    nixStore: configured(process.env.ODU_CACHE_STORE),
+    home: home.dir,
+    boundOrigin: origin,
+    publicOrigin: published.origin,
+    build,
+    log,
+    shutdown: () => controller.abort(),
+    principals,
+    unhandled,
+  });
+  /** The host's doors onto the composed bundle, once the rows are composed;
+   *  `null` before that, and on every path that never reached a listener. */
+  let doors: HostDoors | null = null;
 
   const scope = Scope.makeUnsafe();
   try {
-    // THE PRINCIPAL BROKER, before any row, built from the DOOR FACT: a row that
-    // knows how to sign somebody in registers its resolver on this in its own
-    // `apply`; with none registered, this daemon is either the local owner
-    // (loopback mode) or nobody at all (a door that is not answering) — the two
-    // arms `localBroker` states.
-    const hasDoor = github.kind === "config";
-    const principals = localBroker({ door: hasDoor });
-    // The per-request admission the MCP door's dispatch reads. One per tenure:
-    // the composition root makes it, and the adapter is built once over it. Its
-    // FALLBACK is the absent-resolver rule again, for a call outside any request.
-    const admissions = admissionStore(hasDoor ? NOBODY_ADMISSION : LOCAL_ADMISSION);
-    // THE PURGE BROKER, the same shape asked of a different question: a
-    // collection announces the URLs it deleted, and whoever fronts those URLs
-    // forgets them. One per tenure, named by both rows and owned by neither —
-    // with no CDN row mounted nothing is registered and `announce` does
-    // nothing, which is how a cache collects on a daemon that has never heard
-    // of an edge.
-    const purges = purgeBroker();
-    // AND WHERE A RUN ASKS FOR ITS WRITE TOKEN (PLAN 4.1) — the same shape,
-    // the other direction: the runs' row asks, the cache row answers, and the
-    // runs' row is mounted first. With no cache registered every question
-    // answers "no bucket here", which is a daemon whose runs simply do not
-    // push.
-    const grants = grantsBroker();
-    // A SEPARATE CACHE ANSWERS IT instead of a row, through that cache's push
-    // API — registered here, by the host, because no row of this daemon is
-    // the cache. Withdrawn with the tenure's other listeners.
+    // A SEPARATE CACHE ANSWERS A RUN'S GRANT instead of a row, through that
+    // cache's push API — registered here, by the host, because no row of this
+    // daemon is the cache. Withdrawn with the tenure's other listeners.
     if (cacheServer.kind === "separate") {
       stopHandlers.push(
-        grants.register(
+        tenureHost.grants.register(
           remoteGrantor({
             origin: cacheServer.origin,
             token: cacheServer.token,
-            log: (event, fields) => log.info(fields, `odu ${CACHE_KEY}: ${event}`),
+            log: (event, fields) => log.info(fields, `${CACHE_NARRATION} ${event}`),
           }),
         ),
       );
     }
-    // THE SCRAPE'S CONTRIBUTORS, the same shape for the same reason: many rows
-    // register, one route reads. The host renders `/metrics` and counts
-    // nothing itself — a host that read a row's database to publish its hit
-    // rate would be the reach `@odu/cordis` exists to prevent.
-    const metrics = metricsBroker();
-    // THE HOST'S OWN ONE. The rule above is about ROWS, not about the host's
-    // process: these two counts are a property of this process and of no row,
-    // so the host contributes them itself rather than inventing a row to hold
-    // them. Withdrawn with the rest of `stopHandlers`; a scrape that lands
-    // after the listeners come off still reads — `counts()` closes over the
-    // tally, which outlives them.
-    stopHandlers.push(
-      metrics.add({ name: "host/unhandled", read: () => unhandledReading(unhandled) }),
-    );
-    // THE OPERATOR'S CREDENTIAL AND THE STATE ROOT, derived ONCE. The tags
-    // below carry them to the rows; the host's own metrics fragment and route
-    // are not plugins and cannot read a tag, so they read these — not the
-    // environment a third and fourth time.
-    const rootToken = configured(process.env.ODU_ROOT_TOKEN);
-    const stateDir = stateRoot(process.env);
-    // THE SCRAPE CREDENTIAL. Under the per-user state root, beside the cache's
-    // database and the catalog, because it outlives this tenure and a token an
-    // operator minted must survive a restart.
-    const metricsTokens = openMetricsTokens(stateDir);
-    await run(provide(host, PrincipalBroker, () => principals));
-    await run(provide(host, CachePurge, () => purges));
-    await run(provide(host, StateDir, () => stateDir));
-    await run(provide(host, RootToken, () => rootToken));
-    await run(provide(host, CacheGrants, () => grants));
-    await run(provide(host, NixStore, () => configured(process.env.ODU_CACHE_STORE)));
-    await run(provide(host, DaemonHome, () => home.dir));
-    await run(provide(host, BoundOrigin, () => origin));
-    await run(provide(host, PublicOrigin, () => published.origin));
-    await run(provide(host, Build, () => build));
-    await run(provide(host, Log, () => log));
-    await run(provide(host, Shutdown, () => () => controller.abort()));
-    await run(provide(host, Routes, () => routes));
-    await run(provide(host, Metrics, () => metrics));
-    // EVERY ROW'S OWN VERSION, by name, for the identity cell — the roster's
-    // fields copied, and nothing about them understood here.
-    await run(
-      provide(host, RowContracts, () => ({
-        ...Object.fromEntries(ROWS.map((row) => [row.name, row.contract])),
-        // AND THE HOST'S OWN FRAGMENT, which is mounted on every daemon. Its
-        // record carries its version, like a row's — the roster never spells
-        // one, so that a version cannot be moved here without moving it where
-        // it is declared.
-        [METRICS_ROW.name]: METRICS_ROW.contract,
-      })),
-    );
 
     // EVERY ROW IS A PLUGIN, and the runs' row OWNS ITS BUNDLE: its `apply`
     // builds the runtime and `offer`s it, the cache row is held PENDING on that
     // offer until it arrives, and mounting both + `settled` is the whole boot.
     // The host neither constructs a row nor closes one — a bundle built here
-    // would be a runtime with no owner to tear it down, which is the bug this
-    // shape removes.
-    for (const row of ROWS) await run(mountPlugin(host, row.plugin));
-    // SETTLED, not merely mounted: a row provides services its siblings may
-    // name, and mounting returns as soon as a fibre exists rather than once its
-    // `apply` has finished.
-    await run(settled(host, ROWS.map((row) => row.name)));
-    const refusal = brokenRoster(await run(rowReport(host, ROWS.map((row) => row.name))));
-    if (refusal !== null) {
-      process.stderr.write(refusal);
+    // would be a runtime with no owner to tear it down.
+    const mounted = await mountRoster(tenureHost, ROWS);
+    if (!mounted.ok) {
+      process.stderr.write(mounted.message);
       return 1;
     }
-
-    // The runtime the runs' row offered, read once the rows have settled. A
-    // host that is not a plugin reads a service with `offered`.
-    const runtime = offered(host, Bundle);
-    if (runtime === undefined) {
-      process.stderr.write("odu: the ci row offered no runtime — refusing to serve\n");
-      return 1;
-    }
-    // THE HOST'S OWN FRAGMENT, on the bundle the runs' row offered: the verbs
-    // that mint the credential `/metrics` is read with. It is mounted HERE
-    // rather than by a row because the scrape is the host's — no row owns both
-    // the number of cached paths and the number of runs — and because the
-    // token file is the host's too. Dropped in the teardown below, before the
-    // host closes.
-    metricsMounted = runtime.mount(
-      METRICS_KEY,
-      oduMetricsSurface,
-      metricsFragment({ tokens: metricsTokens, rootToken }),
-    );
+    const runtime = mounted.runtime;
     // THE SERVED HANDLERS, WITH THE DOOR IN FRONT OF THEM — and only the
     // SERVED ones: the control socket `daemonMain` opens is owner-only and
     // already local, so it keeps the ungated record.
@@ -562,65 +404,24 @@ export async function serveWebService(tenure: Tenure): Promise<number> {
       return { group: runtime.group, handlers: gated.handlers };
     };
 
-    // THE `/mcp` DOOR — the composed bundle's, so it is the TRANSPORT's and is
-    // built here rather than by any one row: an adapter that served one row
-    // would have to be told what the others are. The adapter and its transport
-    // are one pair for the listener's life (an MCP `Server` binds exactly one
-    // transport, and re-making them per request would rebuild the expose walk
-    // and the resource pusher on every call). The DISPATCH behind it reads the
-    // served record per call, for the reason above.
-    const transport = new RouteTransport();
-    mcp = await serveServiceMcpInProcess({
-      path: SERVICE_MCP_PATH,
-      dispatch: admissionDispatch(
-        liveDispatch(() => served().handlers),
-        admissions,
-      ),
+    // THE HOST'S DOORS — `/mcp`, the metrics fragment and the host routes —
+    // over the composed bundle, so they are the TRANSPORT's rather than any
+    // one row's. The `/mcp` dispatch reads the served record per call, for the
+    // reason above; its FALLBACK admission is the absent-resolver rule again,
+    // for a call outside any request.
+    doors = await hostDoors(tenureHost, {
+      runtime,
+      handlers: () => served().handlers,
+      rows: ROWS,
+      principals,
+      fallback: hasDoor ? NOBODY_ADMISSION : LOCAL_ADMISSION,
+      hasDoor,
+      allowedOrigins,
+      mcpPath: SERVICE_MCP_PATH,
+      rootToken,
       version: build.oduVersion,
-      transport,
-      core: coreAgent(),
-      siblings: {
-        ...Object.fromEntries(
-          ROWS.filter((row) => row.key !== null).map((row) => [row.key as string, row.agent]),
-        ),
-        // THE HOST'S FRAGMENT IS A SIBLING TO AN AGENT, because that is what it
-        // is on the wire: `metrics_token_mint` is reached exactly as
-        // `cache_token_mint` is. It is on every daemon — nothing configures it
-        // away — so unlike the door it is never conditionally absent.
-        [METRICS_KEY]: METRICS_AGENT,
-      },
     });
-    const agentRoutes = Layer.merge(
-      Layer.merge(
-        Layer.merge(
-          mcpRoute(transport, allowedOrigins, SERVICE_MCP_PATH, {
-            store: admissions,
-            broker: principals,
-          }),
-          mcpGetRoute(SERVICE_MCP_PATH),
-        ),
-        // THE DOOR FACT, the HOST'S OWN — whether this daemon has a door is a
-        // fact about its composition, and it changes with `auth`, not with the
-        // runs. The browser asks once before it draws anything.
-        doorRoute(hasDoor),
-      ),
-      Layer.merge(
-        // AND WHICH ROWS ARE HERE: a control for a row that is not mounted opens
-        // a subscription nobody answers. The roster is fixed at boot — and the
-        // host's own metrics fragment is on it, because the roster is what the
-        // MCP bridge advertises a daemon's verbs from. By NAME, the root's
-        // included: a board served by a daemon with no runs (`odu cache serve`)
-        // draws none, and it learns that here.
-        rowsRoute([...ROWS.map((row) => row.name), METRICS_KEY]),
-        // THE SCRAPE. A host route, authorised by the root token or a metrics
-        // token, reading whatever the rows have registered at the moment it is
-        // asked.
-        metricsRoute({ sources: metrics, rootToken, tokens: metricsTokens }),
-      ),
-    );
-    const composed = routes
-      .layers()
-      .reduce<RowRoutes>((all, one) => Layer.merge(all, one.layer), agentRoutes);
+    const composed = tenureHost.routes.composed(doors.routes);
 
     let bound: string;
     try {
@@ -650,7 +451,7 @@ export async function serveWebService(tenure: Tenure): Promise<number> {
               // THUNK: a row that re-applies must not leave this gate holding
               // the service it replaced. The gate itself is composed here, and
               // the host reaches no row's internals.
-              bucketDomainGate(() => offered(host, BucketDomains))(
+              bucketDomainGate(() => offered(tenureHost.host, BucketDomains))(
                 doorGate({
                   broker: principals,
                   mcpPath: SERVICE_MCP_PATH,
@@ -662,7 +463,7 @@ export async function serveWebService(tenure: Tenure): Promise<number> {
                   // layers. Everything else is the shell, and an anonymous
                   // connection meets the sign-in page there — which is what
                   // makes `curl /anything` prove the door.
-                  reservedPaths: reservedPaths(routes.layers()),
+                  reservedPaths: reservedPaths(tenureHost.routes.layers()),
                 })(app),
               ),
           }),
@@ -709,10 +510,10 @@ export async function serveWebService(tenure: Tenure): Promise<number> {
     // THE LISTENER FIRST, THEN THE ROWS: a row's cleanup closes a database and
     // stops a poller, and doing that under a listener still accepting would
     // answer a call out of a runtime nobody drives any more.
-    await mcp?.close();
-    await metricsMounted?.drop();
+    await doors?.mcp.close();
+    await doors?.metricsMounted.drop();
     await Effect.runPromise(Scope.close(scope, Exit.void));
-    await closeHostOnce();
+    await tenureHost.close();
     gate.release();
   }
 }
@@ -781,7 +582,7 @@ function quietLogger(): Logger {
  * prefix is the contract: every cache row event is prefixed with its key.
  */
 export function foregroundLogger(sink: Logger = stderrLogger()): Logger {
-  return foregroundNarration((message) => message.startsWith(`odu ${CACHE_KEY}:`), sink);
+  return foregroundNarration((message) => message.startsWith(CACHE_NARRATION), sink);
 }
 
 /**

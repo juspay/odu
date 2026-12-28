@@ -88,24 +88,12 @@ export type TokenVerdict =
 export function verifyToken(
   repo: CacheRepo,
   presented: string,
-  bucket: string,
+  /** The bucket the token must reach — or `null` for a question asked before
+   *  there is one (`Cache.grantor`: which bucket is this URL?), whose glob the
+   *  caller then applies to whatever bucket the answer names. */
+  bucket: string | null,
   need: Scope,
   now: number,
-): TokenVerdict {
-  return verifyCredential(repo, presented, need, now, bucket);
-}
-
-/**
- * The same verdict with NO bucket to match — for a question asked before
- * there is one (`Cache.grantor`: which bucket is this URL?). The glob is then
- * the caller's to apply, to whatever bucket the answer turns out to name.
- */
-export function verifyCredential(
-  repo: CacheRepo,
-  presented: string,
-  need: Scope,
-  now: number,
-  bucket?: string,
 ): TokenVerdict {
   const row = repo.tokenByHash(hashToken(presented));
   if (row === null) return { ok: false, reason: "unknown" };
@@ -113,7 +101,7 @@ export function verifyCredential(
   if (row.expires !== null && row.expires <= now) {
     return { ok: false, reason: "expired", expiredAt: row.expires };
   }
-  if (bucket !== undefined && !globMatches(row.bucketGlob, bucket)) {
+  if (bucket !== null && !globMatches(row.bucketGlob, bucket)) {
     return { ok: false, reason: "wrong_bucket" };
   }
   if (!scopeAtLeast(row.scope, need)) return { ok: false, reason: "insufficient" };
