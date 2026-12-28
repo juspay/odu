@@ -31,6 +31,7 @@ import {
   scratchDir,
   suitePortFor,
 } from "./harness";
+import { readerFixture } from "./pushFixture";
 import { type WebWorld, startWebService } from "./webHarness";
 
 const ROOT = "e2e-run-push-root";
@@ -109,76 +110,10 @@ function objectsIn(world: WebWorld, rootToken: string, name: string): number {
   return listed.buckets.find((row) => row.name === name)?.objects ?? -1;
 }
 
-/**
- * A fixture repository that READS from a cache, and builds something.
- *
- * The `nixConfig` block is the whole declaration — it is what a consumer
- * already pastes out of `odu cache use` in order to substitute from the bucket
- * — and the recipe is an ordinary `nix build … --out-link result` with nothing
- * about odu in it.
- *
- * The derivation's builder is the LANE'S OWN `bash` — already a store path, so
- * `builtins.storePath` brings its closure into the sandbox without a `nixpkgs`
- * anywhere. Its output references nothing, so what gets pushed is one small
- * path: a derivation out of `nixpkgs` would make this suite a test of a
- * download.
- */
+/** The reader fixture (`./pushFixture`), kept for this suite's cleanup. */
 function fixture(substituter: string, publicKey: string): string {
-  const dir = scratchDir("odu-e2e-run-push-");
+  const dir = readerFixture(substituter, publicKey);
   dirs.push(dir);
-  writeFileSync(
-    join(dir, "flake.nix"),
-    `{
-  nixConfig = {
-    extra-substituters = [ "${substituter}" ];
-    extra-trusted-public-keys = [ "${publicKey}" ];
-  };
-  outputs = { ... }: { };
-}
-`,
-  );
-  writeFileSync(
-    join(dir, "build.nix"),
-    `let
-  bash = builtins.storePath (builtins.getEnv "ODU_E2E_BASH");
-in
-derivation {
-  name = "odu-run-push-e2e";
-  system = builtins.currentSystem;
-  builder = "\${bash}/bin/bash";
-  args = [ "-c" "echo warmed-by-odu > $out" ];
-}
-`,
-  );
-  writeFileSync(
-    join(dir, "justfile"),
-    `[metadata("ci")]
-default: build
-
-build:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    bash=$(readlink -f "$(command -v bash)")
-    export ODU_E2E_BASH=\${bash%/bin/bash}
-    nix build --impure --file build.nix --out-link result
-    readlink -f result
-`,
-  );
-  const git = (...args: string[]): void => {
-    execFileSync("git", args, { cwd: dir, encoding: "utf-8" });
-  };
-  git("init", "-q");
-  git("add", "-A");
-  git(
-    "-c",
-    "user.email=e2e@odu.test",
-    "-c",
-    "user.name=odu e2e",
-    "commit",
-    "-q",
-    "-m",
-    "fixture",
-  );
   return dir;
 }
 

@@ -18,6 +18,10 @@ import type { ClaimedRoutes, RowRoutes } from "@odu/cordis/services";
 import { METRICS_PATH } from "@odu/cordis/metricsSurface";
 import { isReserved, reservedPaths } from "./reserved";
 
+/** The path form and no grants: these suites read the layer's shape and its
+ *  404s, never an address. */
+const NO_ADDRESSES = { urlFor: (name: string) => `/cache/${name}`, bucketAt: () => null };
+
 /** Every path a layer registers, read by building it against a recorder. No
  *  handler runs, so the rows' dependencies are never touched. */
 async function registered(layer: RowRoutes): Promise<string[]> {
@@ -51,7 +55,7 @@ const concrete = (pattern: string): string =>
 
 // The handlers close over these and never run; only the layer's shape is read.
 const ROWS: ReadonlyArray<readonly [string, ClaimedRoutes]> = [
-  ["cache", cacheRoutes({} as Parameters<typeof cacheRoutes>[0])],
+  ["cache", cacheRoutes({} as Parameters<typeof cacheRoutes>[0], NO_ADDRESSES)],
   [
     "auth",
     authRoutes({
@@ -112,7 +116,7 @@ describe("the door gate's reserved set", () => {
     const cache = { bucket: () => null } as unknown as Parameters<typeof cacheRoutes>[0];
     const { handler } = HttpRouter.toWebHandler(
       Layer.merge(
-        cacheRoutes(cache).layer,
+        cacheRoutes(cache, NO_ADDRESSES).layer,
         HttpRouter.add("GET", "/*", () =>
           Effect.succeed(HttpServerResponse.text("shell")),
         ),

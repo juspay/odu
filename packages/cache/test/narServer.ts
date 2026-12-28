@@ -15,6 +15,7 @@ import { NodeHttpServer } from "@effect/platform-node";
 import { nixDump } from "../src/store";
 import { createCache } from "../src/cache";
 import { cacheRoutes } from "../src/routes";
+import { CACHE_MOUNT } from "../src/paths";
 import { diskObjectStore, type ObjectStore } from "@odu/objects";
 import { LOCAL_STORE } from "../src/surface";
 import { join } from "node:path";
@@ -81,7 +82,9 @@ if (path === "routes") {
   const scope = await runtime.runPromise(Scope.make());
   const handler = await runtime.runPromise(
     Effect.gen(function* () {
-      const httpEffect = yield* HttpRouter.toHttpEffect(cacheRoutes(cache).layer);
+      const httpEffect = yield* HttpRouter.toHttpEffect(
+        cacheRoutes(cache, { urlFor: (name) => `${CACHE_MOUNT}/${name}`, bucketAt: () => null }).layer,
+      );
       return yield* NodeHttpServer.makeHandler(httpEffect, { scope });
     }).pipe(Effect.provideService(Scope.Scope, scope)),
   );

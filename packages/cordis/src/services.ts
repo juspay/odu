@@ -106,8 +106,9 @@ export const Bundle = serviceTag<RootedSurfacesRuntime<never>>("odu:bundle");
 export const SERVICE_DOOR_PATH = "/_odu/door";
 
 /**
- * WHICH SIBLING ROWS THIS DAEMON MOUNTS — the host's composition, as a fact a
- * client may read before it draws anything.
+ * WHICH ROWS THIS DAEMON MOUNTS, by name — the root's (`ci`) when it has one,
+ * every sibling's, and the host's `metrics` fragment: the host's composition,
+ * as a fact a client may read before it draws anything.
  *
  * The browser drew a Tunnel switch and opened a `routes` subscription on every
  * bucket page even on a daemon with no tunnel row; the bridge composed its MCP
@@ -342,6 +343,14 @@ export function purgeBroker(): CachePurge {
  * run it mints for is one this daemon just accepted, and the token it gets back
  * is write-scoped to one bucket and expires. Administrative cache verbs keep
  * needing the root token; this is not one of them.
+ *
+ * **The answerer may be another process** (issue #204). An `odu web` whose
+ * cache is a separate `odu cache serve` registers a grantor that asks that
+ * cache's push API, with a `grant`-scope token the cache issued — which is why
+ * the two questions that answer are PROMISES: in process they resolve at once,
+ * across a network they are a request. `revoke` stays fire-and-forget on both,
+ * because the run that calls it has already ended and a failure is the
+ * grantor's to log; the token's expiry is the backstop either way.
  */
 export interface CacheGrants {
   /** IS A CACHE REGISTERED AT ALL — the early exit that keeps a daemon serving
@@ -350,9 +359,11 @@ export interface CacheGrants {
    *  BUCKET, answered by {@link GrantedBucket}, and a second address here
    *  would be one nobody reads. */
   serves(): boolean;
-  /** The bucket this daemon serves AT THAT SUBSTITUTER URL, or `null`. See
-   *  {@link GrantedBucket} for why the URL and never a probe. */
-  bucketAt(substituter: string): GrantedBucket | null;
+  /** The bucket this daemon's cache serves AT THAT SUBSTITUTER URL, or
+   *  `null`. See {@link GrantedBucket} for why the URL and never a probe.
+   *  Rejects when a separate cache could not be asked — which is not the same
+   *  answer as "not a bucket here", and the caller says which it was. */
+  bucketAt(substituter: string): Promise<GrantedBucket | null>;
   /**
    * A WRITE TOKEN FOR ONE RUN AND ONE BUCKET.
    *
@@ -362,9 +373,10 @@ export interface CacheGrants {
    * row whose page shows the word, and an asker that supplied either would be
    * one of two askers who could supply different ones.
    *
-   * `null` when no cache is registered or the bucket is gone.
+   * `null` when no cache is registered or the bucket is gone; rejects when a
+   * separate cache could not be asked.
    */
-  mint(request: { bucket: string; runId: string }): { id: string; token: string } | null;
+  mint(request: { bucket: string; runId: string }): Promise<{ id: string; token: string } | null>;
   /** Let a minted token go, by id. Idempotent: an unknown id is not an error,
    *  because the caller revoking at finalize cannot know whether a restart
    *  already did. */
@@ -401,8 +413,8 @@ export interface GrantedBucket {
  *  absent-answerer defaults. A registered grantor is itself the answer to
  *  `serves`. */
 export interface CacheGrantor {
-  bucketAt(substituter: string): GrantedBucket | null;
-  mint(request: { bucket: string; runId: string }): { id: string; token: string } | null;
+  bucketAt(substituter: string): Promise<GrantedBucket | null>;
+  mint(request: { bucket: string; runId: string }): Promise<{ id: string; token: string } | null>;
   revoke(id: string): void;
 }
 
@@ -425,8 +437,8 @@ export function grantsBroker(): CacheGrants {
   let installed: { readonly grantor: CacheGrantor } | null = null;
   return {
     serves: () => installed !== null,
-    bucketAt: (substituter) => installed?.grantor.bucketAt(substituter) ?? null,
-    mint: (request) => installed?.grantor.mint(request) ?? null,
+    bucketAt: async (substituter) => (await installed?.grantor.bucketAt(substituter)) ?? null,
+    mint: async (request) => (await installed?.grantor.mint(request)) ?? null,
     revoke: (id) => installed?.grantor.revoke(id),
     register(grantor) {
       if (installed !== null) throw new GrantClaimRefused();

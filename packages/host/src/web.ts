@@ -60,23 +60,24 @@
  * dialling the successor.
  */
 
-import { spawnSync } from "node:child_process";
 import {
   claimPidGate,
   daemonMain,
-  type DaemonExit,
   type DaemonLifetime,
   type Logger,
   stderrLogger,
 } from "@kolu/surface-daemon";
+import { brokenRoster, configured, exitCodeOf, foregroundNarration } from "./tenure";
 import { parseAllowedOrigins } from "@kolu/surface/ws-origin";
 import { serveSurfaceApp } from "@kolu/surface-app/serve";
 import {
+  readOriginVariable,
   readPublicOrigin,
   serviceBind,
   serviceMcpUrl,
   serviceOrigin,
 } from "@odu/service-client/endpoint";
+import { readCacheServer, remoteGrantor } from "@odu/cache/grants";
 import { stateRoot } from "@odu/run-history/paths";
 import { Effect, Exit, Layer, Scope } from "effect";
 import {
@@ -171,27 +172,6 @@ import {
   readService,
 } from "@odu/launch/webLauncher";
 
-
-
-/** The exit code a daemon tenure ends with. `@kolu/surface-daemon` computes
- *  this too, but only inside `daemonProcessMain`, which owns `process.exit` —
- *  and odu's binary owns its own exit edge for every command (see `main.ts`'s
- *  `exitAfterFlush`, which exists because a large answer must drain before the
- *  process ends). Two owners of one exit is one too many, so the mapping is
- *  spelled here instead. */
-function exitCodeOf(exit: DaemonExit): number {
-  switch (exit.kind) {
-    // Yielding to a live instance is a SUCCESS: the caller wanted a service and
-    // there is one.
-    case "already-running":
-      return 0;
-    case "shutdown":
-      return exit.reason === "runtime-fault" ? 1 : 0;
-    case "serve-failed":
-      return 1;
-  }
-}
-
 /**
  * THE DAEMON. Claims the gate, binds the listener, serves until told to stop.
  *
@@ -258,13 +238,6 @@ export async function serveWebService(tenure: Tenure): Promise<number> {
   // here rather than in `@odu/service` because this is the one place that reads
   // an environment, and refused HERE rather than concatenated there: a value
   // with a path would build a substituter URL nobody asked for.
-  /** An environment variable's value, or `null` when it is unset or blank. A
-   *  blank `$ODU_ROOT_TOKEN=` is the same absence as no variable at all, and
-   *  reading it as a real token would make an empty string a credential. */
-  const configured = (value: string | undefined): string | null => {
-    const trimmed = value?.trim();
-    return trimmed === undefined || trimmed === "" ? null : trimmed;
-  };
   const published = readPublicOrigin(process.env);
   if (!published.ok) {
     process.stderr.write(`odu: ${published.message}\n`);
@@ -296,6 +269,25 @@ export async function serveWebService(tenure: Tenure): Promise<number> {
   const cacheStores = readCacheStores(process.env);
   if (cacheStores.kind === "refused") {
     process.stderr.write(`${storeConfigMessage(cacheStores.refusal)}\n`);
+    return 1;
+  }
+  // AND WHETHER THE CACHE IS THIS DAEMON'S AT ALL (issue #204). A separate
+  // `odu cache serve` is named by its origin and the grant token it issued; the
+  // cache row is then not mounted here, and a run's token is asked of that
+  // cache's push API instead of this process's broker. What only an embedded
+  // cache can use — declared stores, a tunnel for its bucket domains — is
+  // refused beside it rather than ignored.
+  const cacheServer = readCacheServer(process.env, readOriginVariable);
+  if (cacheServer.kind === "refused") {
+    process.stderr.write(`${cacheServer.message}\n`);
+    return 1;
+  }
+  if (cacheServer.kind === "separate" && (cacheStores.stores.size > 0 || cloudflare.kind === "config")) {
+    process.stderr.write(
+      `odu: this daemon's cache is the separate one at ${cacheServer.origin}, so it ` +
+        `${cacheStores.stores.size > 0 ? "has no buckets to keep in the declared stores" : "has no bucket domains for a tunnel to route"}` +
+        " — declare them on that cache instead\n",
+    );
     return 1;
   }
 
@@ -353,7 +345,9 @@ export async function serveWebService(tenure: Tenure): Promise<number> {
   // and OFFERS it, so its members keep the bare `surface/runs/...` tags.
   const ROWS: ReadonlyArray<Row> = [
     ciRowRecord,
-    cacheRowRecord(cacheStores.stores),
+    // THE CACHE, unless it is a separate process: then this daemon serves no
+    // bucket, and its runs push to that one (see `cacheServer` above).
+    ...(cacheServer.kind === "embedded" ? [cacheRowRecord(cacheStores.stores)] : []),
     // THE DOOR, when this daemon has one. A GitHub App configured means the row
     // is mounted, and with none configured nothing asks who is calling — which
     // is loopback mode, unchanged.
@@ -449,6 +443,20 @@ export async function serveWebService(tenure: Tenure): Promise<number> {
     // answers "no bucket here", which is a daemon whose runs simply do not
     // push.
     const grants = grantsBroker();
+    // A SEPARATE CACHE ANSWERS IT instead of a row, through that cache's push
+    // API — registered here, by the host, because no row of this daemon is
+    // the cache. Withdrawn with the tenure's other listeners.
+    if (cacheServer.kind === "separate") {
+      stopHandlers.push(
+        grants.register(
+          remoteGrantor({
+            origin: cacheServer.origin,
+            token: cacheServer.token,
+            log: (event, fields) => log.info(fields, `odu ${CACHE_KEY}: ${event}`),
+          }),
+        ),
+      );
+    }
     // THE SCRAPE'S CONTRIBUTORS, the same shape for the same reason: many rows
     // register, one route reads. The host renders `/metrics` and counts
     // nothing itself — a host that read a row's database to publish its hit
@@ -511,25 +519,9 @@ export async function serveWebService(tenure: Tenure): Promise<number> {
     // name, and mounting returns as soon as a fibre exists rather than once its
     // `apply` has finished.
     await run(settled(host, ROWS.map((row) => row.name)));
-    const report = await run(rowReport(host, ROWS.map((row) => row.name)));
-    const broken = [...report].filter(([, row]) => row.state !== "running");
-    if (broken.length > 0) {
-      process.stderr.write(
-        `odu: ${broken
-          .map(([name, row]) =>
-            row.state === "failed"
-              ? `the "${name}" row failed to start${row.fault === undefined ? "" : `: ${row.fault}`}`
-              : `the "${name}" row is ${row.state}${
-                  row.state === "waiting" && row.missing !== undefined
-                    ? ` on ${row.missing.join(", ")}`
-                    : ""
-                }`,
-          )
-          .join("; ")}.\n` +
-          "odu: refusing to serve half a surface — a missing row answers " +
-          "`unknown verb` to every member it owns, which reads as a build skew " +
-          "rather than as the fault it is.\n",
-      );
+    const refusal = brokenRoster(await run(rowReport(host, ROWS.map((row) => row.name))));
+    if (refusal !== null) {
+      process.stderr.write(refusal);
       return 1;
     }
 
@@ -616,11 +608,10 @@ export async function serveWebService(tenure: Tenure): Promise<number> {
         // AND WHICH ROWS ARE HERE: a control for a row that is not mounted opens
         // a subscription nobody answers. The roster is fixed at boot — and the
         // host's own metrics fragment is on it, because the roster is what the
-        // MCP bridge advertises a daemon's verbs from.
-        rowsRoute([
-          ...ROWS.map((row) => row.key).filter((key): key is string => key !== null),
-          METRICS_KEY,
-        ]),
+        // MCP bridge advertises a daemon's verbs from. By NAME, the root's
+        // included: a board served by a daemon with no runs (`odu cache serve`)
+        // draws none, and it learns that here.
+        rowsRoute([...ROWS.map((row) => row.name), METRICS_KEY]),
         // THE SCRAPE. A host route, authorised by the root token or a metrics
         // token, reading whatever the rows have registered at the moment it is
         // asked.
@@ -790,15 +781,7 @@ function quietLogger(): Logger {
  * prefix is the contract: every cache row event is prefixed with its key.
  */
 export function foregroundLogger(sink: Logger = stderrLogger()): Logger {
-  return {
-    debug: () => {},
-    info: (fields, message, ...rest) => {
-      if (typeof message !== "string" || !message.startsWith(`odu ${CACHE_KEY}:`)) return;
-      sink.info(fields, message, ...rest);
-    },
-    warn: sink.warn,
-    error: sink.error,
-  };
+  return foregroundNarration((message) => message.startsWith(`odu ${CACHE_KEY}:`), sink);
 }
 
 /**

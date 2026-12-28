@@ -30,13 +30,13 @@ const KEY = "main-1:qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqs=";
 function serving(at: Record<string, string> = { [`${OURS}/cache/main`]: "main" }): CacheGrants {
   const grants = grantsBroker();
   const grantor: CacheGrantor = {
-    bucketAt: (substituter): GrantedBucket | null => {
+    bucketAt: async (substituter): Promise<GrantedBucket | null> => {
       const name = at[substituter.replace(/\/+$/, "")];
       return name === undefined
         ? null
         : { name, publicKey: KEY, origin: OURS, substituter };
     },
-    mint: () => ({ id: "tok-1", token: "odu_test" }),
+    mint: async () => ({ id: "tok-1", token: "odu_test" }),
     revoke: () => {},
   };
   grants.register(grantor);
@@ -185,11 +185,11 @@ describe("resolving where a checkout pushes", () => {
     const asked: string[] = [];
     const grants = grantsBroker();
     grants.register({
-      bucketAt: (substituter) => {
+      bucketAt: async (substituter) => {
         asked.push(substituter);
         return null;
       },
-      mint: () => ({ id: "tok-1", token: "odu_test" }),
+      mint: async () => ({ id: "tok-1", token: "odu_test" }),
       revoke: () => {},
     });
     const many = Array.from({ length: 10_000 }, (_, i) => `https://many${i}.example`);

@@ -1027,7 +1027,7 @@ export function Detail(props: {
    *  SHELL's vocabulary — `packages/web-ui/src/app.tsx` is the one speller of
    *  `#/cache/<bucket>` — and a face that wrote one itself would be a second
    *  place a cross-row address could drift. */
-  bucketHref: (bucket: string) => string;
+  bucketHref: (target: { readonly bucket: string; readonly substituter: string }) => string;
   /** The page's own ticking clock — the SAME one the board's ages read, so a
    *  live run's timeline grows on one interval rather than this view's second
    *  idea of now. The run row carries the origin; the clock carries the end. */
@@ -1217,7 +1217,7 @@ export function Detail(props: {
                     {(target) => (
                       <>
                         {"pushes to "}
-                        <a class="link" href={props.bucketHref(target().bucket)}>
+                        <a class="link" href={props.bucketHref(target())}>
                           {target().bucket}
                         </a>
                         {noteSuffix(push().keyWarning)}

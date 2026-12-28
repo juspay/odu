@@ -98,8 +98,23 @@ export function webAppNamespace(origin: string): string {
 export function webHomeOptions(
   origin: string,
   env: Record<string, string | undefined> = process.env,
-): { app: string; placement: "state"; socketOverride?: string } {
-  const app = webAppNamespace(origin);
+): DaemonHomeOptions {
+  return homeOptions(webAppNamespace(origin), env);
+}
+
+/** What kolu's `daemonHome` takes, as odu derives it. */
+export interface DaemonHomeOptions {
+  readonly app: string;
+  readonly placement: "state";
+  readonly socketOverride?: string;
+}
+
+/** THE HOME FOR ONE NAMESPACE — the rule {@link webHomeOptions} applies to a
+ *  web service's, for any odu daemon (`odu cache serve` is `odu-cache`). */
+export function homeOptions(
+  app: string,
+  env: Record<string, string | undefined> = process.env,
+): DaemonHomeOptions {
   const explicit = env.ODU_STATE_DIR?.trim();
   if (explicit === undefined || explicit === "") {
     return { app, placement: "state" };

@@ -177,8 +177,10 @@ export const CacheBucketIdentitySchema = Schema.Struct({
 });
 export type CacheBucketIdentity = typeof CacheBucketIdentitySchema.Type;
 
-/** The three scopes, ordered: admin covers write covers read. */
-export const CacheScopeSchema = Schema.Literals(["read", "write", "admin"]);
+/** The four scopes, ordered: admin covers grant covers write covers read.
+ *  `grant` is what a SEPARATE `odu web` holds for this cache: it asks the
+ *  push API for a run's own write token and administers nothing. */
+export const CacheScopeSchema = Schema.Literals(["read", "write", "grant", "admin"]);
 export type CacheScope = typeof CacheScopeSchema.Type;
 
 /** A token's public half. The plaintext appears exactly once, in the answer
@@ -1219,8 +1221,14 @@ export const CACHE_KEY = "cache";
  * is the collector's own answer, read through the same function `gc.run`
  * evicts by, and it names pins to every reader of `bucket.paths`, which takes
  * no credential. An optional output field; a reader that ignores it sees 4.8.
+ *
+ * 4.10: A GRANT TOKEN. Additive: `grant` joins the scopes `token.mint` takes
+ * and a token's public half answers. A grant token is what a SEPARATE `odu
+ * web` holds for this cache (issue #204): it asks the push API for a run's own
+ * write token, revokes that token when the run ends, and administers nothing.
+ * A reader that never mints one sees 4.9.
  */
-export const CACHE_CONTRACT_VERSION = "4.9";
+export const CACHE_CONTRACT_VERSION = "4.10";
 
 /** THE CACHE AND NOTHING ELSE — what a face that reads only this row declares
  *  (`odu cache …`), in the shape `admitService` takes. */

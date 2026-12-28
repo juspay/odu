@@ -18,7 +18,7 @@
  * caller — so this answers the ambiguity rather than resolving it.
  */
 
-import type { LaunchPush, PushPort } from "./ports";
+import type { LaunchPush, PushGrant, PushPort } from "./ports";
 
 export type PreparedPush =
   | {
@@ -49,7 +49,21 @@ export async function preparePush(
     return { kind: "prepared", push: null, skipped: resolved.reason, keyWarning: null };
   }
   const target = resolved.target;
-  const granted = port.grant({ bucket: target.bucket, runId });
+  let granted: PushGrant | null;
+  try {
+    granted = await port.grant({ bucket: target.bucket, runId });
+  } catch (err) {
+    // A SEPARATE CACHE THAT DID NOT ANSWER: the run still runs — it is not
+    // the build's fault — and its setup log says why nothing was pushed.
+    return {
+      kind: "prepared",
+      push: null,
+      skipped: `could not mint "${target.bucket}"'s token: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+      keyWarning: null,
+    };
+  }
   if (granted === null) {
     // THE BUCKET WENT AWAY between the resolution and the mint — deleted by an
     // operator in that window. Nothing is pushed, and the reason is this

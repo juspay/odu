@@ -172,7 +172,14 @@ function hashOf(route: Route): string {
 }
 
 export function App(props: {
+  /** THE WIRE'S CORE. On a daemon with no runs (`odu cache serve`) the core is
+   *  the host's identity alone, and only its `service` cell — the one member
+   *  every root serves under the same tag — is ever read through this; `runs`
+   *  says which daemon this is. */
   client: CiClient;
+  /** ARE THE RUNS MOUNTED? `GET /_odu/rows` names `ci` when they are. A board
+   *  with none draws no Runs or Machines row and opens no runs subscription. */
+  runs: boolean;
   /** ASKS THE HOST WHETHER IT HAS A DOOR, once more — `main.tsx` owns the
    *  request (it is a host route, and the fence keeps host routes to the
    *  entry), and this component owns the moment to make it. */
@@ -191,9 +198,9 @@ export function App(props: {
   /** Does this daemon have a DOOR? The host answers `GET /_odu/door` before
    *  the first render; `null` means the answer did not arrive. */
   door: DoorState;
-  /** WHICH SIBLING ROWS ARE MOUNTED, from `GET /_odu/rows`. A row that is not
-   *  here gets no switch and no subscription — the door's pattern for a
-   *  presence fact. */
+  /** WHICH ROWS ARE MOUNTED, from `GET /_odu/rows`. A row that is not here
+   *  gets no switch and no subscription — the door's pattern for a presence
+   *  fact. */
   rows: ReadonlyArray<string>;
   readout: SurfaceReadout;
   onReload: () => void;
@@ -339,7 +346,7 @@ export function App(props: {
     // page that can see runs: built before the door is known they are refused
     // on every accept, and left standing when the board hides they keep
     // receiving frames nobody draws. A detachable owner is what lets it go.
-    if (boardShown() && ambient() === null) {
+    if (props.runs && boardShown() && ambient() === null) {
       createRoot((dispose) => {
         ambientRoot = dispose;
         setAmbient(ciAmbient(props.client));
@@ -358,14 +365,23 @@ export function App(props: {
   // A `Match` narrows nothing into its children, so the readings the rail and
   // the switch need are memos rather than a discriminated `route()` read
   // inside the JSX.
-  const atCache = createMemo(() => route().at === "cache");
   const atTunnel = createMemo(() => route().at === "tunnel");
   const atProfile = createMemo(() => route().at === "profile");
   const atPeople = createMemo(() => route().at === "people");
-  const atMachines = createMemo(() => route().at === "machines");
+  const atMachines = createMemo(() => props.runs && route().at === "machines");
   /** THE TUNNEL ROW'S PRESENCE. Without its token the row is not mounted, and
    *  a switch would open a subscription nothing answers. */
   const tunnelRow = createMemo(() => props.rows.includes("cloudflare"));
+  /** THE CACHE ROW'S PRESENCE. An `odu web` whose cache is a separate process
+   *  mounts none, and a daemon with no runs mounts nothing else. */
+  const cacheRow = createMemo(() => props.rows.includes("cache"));
+  /** WITH NO RUNS, a runs address is the cache's front page: the board's own
+   *  default (`#/`) has nothing else to land on. */
+  const atCache = createMemo(
+    () =>
+      cacheRow() &&
+      (route().at === "cache" || (!props.runs && !atTunnel() && !atProfile() && !atPeople())),
+  );
   /** THE PEOPLE PAGE IS AN OWNER'S, drawn for a signed-in owner only: a local
    *  owner has no door, so there is no role table to read. */
   const canGrant = createMemo(() => who()?.kind === "user" && holdsFloor("owner"));
@@ -383,7 +399,7 @@ export function App(props: {
   /** The runs are showing when nothing else is. One reading, because the rail
    *  and the face switch must never disagree about which screen is up. */
   const atRuns = createMemo(
-    () => !atCache() && !atTunnel() && !atProfile() && !atPeople(),
+    () => props.runs && !atCache() && !atTunnel() && !atProfile() && !atPeople(),
   );
 
   /** What the connection indicator says, and in which hue — one call, because
@@ -480,22 +496,28 @@ export function App(props: {
                 arriving with a screen reader hears "Cache, pressed" rather
                 than a navigation menu's worth of ceremony. */}
             <nav class="nav" aria-label="board rows">
-              <RailRow
-                label="Runs"
-                pressed={atRuns() && !atMachines()}
-                count={runsCount()}
-                onPick={() => go({ at: "board" })}
-              />
-              <RailRow
-                label="Cache"
-                pressed={atCache()}
-                onPick={() => go({ at: "cache", bucket: null })}
-              />
-              <RailRow
-                label="Machines"
-                pressed={atMachines()}
-                onPick={() => go({ at: "machines" })}
-              />
+              <Show when={props.runs}>
+                <RailRow
+                  label="Runs"
+                  pressed={atRuns() && !atMachines()}
+                  count={runsCount()}
+                  onPick={() => go({ at: "board" })}
+                />
+              </Show>
+              <Show when={cacheRow()}>
+                <RailRow
+                  label="Cache"
+                  pressed={atCache()}
+                  onPick={() => go({ at: "cache", bucket: null })}
+                />
+              </Show>
+              <Show when={props.runs}>
+                <RailRow
+                  label="Machines"
+                  pressed={atMachines()}
+                  onPick={() => go({ at: "machines" })}
+                />
+              </Show>
               {/* The tunnel row is mounted only on a daemon with a Cloudflare
                   token, and the role table is an owner's: a switch for either
                   where it does not apply is a control that only refuses. */}
@@ -619,8 +641,12 @@ export function App(props: {
                   onRoute={(next) => go(next)}
                   // THE ONE SPELLER OF A CROSS-ROW ADDRESS. The run page
                   // links the bucket it pushes to (PLAN 4.1) through this
-                  // rather than writing `#/cache/<name>` in a face.
-                  bucketHref={(bucket) => hashOf({ at: "cache", bucket })}
+                  // rather than writing `#/cache/<name>` in a face — and when
+                  // the cache is a separate process, there is no bucket page
+                  // here, so the link is the bucket's own, at its substituter.
+                  bucketHref={(target) =>
+                    cacheRow() ? hashOf({ at: "cache", bucket: target.bucket }) : target.substituter
+                  }
                   ambient={held()}
                   canRun={holdsFloor("member")}
                   canAdminister={holdsFloor("admin")}

@@ -55,6 +55,10 @@ const LEDGER: ContractLedger = {
   // `until` — the collector's own holds, read by the bucket page's "kept by"
   // column. One optional output field; additive.
   "4.9": "2ebaa92b37473d69",
+  // 4.10 — issue #204: `grant` joins the token scopes, the credential a
+  // SEPARATE `odu web` holds to ask this cache's push API for a run's own
+  // write token. One literal more on a token's scope; additive.
+  "4.10": "332f886ee5a95267",
 };
 
 describe("the cache row's contract", () => {

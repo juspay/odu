@@ -42,12 +42,14 @@
 
 import { Effect, Layer, Stream } from "effect";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
-import type { ClaimedRoutes } from "@odu/cordis/services";
+import type { ClaimedRoutes, GrantedBucket } from "@odu/cordis/services";
 import { type Cache, type NarSource } from "./cache";
 import type { ByteRange, UploadedPart } from "@odu/objects";
 import {
   CACHE_MOUNT,
   CACHE_ROUTE_PATHS,
+  GRANT_RESOLVE_PATH,
+  GRANTS_API,
   HASH_PATTERN,
   NARINFO_SUFFIX,
   PARTS_HEADER,
@@ -580,16 +582,28 @@ document.addEventListener("click", function (event) {
 
 export { CACHE_ROUTE_PATHS } from "./paths";
 
-export function cacheRoutes(
-  cache: Cache,
-  /** The substituter URL a bucket publishes. The ROW knows the deployment's
-   *  public origin; a route suite that does not passes the path form. */
-  urlFor: (name: string) => string = (name) => `${CACHE_MOUNT}/${name}`,
-): ClaimedRoutes<ReturnType<typeof cacheLayer>> {
-  return { layer: cacheLayer(cache, urlFor), paths: CACHE_ROUTE_PATHS };
+/**
+ * WHERE A BUCKET IS REACHABLE — the two questions the routes ask of the ROW,
+ * which is the one thing that knows the deployment's public origin, a
+ * bucket's domain and its store's public URL.
+ */
+export interface BucketAddresses {
+  /** The substituter URL a bucket publishes. */
+  urlFor(name: string): string;
+  /** Which bucket a substituter URL names here, decided from the URL alone
+   *  (`@odu/cordis`'s `GrantedBucket`) — what a separate odu asks before it
+   *  mints a run's grant. */
+  bucketAt(substituter: string): GrantedBucket | null;
 }
 
-function cacheLayer(cache: Cache, urlFor: (name: string) => string) {
+export function cacheRoutes(
+  cache: Cache,
+  addresses: BucketAddresses,
+): ClaimedRoutes<ReturnType<typeof cacheLayer>> {
+  return { layer: cacheLayer(cache, addresses), paths: CACHE_ROUTE_PATHS };
+}
+
+function cacheLayer(cache: Cache, { urlFor, bucketAt }: BucketAddresses) {
   /** The public page and its JSON form — one handler for both spellings. */
   const consumerFacts = (request: HttpServerRequest.HttpServerRequest) =>
     Effect.gen(function* () {
@@ -1130,6 +1144,62 @@ function cacheLayer(cache: Cache, urlFor: (name: string) => string) {
     ),
 
     /**
+     * THE GRANT, ASKED BY A SEPARATE ODU (issue #204). An `odu web` whose
+     * cache is this process asks the three questions its in-process broker
+     * answers when the cache is mounted beside its runs: which bucket a
+     * `flake.nix` substituter names, a run's own write token for it, and that
+     * token taken back when the run ends.
+     *
+     * The caller presents the root token or a `grant`-scope token, and its
+     * GLOB bounds every answer: a bucket outside it is a 404 exactly like a
+     * bucket that does not exist, so a grant token cannot list what it may not
+     * reach. The mint and the revoke are the in-process ones — the same scope,
+     * the same expiry, the same `run <id>` label — so a run cannot tell which
+     * way its token came.
+     */
+    HttpRouter.add("POST", GRANT_RESOLVE_PATH, (request) =>
+      Effect.gen(function* () {
+        const grantor = cache.grantor(request.headers["authorization"]);
+        if (!grantor.ok) return refused(cache, request, grantor.message, grantor.status);
+        const substituter = stringField(yield* request.json, "substituter");
+        if (substituter === null) {
+          return refused(cache, request, 'expected {"substituter": "<url>"}');
+        }
+        const bucket = bucketAt(substituter);
+        if (bucket === null || !grantor.covers(bucket.name)) {
+          return HttpServerResponse.empty({ status: 404 });
+        }
+        return HttpServerResponse.jsonUnsafe(bucket);
+      }),
+    ),
+    HttpRouter.add("POST", `${PUSH_API}/buckets/:bucket/grants`, (request) =>
+      Effect.gen(function* () {
+        const admitted = admit(cache, request, yield* param("bucket"), "grant");
+        if (!admitted.ok) return admitted.response;
+        const runId = stringField(yield* request.json, "runId");
+        if (runId === null || runId.length > MAX_RUN_ID || /\s/.test(runId)) {
+          return refused(cache, request, `expected {"runId": "…"}, ${MAX_RUN_ID} characters at most`);
+        }
+        const granted = cache.grantRunToken({ bucket: admitted.bucket.name, runId });
+        if (granted === null) return HttpServerResponse.empty({ status: 404 });
+        cache.log("cache.grant.minted", { bucket: admitted.bucket.name, run: runId, id: granted.id });
+        return HttpServerResponse.jsonUnsafe(granted, { status: 201 });
+      }),
+    ),
+    HttpRouter.add("DELETE", `${GRANTS_API}/:id`, (request) =>
+      Effect.gen(function* () {
+        const grantor = cache.grantor(request.headers["authorization"]);
+        if (!grantor.ok) return refused(cache, request, grantor.message, grantor.status);
+        const id = yield* param("id");
+        if (!cache.revokeRunToken(id, grantor.covers)) {
+          return HttpServerResponse.empty({ status: 404 });
+        }
+        cache.log("cache.grant.revoked", { id });
+        return HttpServerResponse.empty({ status: 204 });
+      }),
+    ),
+
+    /**
      * A CLAIMED PREFIX MEANS "MINE". Anything under one of this row's paths
      * that matched no protocol file is the CACHE's 404 — text, never the
      * shell's catch-all. Without these, `…/cache/kolu/nope` met the board's
@@ -1150,6 +1220,17 @@ function missingRoute(): HttpServerResponse.HttpServerResponse {
     status: 404,
     contentType: "text/plain; charset=utf-8",
   });
+}
+
+/** A run id is the asker's and opaque here; this is only a bound on what a
+ *  token's label may grow to. */
+const MAX_RUN_ID = 200;
+
+/** One non-empty string field of a JSON body, or `null`. */
+function stringField(body: unknown, field: string): string | null {
+  if (body === null || typeof body !== "object" || !(field in body)) return null;
+  const value = (body as Record<string, unknown>)[field];
+  return typeof value === "string" && value.trim() !== "" ? value : null;
 }
 
 /** One route parameter, as an Effect so it can be yielded beside the handler's

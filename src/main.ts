@@ -27,8 +27,9 @@
  * remote client read, and the service itself.
  *
  *   odu ci <run|wait|rerun|…>   the runs (@odu/cli/ciCli)
- *   odu cache <use|login|push|target>
- *                             the cache's shell-native verbs (@odu/cache/cli)
+ *   odu cache <serve|use|login|push|target>
+ *                             the cache's shell-native verbs (@odu/cache/cli);
+ *                             `serve` is the cache ON ITS OWN (@odu/host/cacheServe)
  *   odu auth login              this machine's token for a server (@odu/auth/cli)
  *   odu web [--background]      the service itself
  *   odu surface <verb>          the service, projected as argv
@@ -56,6 +57,7 @@ import { serviceMcpCommand } from "@odu/cli/serviceMcp";
 import { ODU_VERSION } from "@odu/execution/common/version";
 import { surfaceCliMain } from "@odu/cli/serviceCli";
 import { webCommand, webDaemonCommand } from "@odu/host/web";
+import { cacheServeCommand } from "@odu/host/cacheServe";
 import { connectToService, EVERY_ROW_NEEDS } from "@odu/cli/wire";
 import { authCommand } from "@odu/auth/cli";
 import { errorMessage, errorStack } from "@odu/execution/common/effectEdge";
@@ -72,10 +74,12 @@ board, or \`odu surface <row> <verb>\` for a terminal and \`odu mcp\` for an age
 ci <run|wait|rerun|cancel|logs|history|status|attach|hosts|lease|release|dump|graph|protect>
                               # the runs: start one in this checkout, watch it,
                               # read a log, retry, cancel (odu ci --help)
-cache <use|login|push|target> # a bucket's nix.conf and netrc lines, this
-                              # machine's token for a cache, and a push from
-                              # HERE (odu cache --help). Buckets, tokens, pins
-                              # and GC are the board, or \`odu surface cache …\`
+cache <serve|use|login|push|target>
+                              # the cache on its own (serve), a bucket's
+                              # nix.conf and netrc lines, this machine's token
+                              # for a cache, and a push from HERE (odu cache
+                              # --help). Buckets, tokens, pins and GC are the
+                              # board, or \`odu surface cache …\`
 auth login <origin>           # save this machine's token for a server
                               # (odu auth --help). People, roles, sessions and
                               # personal tokens are the board, or
@@ -137,11 +141,13 @@ async function dispatch(argv: string[]): Promise<number> {
     }
     case "cache": {
       const [sub, ...subRest] = rest;
-      // THE ONE PORT this face takes: the way to the daemon. The bootstrap is
-      // `@odu/launch`'s — starting a service is not a row's business — so the
-      // root binds it, and `@odu/cache/cli` stays a client that names no host.
+      // THE TWO PORTS this face takes: the way to the daemon, and the way to
+      // serve the cache alone. The bootstrap is `@odu/launch`'s and the serving
+      // is `@odu/host`'s — neither is a row's business — so the root binds
+      // both, and `@odu/cache/cli` stays a face that names no host.
       return cacheCommand(sub, subRest, {
         connect: (origin) => connectToService(origin, { needs: CACHE_NEEDS }),
+        serve: cacheServeCommand,
       });
     }
     case "auth": {

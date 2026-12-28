@@ -107,26 +107,38 @@ export type PublicOriginReading =
 export function readPublicOrigin(
   env: Record<string, string | undefined> = process.env,
 ): PublicOriginReading {
-  const raw = env[PUBLIC_ORIGIN_ENV]?.trim();
+  return readOriginVariable(env, PUBLIC_ORIGIN_ENV);
+}
+
+/**
+ * ONE ENVIRONMENT VARIABLE THAT NAMES AN ORIGIN — absent, an origin, or the
+ * sentence that says why it is not one. The rule {@link readPublicOrigin}
+ * states, for any variable whose value odu appends a path to.
+ */
+export function readOriginVariable(
+  env: Record<string, string | undefined>,
+  variable: string,
+): PublicOriginReading {
+  const raw = env[variable]?.trim();
   if (raw === undefined || raw === "") return { ok: true, origin: null };
   let url: URL;
   try {
     url = new URL(withoutTrailingSlashes(raw));
   } catch {
-    return { ok: false, message: `$${PUBLIC_ORIGIN_ENV}=${raw} is not a URL` };
+    return { ok: false, message: `$${variable}=${raw} is not a URL` };
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     return {
       ok: false,
-      message: `$${PUBLIC_ORIGIN_ENV}=${raw} is not http or https`,
+      message: `$${variable}=${raw} is not http or https`,
     };
   }
   if (url.pathname !== "/" || url.search !== "" || url.hash !== "") {
     return {
       ok: false,
       message:
-        `$${PUBLIC_ORIGIN_ENV}=${raw} names more than an origin — scheme, host ` +
-        "and port only, because odu appends the bucket's own path to it",
+        `$${variable}=${raw} names more than an origin — scheme, host ` +
+        "and port only, because odu appends its own paths to it",
     };
   }
   return { ok: true, origin: `${url.protocol}//${url.host}` };

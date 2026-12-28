@@ -2038,9 +2038,27 @@ export type ProtectOutput = typeof ProtectOutputSchema.Type;
 
 // ── the surface ─────────────────────────────────────────────────────────────
 
+/** THE IDENTITY CELL, declared once for the two roots that serve it: the runs'
+ *  surface below, and {@link oduHostSurface} on a daemon that has no runs. One
+ *  declaration is one tag (`surface/service/…`), so every client's handshake
+ *  reads either root the same way. */
+const SERVICE_CELL = { schema: ServiceCellSchema, default: UNKNOWN_SERVICE } as const;
+
+/**
+ * THE HOST'S IDENTITY, AND NOTHING ELSE — the wire's root on a daemon that
+ * mounts no runs (`odu cache serve`, issue #204).
+ *
+ * Every client adopts a daemon by reading `service` first (`admitService`
+ * judges the rows it names), so a root with no runs still has to answer it;
+ * it is the only member a daemon owes whatever it mounts. Its `rows` then name
+ * what is there — `cache` and the host's `metrics`, no `ci` — and a face that
+ * needs the runs is refused by name rather than meeting `unknown verb`.
+ */
+export const oduHostSurface = defineSurface({ cells: { service: SERVICE_CELL } });
+
 export const oduServiceSurface = defineSurface({
   cells: {
-    service: { schema: ServiceCellSchema, default: UNKNOWN_SERVICE },
+    service: SERVICE_CELL,
     venues: { schema: VenueReadingSchema, default: null, verbs: ["get"] },
   },
   collections: {
