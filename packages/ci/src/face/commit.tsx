@@ -21,7 +21,8 @@
  * checked by `./compile.test.ts` against the compiler that actually ships.
  */
 
-import { Show, type JSX } from "solid-js";
+import type { JSX } from "@solidjs/web";
+import { Show } from "solid-js";
 import { runRef } from "./format";
 
 export function CommitRef(props: {

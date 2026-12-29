@@ -29,16 +29,8 @@
  * failure this whole release exists to remove.
  */
 
-import {
-  createEffect,
-  createMemo,
-  createSignal,
-  For,
-  Index,
-  on,
-  Show,
-  type JSX,
-} from "solid-js";
+import type { JSX } from "@solidjs/web";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { ansiSpans } from "./ansi";
 import {
   isActive,
@@ -388,13 +380,11 @@ function NodeRow(props: {
       // constant false, so a class that could never be applied, against a rule
       // no stylesheet here declares. It read as selection state and was neither;
       // the real one is `node-current` on the button below.
-      class="node"
-      classList={{ [`node-${props.node.status}`]: true }}
+      class={["node", `node-${props.node.status}`]}
     >
       <button
         type="button"
-        class="node-open"
-        classList={{ "node-current": props.selected === props.node.id }}
+        class={["node-open", { "node-current": props.selected === props.node.id }]}
         onClick={() => props.onSelect(props.node)}
         // A node with no attempt has no evidence to show, and saying so beats a
         // button that opens an empty panel.
@@ -513,8 +503,7 @@ function NodeRow(props: {
           {(span) => (
             <Show when={span().left < 1}>
               <span
-                class={`node-bar hue-${meta().hue}`}
-                classList={{ "node-bar-running": span().kind === "running" }}
+                class={["node-bar", `hue-${meta().hue}`, { "node-bar-running": span().kind === "running" }]}
                 style={{
                   left: `${span().left * 100}%`,
                   width: `${span().width * 100}%`,
@@ -543,10 +532,12 @@ function NodeRow(props: {
               {(span) => (
                 <Show when={span().left < 1}>
                   <span
-                    class={`node-bar node-push-bar hue-${push().hue}`}
-                    classList={{
-                      "node-bar-running": span().kind === "running",
-                    }}
+                    class={[
+                      "node-bar",
+                      "node-push-bar",
+                      `hue-${push().hue}`,
+                      { "node-bar-running": span().kind === "running" },
+                    ]}
                     style={{
                       left: `${span().left * 100}%`,
                       width: `${span().width * 100}%`,
@@ -659,8 +650,21 @@ export function LogPanel(props: {
   let pane: HTMLPreElement | undefined;
   /** Following the tail, until the reader scrolls away from it. A SIGNAL rather
    *  than a plain local, because the footer now DRAWS it: the fact was always
-   *  here, it simply had no way of reaching the page. */
-  const [stuck, setStuck] = createSignal(true);
+   *  here, it simply had no way of reaching the page.
+   *
+   *  A new SUBJECT is a fresh request to see the newest output, not a
+   *  continuation of wherever the last one was scrolled to, so the signal
+   *  resets to `true` whenever the node, the attempt or the stream moves. The
+   *  STREAM is one of the three things that make it a new subject: switching
+   *  to the push log is asking to read a different file, and inheriting the
+   *  scroll position of the recipe's would land a reader in the middle of
+   *  it. */
+  const [stuck, setStuck] = createSignal(() => {
+    void props.node?.id;
+    void props.attempt;
+    void props.stream;
+    return true;
+  });
   /** Long lines wrapped rather than scrolled. Off by default, and remembered. */
   const [wrap, setWrap] = createSignal(readWrap());
 
@@ -730,31 +734,25 @@ export function LogPanel(props: {
    *  This view only draws what that module returns. */
   const spans = createMemo(() => ansiSpans(shown()));
 
-  /** A new SUBJECT is a fresh request to see the newest output, not a
-   *  continuation of wherever the last one was scrolled to. The STREAM is one
-   *  of the three things that make it a new subject: switching to the push
-   *  log is asking to read a different file, and inheriting the scroll
-   *  position of the recipe's would land a reader in the middle of it. The
-   *  dependencies are SAID, with Solid's own explicit form, rather than left
-   *  to bare expression statements that read as dead code to a reader, to a
-   *  linter and to anything that strips no-ops. */
+  // TO THE END, while following: every new text, and every return to
+  // following. The compute reads the text only to re-run on it, and hands the
+  // apply whether the reader is still following.
   createEffect(
-    on(
-      [() => props.node?.id, () => props.attempt, () => props.stream],
-      () => setStuck(true),
-    ),
+    () => {
+      shown();
+      return stuck();
+    },
+    (following) => {
+      const node = pane;
+      if (node === undefined || !following) return;
+      // On a microtask: the `<pre>`'s text is inserted by its own
+      // computations, and the height read here is only correct once those
+      // have run.
+      queueMicrotask(() => {
+        node.scrollTop = node.scrollHeight;
+      });
+    },
   );
-  createEffect(() => {
-    shown();
-    const node = pane;
-    if (node === undefined || !stuck()) return;
-    // On the NEXT task: Solid runs effects after render, but the `<pre>`'s text
-    // is inserted by its own computation, so the height read here is only
-    // correct once that has run.
-    queueMicrotask(() => {
-      node.scrollTop = node.scrollHeight;
-    });
-  });
 
   return (
     <section class="log" aria-label="Node output">
@@ -821,11 +819,12 @@ export function LogPanel(props: {
                       the catalog mints them consecutively — and its log is
                       addressed by the same key `formatLogKey` makes for the
                       current one. */}
-                  <Index
+                  <For
                     each={Array.from(
                       { length: node().attempt },
                       (_, index) => index + 1,
                     )}
+                    keyed={false}
                   >
                     {(n) => (
                       <Button
@@ -836,7 +835,7 @@ export function LogPanel(props: {
                         {`attempt ${n()}`}
                       </Button>
                     )}
-                  </Index>
+                  </For>
                 </span>
               </Show>
               <span class="log-meta">
@@ -884,8 +883,7 @@ export function LogPanel(props: {
               {(fault) => <p class="fault">{fault()}</p>}
             </Show>
             <pre
-              class="log-text"
-              classList={{ "log-wrap": wrap() }}
+              class={["log-text", { "log-wrap": wrap() }]}
               tabindex="0"
               ref={pane}
               // STICK unless the reader has scrolled away. `tail -f` and the
@@ -900,22 +898,23 @@ export function LogPanel(props: {
                 );
               }}
             >
-              {/* `Index`, not `For`. The span list is re-minted WHOLE on every
-                  append — `ansiSpans` returns brand-new objects each tick — so
-                  keying by reference, which is what `For` does, would tear down
-                  and rebuild the whole pane several times a second while a run
-                  is live, taking a reader's selection with it. That is the same
-                  rule the node list and the board keep, and this is the one
+              {/* Keyed by POSITION (`keyed={false}`). The span list is
+                  re-minted WHOLE on every append — `ansiSpans` returns
+                  brand-new objects each tick — so keying by reference, which
+                  is what `For` does by default, would tear down and rebuild
+                  the whole pane several times a second while a run is live,
+                  taking a reader's selection with it. That is the same rule
+                  the node list and the board keep, and this is the one
                   surface somebody is actively reading while it moves.
                   `innerText` still reads the log's own text, which is what the
                   acceptance suite takes it from. */}
-              <Index each={spans()}>
+              <For each={spans()} keyed={false}>
                 {(span) => (
                   <span class={span().class} style={{ color: span().color }}>
                     {span().text}
                   </span>
                 )}
-              </Index>
+              </For>
             </pre>
             <footer class="log-foot">
               {/* Not "read the whole log": that request can hand a `<pre>` a
@@ -1351,11 +1350,12 @@ export function Detail(props: {
               {(run) => (
                 <li class="node-axis" aria-hidden="true">
                   <span class="node-axis-track">
-                    {/* `Index`, like the node rows below and for the same
-                        reason: these objects are minted afresh every second, so
-                        keying by reference would rebuild four spans a second
-                        for a scale whose POSITIONS never move. */}
-                    <Index each={timelineTicks(run(), props.now)}>
+                    {/* Keyed by position (`keyed={false}`), like the node rows
+                        below and for the same reason: these objects are minted
+                        afresh every second, so keying by reference would
+                        rebuild four spans a second for a scale whose POSITIONS
+                        never move. */}
+                    <For each={timelineTicks(run(), props.now)} keyed={false}>
                       {(tick) => (
                         <span
                           class="node-axis-tick"
@@ -1367,13 +1367,14 @@ export function Detail(props: {
                           {duration(tick().ms)}
                         </span>
                       )}
-                    </Index>
+                    </For>
                   </span>
                 </li>
               )}
             </Show>
-            {/* `For` over the LANES and `Index` over the nodes inside them, and
-                the difference is what each list is. A lane is addressed by its
+            {/* `For` keyed by identity over the LANES and by position
+                (`keyed={false}`) over the nodes inside them, and the
+                difference is what each list is. A lane is addressed by its
                 platform name, which is its own identity — equal strings are the
                 same lane, so a lane's row survives a frame that re-sends
                 everything. A `NodesFrame` IS re-sent whole on every change, so
@@ -1391,7 +1392,7 @@ export function Detail(props: {
                     busy={busy()}
                     canRun={props.canRun}
                   />
-                  <Index each={laneNodes(platform)}>
+                  <For each={laneNodes(platform)} keyed={false}>
                     {(node) => (
                       <NodeRow
                         node={node()}
@@ -1419,7 +1420,7 @@ export function Detail(props: {
                         canRun={props.canRun}
                       />
                     )}
-                  </Index>
+                  </For>
                 </>
               )}
             </For>

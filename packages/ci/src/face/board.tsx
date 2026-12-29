@@ -52,7 +52,8 @@ import {
   runElapsedMs,
   runStatus,
 } from "@odu/service-client/board";
-import { createMemo, createSignal, For, Index, Show, type JSX } from "solid-js";
+import type { JSX } from "@solidjs/web";
+import { createMemo, createSignal, For, Show } from "solid-js";
 import { CommitRef } from "./commit";
 import {
   duration,
@@ -177,11 +178,7 @@ function Row(props: {
   return (
     <button
       type="button"
-      class="row"
-      classList={{
-        [`row-${props.run.state}`]: true,
-        "row-red": isFailing(props.run),
-      }}
+      class={["row", `row-${props.run.state}`, { "row-red": isFailing(props.run) }]}
       onClick={() => props.onOpen(props.run.runId)}
       // The whole path, because two worktrees of one repo share a last segment
       // and the difference is exactly what a multi-worktree board is for.
@@ -479,15 +476,16 @@ export function Board(props: {
               <span>Took</span>
               <span>Age</span>
             </div>
-            {/* `Index`, not `For`. The catalog is a live collection that
-                re-sends a row object whenever anything on it moves, so keying
-                by REFERENCE — what `For` does — would tear down and rebuild a
-                row on every tick, taking the keyboard focus and any
-                in-progress interaction with it. Keying by position instead
-                leaves the row's DOM alone and updates only the cells whose
-                value actually changed, which is the whole reason this app is
+            {/* Keyed by POSITION (`keyed={false}`), not by reference. The
+                catalog is a live collection that re-sends a row object
+                whenever anything on it moves, so keying by REFERENCE — what
+                `For` does by default — would tear down and rebuild a row on
+                every tick, taking the keyboard focus and any in-progress
+                interaction with it. Keying by position instead leaves the
+                row's DOM alone and updates only the cells whose value
+                actually changed, which is the whole reason this app is
                 written in Solid. */}
-            <Index each={shown()}>
+            <For each={shown()} keyed={false}>
               {(entry) => (
                 <Row
                   run={entry().latest}
@@ -497,7 +495,7 @@ export function Board(props: {
                   onOpen={props.onOpen}
                 />
               )}
-            </Index>
+            </For>
           </div>
           {/* WHAT A CELL MEANS, once, under the one screen that uses them in
               bulk. Six squares and six words: the strip is the densest thing
