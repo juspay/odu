@@ -1101,8 +1101,8 @@ function BucketPaths(props: {
       key: "name",
       label: "name",
       sortable: true,
-      cell: (row) =>
-        row().versions > 1 ? (
+      cell: (row) => (
+        <Show when={row().versions > 1} fallback={<span class="name">{row().name}</span>}>
           <button
             type="button"
             class="disclosure-summary"
@@ -1114,9 +1114,8 @@ function BucketPaths(props: {
                 said, in the muted shade a qualifier gets. */}
             <span class="versions">· {row().versions} versions</span>
           </button>
-        ) : (
-          <span class="name">{row().name}</span>
-        ),
+        </Show>
+      ),
     },
     {
       key: "hash",
@@ -1163,10 +1162,11 @@ function BucketPaths(props: {
       key: "commit",
       label: "commit",
       width: "5rem",
-      cell: (row) => {
-        const commit = row().commit;
-        return commit === null ? null : <span title={commit}>{commit.slice(0, SHA_SHOWN)}</span>;
-      },
+      cell: (row) => (
+        <Show when={row().commit}>
+          {(commit) => <span title={commit()}>{commit().slice(0, SHA_SHOWN)}</span>}
+        </Show>
+      ),
     },
     {
       key: "run",
@@ -1174,14 +1174,15 @@ function BucketPaths(props: {
       width: "6rem",
       // THE SHELL SPELLS THE ADDRESS ({@link CacheFaceProps.runHref}): a run
       // id goes in and the board's own router hands back where it lives.
-      cell: (row) => {
-        const run = row().run;
-        return run === null ? null : (
-          <a class="link" href={props.runHref(run)} title={run}>
-            {run}
-          </a>
-        );
-      },
+      cell: (row) => (
+        <Show when={row().run}>
+          {(run) => (
+            <a class="link" href={props.runHref(run())} title={run()}>
+              {run()}
+            </a>
+          )}
+        </Show>
+      ),
     },
     {
       key: "wanted",
@@ -1204,17 +1205,18 @@ function BucketPaths(props: {
       key: "keptBy",
       label: "kept by",
       width: "11rem",
-      cell: (row) => {
-        const keptBy = row().keptBy;
-        return keptBy === null ? null : (
-          <KeptByCell
-            keptBy={keptBy}
-            now={props.now}
-            grouped={row().versions > 1}
-            retentionDays={answeredRetention()}
-          />
-        );
-      },
+      cell: (row) => (
+        <Show when={row().keptBy}>
+          {(keptBy) => (
+            <KeptByCell
+              keptBy={keptBy()}
+              now={props.now}
+              grouped={row().versions > 1}
+              retentionDays={answeredRetention()}
+            />
+          )}
+        </Show>
+      ),
     },
   ];
   /**
@@ -2347,10 +2349,11 @@ function BucketPins(props: AdminProps & { name: string; now: number }): JSX.Elem
       key: "system",
       label: "system",
       width: "8rem",
-      cell: (held) => {
-        const system = pinName(held().name).system;
-        return system === null ? <span class="muted">—</span> : <code>{system}</code>;
-      },
+      cell: (held) => (
+        <Show when={pinName(held().name).system} fallback={<span class="muted">—</span>}>
+          {(system) => <code>{system()}</code>}
+        </Show>
+      ),
     },
     {
       key: "paths",
