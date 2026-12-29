@@ -60,20 +60,20 @@ describe("the Solid compiler that builds the Cache view", () => {
  */
 describe("the empty state names what this person can do", () => {
   it("points an admin at the form below it", async () => {
-    const { emptyBucketsText } = await import("./face");
+    const { emptyBucketsText } = await import("./format");
     expect(emptyBucketsText({ canAdminister: true, local: false })).toContain("form below");
     expect(emptyBucketsText({ canAdminister: true, local: false })).not.toContain("odu cache");
   });
 
   it("tells a member only that there are none", async () => {
-    const { emptyBucketsText } = await import("./face");
+    const { emptyBucketsText } = await import("./format");
     expect(emptyBucketsText({ canAdminister: false, local: false })).toBe(
       "There are no buckets yet.",
     );
   });
 
   it("keeps the API verb only for a daemon with no door", async () => {
-    const { emptyBucketsText } = await import("./face");
+    const { emptyBucketsText } = await import("./format");
     expect(emptyBucketsText({ canAdminister: true, local: true })).toContain(
       "odu surface cache bucket_create",
     );
@@ -95,7 +95,7 @@ describe("the empty state names what this person can do", () => {
  */
 describe("a pin's name is split into the facts it carries", () => {
   it("splits a derived name into repository, ref and system", async () => {
-    const { pinName } = await import("./face");
+    const { pinName } = await import("./format");
     expect(pinName("juspay/odu@master/x86_64-linux")).toEqual({
       repo: "juspay/odu",
       ref: "master",
@@ -104,14 +104,14 @@ describe("a pin's name is split into the facts it carries", () => {
   });
 
   it("keeps a slash inside the ref, where it belongs", async () => {
-    const { pinName } = await import("./face");
+    const { pinName } = await import("./format");
     const parsed = pinName("juspay/odu@release/2.0/aarch64-darwin");
     expect(parsed.ref).toBe("release/2.0");
     expect(parsed.system).toBe("aarch64-darwin");
   });
 
   it("invents no repository for a pin somebody named by hand", async () => {
-    const { pinName } = await import("./face");
+    const { pinName } = await import("./format");
     expect(pinName("release-1.2")).toEqual({ repo: null, ref: "release-1.2", system: null });
   });
 });
@@ -128,7 +128,7 @@ describe("a pin's name is split into the facts it carries", () => {
  */
 describe("a pin name is parsed in one pass", () => {
   it("answers a pathological name promptly, and reads it as nobody's repository", async () => {
-    const { pinName } = await import("./face");
+    const { pinName } = await import("./format");
     const hostile = `a/b@${"!/".repeat(10_000)}`;
     const started = performance.now();
     const parsed = pinName(hostile);
@@ -139,7 +139,7 @@ describe("a pin name is parsed in one pass", () => {
   });
 
   it("still finds the system when a hostile ref ends in one", async () => {
-    const { pinName } = await import("./face");
+    const { pinName } = await import("./format");
     const name = `a/b@${"!/".repeat(10_000)}x86_64-linux`;
     const started = performance.now();
     const parsed = pinName(name);
@@ -159,21 +159,21 @@ describe("a pin name is parsed in one pass", () => {
  */
 describe("the facts line says who answers a read", () => {
   it("names the store's host when the reads left odu", async () => {
-    const { readsFromText } = await import("./face");
+    const { readsFromText } = await import("./format");
     expect(
       readsFromText({ readsFrom: "store", url: "https://cache.example.org/kolu" }),
     ).toBe("reads served from cache.example.org");
   });
 
   it("keeps the port, because a host with one is a different origin", async () => {
-    const { readsFromText } = await import("./face");
+    const { readsFromText } = await import("./format");
     expect(readsFromText({ readsFrom: "store", url: "http://localhost:9000/kolu" })).toBe(
       "reads served from localhost:9000",
     );
   });
 
   it("prints a URL it could not parse rather than nothing", async () => {
-    const { readsFromText } = await import("./face");
+    const { readsFromText } = await import("./format");
     expect(readsFromText({ readsFrom: "store", url: "not a url" })).toBe(
       "reads served from not a url",
     );
@@ -196,12 +196,12 @@ describe("a migration counts what it has moved", () => {
   });
 
   it("keeps the plural for a bucket with many objects in it", async () => {
-    const { migrationText } = await import("./face");
+    const { migrationText } = await import("./format");
     expect(migrationText(moving())).toContain("12 of 40 objects");
   });
 
   it("keeps the singular for a bucket with one object in it", async () => {
-    const { migrationText } = await import("./face");
+    const { migrationText } = await import("./format");
     expect(migrationText(moving({ copied: 1, total: 1, bytes: 0 }))).toContain("1 of 1 object,");
   });
 });
@@ -238,7 +238,7 @@ describe("the paths table draws what the row answered", () => {
   });
 
   it("draws a group as the row counted it, newest version's path and all", async () => {
-    const { pathRows } = await import("./face");
+    const { pathRows } = await import("./format");
     expect(
       pathRows({
         paths: [],
@@ -277,7 +277,7 @@ describe("the paths table draws what the row answered", () => {
   });
 
   it("draws a path as a row of one version, in the order it arrived", async () => {
-    const { pathRows } = await import("./face");
+    const { pathRows } = await import("./format");
     const rows = pathRows({
       paths: [
         path("zlib-1.3", "cccccccccccccccccccccccccccccccc", { narSize: 900, hits: 9 }),
@@ -296,7 +296,7 @@ describe("the paths table draws what the row answered", () => {
   });
 
   it("carries a path's own run and commit through to its row", async () => {
-    const { pathRows } = await import("./face");
+    const { pathRows } = await import("./format");
     const rows = pathRows({
       paths: [
         path("odu-base-0.1.0", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", {
@@ -309,7 +309,7 @@ describe("the paths table draws what the row answered", () => {
   });
 
   it("carries what keeps a path, and a package, through to the row", async () => {
-    const { pathRows } = await import("./face");
+    const { pathRows } = await import("./format");
     const kept = { kind: "pin" as const, pins: ["release"], via: null, until: 9 };
     const [row] = pathRows({
       paths: [{ ...path("zlib-1.3", "cccccccccccccccccccccccccccccccc"), keptBy: kept }],
@@ -362,7 +362,7 @@ describe("the kept by column says why a path stays, and until when", () => {
   const own = { grouped: false, retentionDays: 90 };
 
   it("names one pin, counts the rest, and says what the clock under it does", async () => {
-    const { keptByText } = await import("./face");
+    const { keptByText } = await import("./format");
     const one = keptByText({ kind: "pin", pins: ["release"], via: null, until: NOW + 83 * DAY }, NOW, own);
     expect(one.cell).toBe("pin release");
     expect(one.title).toContain("until the pin is deleted or re-pointed");
@@ -378,7 +378,7 @@ describe("the kept by column says why a path stays, and until when", () => {
   });
 
   it("says retention with the day it leaves, and the want that wound it", async () => {
-    const { keptByText } = await import("./face");
+    const { keptByText } = await import("./format");
     const said = keptByText(
       { kind: "retention", pins: [], via: null, until: NOW + 83 * DAY },
       NOW,
@@ -391,7 +391,7 @@ describe("the kept by column says why a path stays, and until when", () => {
   });
 
   it("names the path that still needs it", async () => {
-    const { keptByText } = await import("./face");
+    const { keptByText } = await import("./format");
     const via = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-app";
     const said = keptByText({ kind: "reference", pins: [], via, until: NOW + 2 * DAY }, NOW, own);
     expect(said.cell).toBe("reference · in 2d");
@@ -399,14 +399,14 @@ describe("the kept by column says why a path stays, and until when", () => {
   });
 
   it("says nothing holds an expired path, and the next collection takes it", async () => {
-    const { keptByText } = await import("./face");
+    const { keptByText } = await import("./format");
     const said = keptByText({ kind: "nothing", pins: [], via: null, until: NOW - 3 * DAY }, NOW, own);
     expect(said.cell).toBe("nothing · next collection");
     expect(said.title).toContain("expired 3d ago");
   });
 
   it("says a package's verdict is its version held longest", async () => {
-    const { keptByText } = await import("./face");
+    const { keptByText } = await import("./format");
     const said = keptByText(
       { kind: "retention", pins: [], via: null, until: NOW + DAY },
       NOW,

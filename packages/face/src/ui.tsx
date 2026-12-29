@@ -184,7 +184,7 @@ export function TextInput(props: {
       class="input"
       value={props.value}
       placeholder={props.placeholder}
-      spellcheck={false}
+      spellcheck="false"
       autocapitalize="off"
       autocorrect="off"
       onInput={(event) => props.onValue(event.currentTarget.value)}
@@ -219,7 +219,7 @@ export function SearchInput(props: {
         aria-label={props.label}
         value={props.value}
         placeholder={props.placeholder}
-        spellcheck={false}
+        spellcheck="false"
         autocapitalize="off"
         autocorrect="off"
         onInput={(event) => props.onValue(event.currentTarget.value)}

@@ -13,16 +13,18 @@ addressed state through every face* a property rather than a promise.
 
 ## Solid JSX, compiled by Solid's own compiler
 
-The views are conventional Solid JSX — `<Show>`, `<For>`, `<Index>`, components
-with typed props. They used to be Solid's hyperscript (`solid-js/h`), and the
+The views are conventional Solid 2 JSX — `<Show>`, `<For>` (keyed by position
+where a list is re-sent whole), components with typed props. They used to be
+Solid's hyperscript (`solid-js/h`), and the
 argument for that was a build argument: JSX needs a compiler, which needs a
 bundler plugin, which needs dependencies, in a tree whose whole build was
 `Bun.build` over raw TypeScript. That is a real cost and it was the wrong trade.
 A UI is read far more often than it is built.
 
 **Solid's JSX is not React's, and the difference is the whole build.**
-`babel-preset-solid` compiles each element to a cloned `<template>` plus one
-effect per *dynamic* binding: a component function runs once, and only the
+`@solidjs/babel-plugin` compiles each element to a cloned `<template>` plus one
+effect per *dynamic* binding against `@solidjs/web`, Solid's DOM runtime: a
+component function runs once, and only the
 bindings that read a changed signal re-run. Bun's own built-in JSX transform
 would consume the same files happily and emit `jsx(Component, props)` calls
 instead — a React-shaped render where whole components re-run and every
@@ -30,8 +32,9 @@ instead — a React-shaped render where whole components re-run and every
 screenshots correctly, and it loses the caret in a field, the focus ring on a
 button, and the scroll position of a log pane somebody was reading. So the
 compiler is pinned exactly (root manifest), wired in `scripts/build-web-ui.ts`,
-built into the Nix derivation, and *asserted* by `src/compile.test.ts` — which
-compiles every view in this package and checks what came out.
+built into the Nix derivation, and *asserted* by the compile tests beside the
+views (`@odu/face`'s and `@odu/ci`'s `compile.test.ts`, `@odu/cache`'s
+`face.test.ts`) — which compile every view and check what came out.
 
 The one rule the compiler cannot keep for you:
 
@@ -42,8 +45,13 @@ The one rule the compiler cannot keep for you:
 ## Built by one call
 
 ```sh
-bun scripts/build-web-ui.ts [<distDir>]
+NODE_ENV=production bun scripts/build-web-ui.ts [<distDir>]
 ```
+
+`NODE_ENV` is the build's mode and the script refuses to guess it: Bun picks
+Solid's development or production runtime from it as the process starts, so
+it must come from the caller. `.#web-ui` sets `production`, and the build
+fails if the page it emitted carries Solid's development runtime anyway.
 
 `buildSurfaceClient` (`@kolu/surface-app/bun`) owns the whole freshness contract
 the server half is built to serve: content-hashed assets under `/assets/`

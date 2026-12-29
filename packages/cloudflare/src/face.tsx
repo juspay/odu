@@ -16,8 +16,9 @@
 import { ago } from "@odu/cordis/format";
 import { refusalText } from "@odu/face/refusal";
 import type { SurfaceClient } from "@kolu/surface/solid";
+import type { JSX } from "@solidjs/web";
 import type { Effect } from "effect";
-import { createMemo, createResource, For, Show, type JSX } from "solid-js";
+import { createMemo, For, isPending, Show } from "solid-js";
 import { PageHead, Panel, Pill, Tag, type StatusHue } from "@odu/face/ui";
 import {
   OFF_TUNNEL,
@@ -79,14 +80,19 @@ function tunnelHue(state: TunnelState): StatusHue {
 
 export function TunnelFace(props: CloudflareFaceProps): JSX.Element {
   // THE MOUNTED QUESTION: a status read fails with an unknown verb when the row
-  // is not served, which is exactly "Cloudflare is not configured here".
-  const [first] = createResource(async (): Promise<Reading> => {
-    try {
-      return { ok: true, status: await props.call(props.client.procedures.status.read()) };
-    } catch (err) {
-      return { ok: false, message: refusalText(err) };
-    }
-  });
+  // is not served, which is exactly "Cloudflare is not configured here". Asked
+  // once, as an async memo with `null` declared as its loading value, so
+  // nothing waits on it; the refusal is an answer, returned as a value.
+  const first = createMemo<Reading | null>(
+    async () => {
+      try {
+        return { ok: true, status: await props.call(props.client.procedures.status.read()) };
+      } catch (err) {
+        return { ok: false, message: refusalText(err) };
+      }
+    },
+    { loadingValue: null },
+  );
   const tunnel = props.client.cells.tunnel.use();
   const held = props.client.collections.routes.use();
   const routes = createMemo<CloudflareRoute[]>(() => {
@@ -143,7 +149,7 @@ export function TunnelFace(props: CloudflareFaceProps): JSX.Element {
         when={first()?.ok === true}
         fallback={
           <p class="empty">
-            {first.loading
+            {first() === null || isPending(first)
               ? "reading…"
               : "Cloudflare is not configured on this server — set ODU_CLOUDFLARE_API_TOKEN_FILE (services.odu.cloudflare.apiTokenFile) and restart."}
           </p>

@@ -40,15 +40,18 @@ import {
   TextInput,
 } from "@odu/face/ui";
 import type { SurfaceClient } from "@kolu/surface/solid";
+import type { JSX } from "@solidjs/web";
 import type { Effect } from "effect";
 import {
-  createResource,
+  affects,
+  createMemo,
   createSignal,
   For,
+  isPending,
   Match,
+  refresh,
   Show,
   Switch,
-  type JSX,
 } from "solid-js";
 import {
   AUTH_SIGN_IN_PATH,
@@ -173,7 +176,7 @@ export function SignedInHeader(props: {
                   <button
                     type="button"
                     class="link whoami-name account-name"
-                    aria-pressed={props.atProfile}
+                    aria-pressed={props.atProfile ? "true" : "false"}
                     onClick={() => props.onProfile()}
                   >
                     {who().login}
@@ -251,17 +254,29 @@ export interface ProfileFaceProps {
 }
 
 export function ProfileFace(props: ProfileFaceProps): JSX.Element {
-  const [readings, { refetch }] = createResource(async (): Promise<Readings> => {
-    try {
-      const [sessions, tokens] = await Promise.all([
-        props.call(props.client.procedures.session.list()),
-        props.call(props.client.procedures.token.list()),
-      ]);
-      return { ok: true, sessions: sessions.sessions, tokens: tokens.tokens };
-    } catch (err) {
-      return { ok: false, message: refusalText(err) };
-    }
-  });
+  /** The sessions and tokens, read when the page opens: an async memo with
+   *  `null` declared as its loading value, so nothing waits on it, and a
+   *  refusal returned as an answer. */
+  const readings = createMemo<Readings | null>(
+    async () => {
+      try {
+        const [sessions, tokens] = await Promise.all([
+          props.call(props.client.procedures.session.list()),
+          props.call(props.client.procedures.token.list()),
+        ]);
+        return { ok: true, sessions: sessions.sessions, tokens: tokens.tokens };
+      } catch (err) {
+        return { ok: false, message: refusalText(err) };
+      }
+    },
+    { loadingValue: null },
+  );
+  /** Read again after a change, DECLARED as a reload so the lists read as
+   *  pending until the new answer lands. */
+  const reread = (): void => {
+    affects(readings);
+    void refresh(readings);
+  };
 
   /** The token just minted — the ONE time it can be read. */
   const [mintedId, setMintedId] = createSignal<string | null>(null);
@@ -288,7 +303,7 @@ export function ProfileFace(props: ProfileFaceProps): JSX.Element {
           ? `Created ${answer.facts.name}, with no expiry.`
           : `Created ${answer.facts.name}, expiring in ${expiry()} days.`;
       },
-      () => void refetch(),
+      reread,
     );
   };
 
@@ -302,7 +317,7 @@ export function ProfileFace(props: ProfileFaceProps): JSX.Element {
         }
         return `Revoked ${id}.`;
       },
-      () => void refetch(),
+      reread,
     );
   };
 
@@ -310,22 +325,24 @@ export function ProfileFace(props: ProfileFaceProps): JSX.Element {
     control.run(
       props.client.procedures.session.end({ id }),
       () => "Ended that session — its connections stop being served.",
-      () => void refetch(),
+      reread,
     );
   };
 
   const tokens = (): readonly AuthToken[] => {
     const value = readings();
-    return value !== undefined && value.ok ? value.tokens : [];
+    return value !== null && value.ok ? value.tokens : [];
   };
   const sessions = (): readonly AuthSession[] => {
     const value = readings();
-    return value !== undefined && value.ok ? value.sessions : [];
+    return value !== null && value.ok ? value.sessions : [];
   };
   const refusal = (): string | null => {
     const value = readings();
-    return value !== undefined && !value.ok ? value.message : null;
+    return value !== null && !value.ok ? value.message : null;
   };
+  /** Not read yet, or being read again. */
+  const reading = (): boolean => readings() === null || isPending(readings);
 
   return (
     <section class="screen profile" aria-label="profile">
@@ -355,7 +372,7 @@ export function ProfileFace(props: ProfileFaceProps): JSX.Element {
         <div class="panel-body">
           <Show
             when={sessions().length > 0}
-            fallback={<p class="empty">{readings.loading ? "reading…" : "No sessions."}</p>}
+            fallback={<p class="empty">{reading() ? "reading…" : "No sessions."}</p>}
           >
             <ul class="facts">
               <For each={sessions()}>
@@ -440,7 +457,7 @@ export function ProfileFace(props: ProfileFaceProps): JSX.Element {
             </div>
             <Show
               when={tokens().length > 0}
-              fallback={<p class="empty">{readings.loading ? "reading…" : "No tokens yet."}</p>}
+              fallback={<p class="empty">{reading() ? "reading…" : "No tokens yet."}</p>}
             >
               <ul class="tokens">
                 <For each={tokens()}>
@@ -530,14 +547,17 @@ export function PeopleFace(props: PeopleFaceProps): JSX.Element {
   type People =
     | { readonly ok: true; readonly people: readonly AuthPerson[] }
     | { readonly ok: false; readonly message: string };
-  const [people, { refetch }] = createResource(async (): Promise<People> => {
-    try {
-      const answer = await props.call(props.client.procedures.grant.list());
-      return { ok: true, people: answer.people };
-    } catch (err) {
-      return { ok: false, message: refusalText(err) };
-    }
-  });
+  const people = createMemo<People | null>(
+    async () => {
+      try {
+        const answer = await props.call(props.client.procedures.grant.list());
+        return { ok: true, people: answer.people };
+      } catch (err) {
+        return { ok: false, message: refusalText(err) };
+      }
+    },
+    { loadingValue: null },
+  );
 
   const [login, setLogin] = createSignal("");
   const [role, setRole] = createSignal<RoleName>("member");
@@ -557,17 +577,21 @@ export function PeopleFace(props: PeopleFaceProps): JSX.Element {
         setLogin("");
         return `${answer.login} is now ${answer.role} — it takes effect at their next connection.`;
       },
-      () => void refetch(),
+      // Read again, DECLARED as a reload so the list reads as pending.
+      () => {
+        affects(people);
+        void refresh(people);
+      },
     );
   };
 
   const listed = (): readonly AuthPerson[] => {
     const value = people();
-    return value !== undefined && value.ok ? value.people : [];
+    return value !== null && value.ok ? value.people : [];
   };
   const refusal = (): string | null => {
     const value = people();
-    return value !== undefined && !value.ok ? value.message : null;
+    return value !== null && !value.ok ? value.message : null;
   };
 
   return (
@@ -633,7 +657,9 @@ export function PeopleFace(props: PeopleFaceProps): JSX.Element {
             when={listed().length > 0}
             fallback={
               <Show when={refusal() === null}>
-                <p class="empty">{people.loading ? "reading…" : "Nobody has signed in yet."}</p>
+                <p class="empty">
+                  {people() === null || isPending(people) ? "reading…" : "Nobody has signed in yet."}
+                </p>
               </Show>
             }
           >

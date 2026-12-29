@@ -54,5 +54,5 @@ module-level. That is what lets it cross a package boundary.
 **Why not `@odu/cordis`.** Cordis is the contract the host and every
 server-side row load; a reactive UI helper is not vocabulary they share, and
 putting one there put `solid-js` in every server's manifest. Cordis's closure
-test now refuses a UI runtime; this package's own pins `effect` and
-`solid-js` and refuses any `@odu/*` import.
+test now refuses a UI runtime; this package's own pins `effect`, `solid-js`
+and `@solidjs/web` and refuses any `@odu/*` import.
