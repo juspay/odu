@@ -35,6 +35,17 @@ The cache's verbs are a ROW of their own — the daemon serves it beside the run
 `auth_` verbs are the door's row, and only exist when the server has one (see
 "Signing in" below).
 
+A cache is also served ALONE: `odu cache serve` mounts the cache row and no
+runs, so its listener (`$ODU_CACHE_ORIGIN`, default `http://127.0.0.1:18441`)
+may face a LAN while administration stays on loopback
+(`$ODU_CACHE_ADMIN_ORIGIN`, default `http://127.0.0.1:18442`). The same
+`cache_*` verbs answer there — `odu surface cache <verb> --origin
+http://127.0.0.1:18442 …`, and `/mcp` at that address — and a RUN verb is
+refused, because there are no runs. An `odu web` whose runs push to such a
+cache names it with `$ODU_CACHE_SERVER` and `$ODU_CACHE_SERVER_TOKEN_FILE` (a
+`grant`-scope token that cache minted, whose bucket glob bounds where those
+runs may push); then it mounts no cache row of its own.
+
 | Face | Spelling | Who uses it |
 | --- | --- | --- |
 | terminal | `odu surface <verb> --input '{…}' --json` | you, with shell access |
@@ -363,7 +374,7 @@ terminal.
 | the last venue probe, kept | `odu surface get venues` | the `venues` resource | *(none)* | `null`, or `at`, `platforms[]`, `source`, `warnings[]`, `rows[]` — what `venue_probe` last answered for the service's own fleet (a probe naming your own `hostsFile` is answered, not kept), so a reader need not dial every machine again |
 | the rows a board follows | `odu surface watch cache buckets` | the `buckets` resource | *(none)* | `name`, `public`, `retentionDays`, `keyName`, `publicKey`, `upstreamKeys[]`, `objects`, `bytes`, `created`, `domain`, `url`, `pushUrl`, `lastPush`, `hits`, `store`, `readsFrom`, `writesTo`, `migration` (`{to, state: copying\|flipping\|deleting, copied, total, bytes}`, or `null`) — one row per bucket, published as it moves |
 | the stores a bucket can live in | `odu surface get cache stores` | the `stores` resource | *(none)* | `[{ name, kind, default, publicUrl }]` — `local` (the server's disk, `default: true`, `publicUrl: null`) first, then each declared S3 store; never an endpoint or a credential |
-| mint a cache token | `odu surface cache token_mint --input '{…}' --json` | `cache_token_mint` | `rootToken`, `bucket`, `scope` (`read`/`write`/`admin`), `expiresDays?`, `bucketGlob?` | `token` (plaintext, ONCE), `facts` |
+| mint a cache token | `odu surface cache token_mint --input '{…}' --json` | `cache_token_mint` | `rootToken`, `bucket`, `scope` (`read`/`write`/`grant`/`admin` — `grant` is a separate odu's runs asking for their own write token, and each scope covers the one before it), `expiresDays?`, `bucketGlob?` | `token` (plaintext, ONCE), `facts` |
 | list cache tokens | `odu surface cache token_list --input '{…}' --json` | `cache_token_list` | `rootToken`, `bucket?` | `tokens[]` — never a plaintext |
 | revoke a cache token | `odu surface cache token_revoke --input '{…}' --json` | `cache_token_revoke` | `rootToken`, `id` | `id`, `revoked` |
 | pin a closure | `odu surface cache pin_create --input '{…}' --json` | `cache_pin_create` | `rootToken`, `bucket`, `name`, `paths[]` | `bucket`, `name`, `rootPaths[]`, `created`, `createdBy` — a name that exists is RE-POINTED |

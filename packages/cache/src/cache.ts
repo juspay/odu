@@ -111,11 +111,14 @@ import { createSlots } from "./slots";
 import {
   globMatches,
   hashToken,
+  isRunToken,
   mintToken,
   mintTokenId,
   rootTokenMatches,
+  runTokenLabel,
   type TokenFacts,
   tokenFacts,
+  type TokenVerdict,
   verifyToken,
 } from "./tokens";
 
@@ -464,6 +467,12 @@ export interface PathGroupPageRow {
  *  exists, which is exactly what a private name must not leak. */
 export type AuthVerdict = { ok: true } | { ok: false; status: 401 | 403 | 404; message: string };
 
+/** A credential that may ask for a run's grant, with the buckets it reaches —
+ *  or why it may not. See {@link Cache.grantor}. */
+export type GrantorVerdict =
+  | { ok: true; covers: (bucket: string) => boolean }
+  | { ok: false; status: 401 | 403; message: string };
+
 export type NarSource =
   /** A KEPT OBJECT, in whichever store its bucket lives: the whole size, and
    *  a read of any range of it. Every store answers the same way. */
@@ -714,6 +723,26 @@ export interface Cache {
   /** Let a token go, by id. Idempotent — an unknown id is not an error,
    *  because a finalize cannot know whether a restart already revoked. */
   revokeToken(id: string): void;
+  /**
+   * WHO MAY ASK FOR A RUN'S GRANT OVER HTTP — a SEPARATE `odu web` whose runs
+   * push here (issue #204), judged by the credential alone.
+   *
+   * The in-process grant needs no such check: the asker is this daemon's own
+   * runs. A second process is a stranger, so it presents the root token or a
+   * `grant`-scope token, and `covers` is the set of buckets that credential
+   * reaches — the token's glob, the same rule every push is held to. Judged
+   * WITHOUT a bucket because the first question it asks (`which bucket is this
+   * URL?`) has none yet, and a refusal there must not depend on which bucket
+   * the URL named.
+   */
+  grantor(header: string | undefined): GrantorVerdict;
+  /**
+   * LET A RUN'S TOKEN GO, FOR A GRANTOR — true when it is revoked (or already
+   * was), false when no run's token by that id is in `covers`' reach. Only a
+   * token {@link grantRunToken} minted: a grant credential may take back what
+   * it asked for, never a token an administrator issued.
+   */
+  revokeRunToken(id: string, covers: (bucket: string) => boolean): boolean;
   /** The admin face. */
   admin: CacheAdmin;
   /** BEFORE MOUNT: prove `CA:`, sweep orphan objects and abandoned temp files.
@@ -2513,16 +2542,7 @@ export function createCache(options: CacheOptions): Cache {
       if (rootTokenMatches(options.rootToken, presented)) return { ok: true };
       const verdict = verifyToken(repo, presented, bucket.name, need, now());
       if (verdict.ok) return { ok: true };
-      const message =
-        verdict.reason === "expired"
-          ? `that token expired on ${new Date(verdict.expiredAt).toISOString().slice(0, 10)}`
-          : {
-              unknown: "that token is not one this service minted",
-              revoked: "that token has been revoked",
-              wrong_bucket: `that token cannot reach "${bucket.name}"`,
-              insufficient: `that token cannot ${need === "read" ? "read" : "write"} here`,
-            }[verdict.reason];
-      return { ok: false, status: 403, message };
+      return { ok: false, status: 403, message: refusalOf(verdict, need, bucket.name) };
     },
 
     narinfoText(bucket, hash) {
@@ -2707,7 +2727,7 @@ export function createCache(options: CacheOptions): Cache {
         // this row owns that page's words: an asker that sent the sentence
         // would be an asker whose next feature (a filter, a "revoke every run
         // token" control) needs the id parsed back out of it.
-        label: `run ${runId}`,
+        label: runTokenLabel(runId),
         lastUsed: null,
         revoked: false,
         created: now(),
@@ -2717,6 +2737,27 @@ export function createCache(options: CacheOptions): Cache {
 
     revokeToken: (id) => {
       repo.setTokenRevoked(id, true);
+    },
+
+    grantor(header) {
+      const presented = credentialOf(header);
+      if (presented === null) {
+        return { ok: false, status: 401, message: "asking for a run's grant needs a grant token" };
+      }
+      if (rootTokenMatches(options.rootToken, presented)) return { ok: true, covers: () => true };
+      const verdict = verifyToken(repo, presented, null, "grant", now());
+      if (!verdict.ok) return { ok: false, status: 403, message: refusalOf(verdict, "grant") };
+      const glob = verdict.token.bucketGlob;
+      return { ok: true, covers: (bucket) => globMatches(glob, bucket) };
+    },
+
+    revokeRunToken(id, covers) {
+      const row = repo.tokenById(id);
+      // A RUN'S token, in reach. Its glob is exactly its one bucket (see
+      // `grantRunToken`), so "in reach" is the grantor's glob covering it.
+      if (row === null || !isRunToken(row) || !covers(row.bucketGlob)) return false;
+      repo.setTokenRevoked(id, true);
+      return true;
     },
 
     admin,
@@ -2898,6 +2939,25 @@ export function createCache(options: CacheOptions): Cache {
  *  rejects it before a route sees it), so the rest of `\s` is unreachable
  *  input and treating it as part of the scheme is the safe reading. */
 const headerSpace = (ch: string): boolean => ch === " " || ch === "\t";
+
+/** WHY A PRESENTED TOKEN WAS REFUSED, as the one sentence every refusal uses —
+ *  a protocol route's and a grantor's alike. */
+function refusalOf(
+  verdict: Extract<TokenVerdict, { ok: false }>,
+  need: Scope,
+  bucket?: string,
+): string {
+  if (verdict.reason === "expired") {
+    return `that token expired on ${new Date(verdict.expiredAt).toISOString().slice(0, 10)}`;
+  }
+  const doing = { read: "read", write: "write", grant: "ask for a run's grant", admin: "administer" };
+  return {
+    unknown: "that token is not one this service minted",
+    revoked: "that token has been revoked",
+    wrong_bucket: `that token cannot reach "${bucket ?? ""}"`,
+    insufficient: `that token cannot ${doing[need]} here`,
+  }[verdict.reason];
+}
 
 /**
  * The credential in an `Authorization` header, or null.

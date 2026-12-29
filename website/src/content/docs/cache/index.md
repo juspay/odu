@@ -7,6 +7,8 @@ order: 0
 
 `odu web` also serves Nix binary caches. It speaks the standard Nix HTTP binary cache protocol, so every Nix client works unchanged. A **bucket** is one cache: one substituter URL under the service's origin, and one public key the service signs with.
 
+A cache also runs as a process of its own, with no runs beside it: [Serve the cache on its own](/docs/cache/alone/).
+
 Commands are written with the [`odu` shorthand](/docs/#quick-start).
 
 ## Create a bucket

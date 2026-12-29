@@ -54,11 +54,11 @@ import { serviceOrigin } from "@odu/service-client/endpoint";
 import { composedClients } from "@odu/cordis/compose";
 import {
   connectToService,
-  EVERY_ROW_NEEDS,
+  needsOf,
   SERVICE_SIBLINGS,
   SIBLING_ROWS,
 } from "./wire";
-import { oduServiceSurface } from "@odu/service-client/surface";
+import { oduServiceSurface, type RowNeeds } from "@odu/service-client/surface";
 import { ODU_SERVICE_EXPOSE } from "@odu/service-client/verbs";
 import { Effect } from "effect";
 import { Command, Flag } from "effect/cli";
@@ -71,7 +71,7 @@ const endpointFlags = {
   origin: Flag.String("origin").pipe(Flag.withDefault(serviceOrigin())),
 };
 
-const endpoint: EndpointSeam<typeof endpointFlags> = {
+const endpointFor = (needs: RowNeeds): EndpointSeam<typeof endpointFlags> => ({
   flags: endpointFlags,
   resolve: (values): Effect.Effect<ResolvedEndpoint> =>
     Effect.succeed({
@@ -90,9 +90,7 @@ const endpoint: EndpointSeam<typeof endpointFlags> = {
         // nothing for an explicitly named `--origin`, so a typo reports that
         // nothing is serving there rather than spawning a daemon that could not
         // bind the address anyway.
-        const connection = await connectToService(values.origin, {
-          needs: EVERY_ROW_NEEDS,
-        });
+        const connection = await connectToService(values.origin, { needs });
         return {
           // THE ROOTED BUNDLE, over the one dispatch: the runs as the
           // unprefixed core and the cache as the sibling its commands mount
@@ -113,7 +111,7 @@ const endpoint: EndpointSeam<typeof endpointFlags> = {
         };
       },
     }),
-};
+});
 
 /**
  * How `odu surface` describes itself.
@@ -177,16 +175,18 @@ const projectedSiblings = Object.fromEntries(
   SIBLING_ROWS.flatMap((row) => (row.key === null ? [] : [[row.key, row.agent] as const])),
 );
 
-const projection = {
-  core: { surface: oduServiceSurface, expose: ODU_SERVICE_EXPOSE },
-  surfaces: projectedSiblings,
-  endpoint,
-  help,
-  info: { name: "odu" },
-} as const;
+const projectionFor = (needs: RowNeeds) =>
+  ({
+    core: { surface: oduServiceSurface, expose: ODU_SERVICE_EXPOSE },
+    surfaces: projectedSiblings,
+    endpoint: endpointFor(needs),
+    help,
+    info: { name: "odu" },
+  }) as const;
 
-/** The `odu surface` command tree. */
-function oduSurfaceFace() {
+/** The `odu surface` command tree, dialling for what `argv` reads. */
+function oduSurfaceFace(argv: readonly string[]) {
+  const projection = projectionFor(needsOf(argv));
   return Command.make("surface").pipe(
     Command.withDescription(surfaceHelp(projection)),
     Command.withSubcommands(surfaceCommands(projection)),
@@ -211,7 +211,7 @@ function oduSurfaceFace() {
  */
 export function surfaceCliMain(argv: readonly string[]): Promise<number> {
   NodeRuntime.runMain(
-    Command.runWith(oduSurfaceFace(), { version: ODU_VERSION })(argv).pipe(
+    Command.runWith(oduSurfaceFace(argv), { version: ODU_VERSION })(argv).pipe(
       reportingRunEdge,
       Effect.provide(NodeServices.layer),
     ),

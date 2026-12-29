@@ -49,7 +49,7 @@ import { holdVenue, probeVenues, releaseVenue } from "./venuePort";
 import { protectBranch } from "./protectPort";
 import type { FlakeNixConfigOutcome } from "@odu/cache/push";
 import { nixEvalFlakeConfig, readFlakeNixConfig } from "@odu/cache/push";
-import type { CacheGrants } from "@odu/cordis/services";
+import type { CacheGrants, GrantedBucket } from "@odu/cordis/services";
 import type {
   CancelOutcome,
   CancelRequest,
@@ -337,7 +337,19 @@ export async function resolvePushWith(
   const substituters = config.config.substituters.slice(0, RESOLVE_SUBSTITUTER_MAX);
   const grantable: PushTarget[] = [];
   for (const substituter of substituters) {
-    const bucket = grants.bucketAt(substituter);
+    // A SEPARATE CACHE THAT DID NOT ANSWER is not "no bucket here", and the
+    // run is told which it was: it proceeds without pushing, and the setup log
+    // carries the cache's own refusal rather than the sentence below, which
+    // would send a person looking at their `flake.nix`.
+    let bucket: GrantedBucket | null;
+    try {
+      bucket = await grants.bucketAt(substituter);
+    } catch (err) {
+      return {
+        kind: "skipped",
+        reason: `could not resolve ${substituter}: ${errorMessage(err)}`,
+      };
+    }
     if (bucket === null) continue;
     grantable.push({
       substituter: bucket.substituter,
@@ -410,8 +422,8 @@ export function webPorts(
   const forge = ghForge();
   const push: PushPort = {
     resolve: (checkout) => resolvePush(checkout, grants, env),
-    grant: ({ bucket, runId }) => {
-      const minted = grants.mint({ bucket, runId });
+    grant: async ({ bucket, runId }) => {
+      const minted = await grants.mint({ bucket, runId });
       return minted === null ? null : { tokenId: minted.id, token: minted.token };
     },
     revoke: (tokenId) => grants.revoke(tokenId),

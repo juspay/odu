@@ -87,7 +87,7 @@ export interface CiFaceProps {
   /** WHERE A BUCKET'S PAGE IS. The shell owns every cross-row address, the
    *  way it owns the router: a run's page links the bucket it pushes to
    *  (PLAN 4.1) and does not get to spell `#/cache/<name>` itself. */
-  bucketHref: (bucket: string) => string;
+  bucketHref: (target: { readonly bucket: string; readonly substituter: string }) => string;
   /** The board's facts, built once by the shell so the tab keeps counting while
    *  another row is on screen. */
   ambient: CiAmbient;

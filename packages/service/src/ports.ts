@@ -179,8 +179,11 @@ export interface PushPort {
    *  No lifetime and no label: how long a run's credential may outlive its
    *  run, and what word the bucket page's Tokens list shows for it, are the
    *  CACHE's decisions. A caller that passed either would be two callers that
-   *  could pass different ones. */
-  grant: (request: { bucket: string; runId: string }) => PushGrant | null;
+   *  could pass different ones.
+   *
+   *  A promise, because the cache may be a separate process; a rejection is a
+   *  cache that could not be asked, which the caller reports as such. */
+  grant: (request: { bucket: string; runId: string }) => Promise<PushGrant | null>;
   /** Let a run's token go. Idempotent. */
   revoke: (tokenId: string) => void;
 }

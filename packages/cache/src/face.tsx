@@ -2259,7 +2259,7 @@ function BucketMigrate(
 
 /** `token.mint`, `token.list`, `token.revoke` for this bucket. */
 function BucketTokens(props: TokenProps): JSX.Element {
-  const [scope, setScope] = createSignal<"write" | "read">("write");
+  const [scope, setScope] = createSignal<"write" | "read" | "grant">("write");
   // AN EXPIRY IS THE FORM'S DEFAULT, not the row's: a token minted at a
   // terminal with no `--expires-days` does not expire, and a page must not
   // silently do what no visible field said. Ninety days is the default the
@@ -2321,12 +2321,14 @@ function BucketTokens(props: TokenProps): JSX.Element {
                 class="input"
                 aria-label="token scope"
                 value={scope()}
-                onChange={(event) =>
-                  setScope(event.currentTarget.value === "read" ? "read" : "write")
-                }
+                onChange={(event) => {
+                  const chosen = event.currentTarget.value;
+                  setScope(chosen === "read" || chosen === "grant" ? chosen : "write");
+                }}
               >
                 <option value="write">write — push</option>
                 <option value="read">read — substitute</option>
+                <option value="grant">grant — a separate odu's runs push here</option>
               </select>
             </label>
             <label class="field-inline">

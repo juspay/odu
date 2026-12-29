@@ -23,7 +23,7 @@ Each part of the service is a **row**: the host, and the parts named `ci`, `cach
 | --- | --- | --- |
 | host (control, identity, admission) | 2.5 | every client |
 | `ci` (runs) | 2.9 | `odu ci run`, `ci wait`, `ci logs`, MCP, the board, kolu |
-| `cache` | 4.9 | `odu cache`, `odu surface cache`, the board |
+| `cache` | 4.10 | `odu cache`, `odu surface cache`, the board |
 | `auth` | 2.4 | `odu auth login`, `odu surface auth`, the board in server mode |
 | `cloudflare` | 2.4 | `odu surface cloudflare`, the board when there is a tunnel |
 | `metrics` | 1.0 | `odu surface metrics`, a Prometheus at `/metrics` |
@@ -44,6 +44,7 @@ Each part of the service is a **row**: the host, and the parts named `ci`, `cach
 | 4.7 | Adds `run` and `commit` to a path, and to a package's newest version, on `cache_bucket_paths`. |
 | 4.8 | Adds `stopped` to the collection report: one sentence, or null, saying why a collection stopped. |
 | 4.9 | Adds `keptBy` to a path and a package on `cache_bucket_paths`: `kind` (`pin`, `retention`, `reference`, `nothing`), `pins`, `via` and `until`. |
+| 4.10 | Adds the `grant` scope to `cache_token_mint`: a cache token that asks the push API for a run's own write token, for a separate odu whose runs push here. |
 
 What each field does is on the page that uses it: [Push](/docs/cache/push/), [Keep and reclaim](/docs/cache/retention/), [Keep a bucket on S3](/docs/cache/s3/) and the [command reference](/docs/cache/reference/).
 

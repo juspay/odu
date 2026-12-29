@@ -84,8 +84,16 @@ const SANCTIONED = new Map<string, string>([
     "The web daemon's COMPOSITION ROOT. `serveSurfaceApp` is an Effect over a " +
       "Scope — the listener's whole teardown hangs off it — and the survivable " +
       "spawn driver is an Effect value, while `daemonMain` and odu's own argv " +
-      "dispatch are Promise-shaped. This file is that crossing, and the only " +
-      "one that may open and close the listener's scope.",
+      "dispatch are Promise-shaped. This file is that crossing for `odu web`, " +
+      "and the only place its listener's scope is opened and closed.",
+  ],
+  [
+    "packages/host/src/cacheServe.ts",
+    "`odu cache serve`'s COMPOSITION ROOT — the cache-only root's twin of " +
+      "web.ts. Its two listeners (`serveSurfaceApp` on the loopback admin " +
+      "address, `serveRoutes` on the address it publishes) are Effects over " +
+      "one Scope, while `daemonMain` and the argv dispatch are Promise-shaped; " +
+      "this file opens that scope, binds both into it and closes it.",
   ],
   [
     "packages/web-ui/src/app.tsx",

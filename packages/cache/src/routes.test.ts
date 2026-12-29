@@ -206,7 +206,7 @@ async function harness(
     admin: await mint(cache, "admin"),
   };
   const { handler, dispose } = HttpRouter.toWebHandler(
-    cacheRoutes(cache, (name) => `${CACHE_MOUNT}/${name}`).layer,
+    cacheRoutes(cache, { substituterUrl: (name) => `${CACHE_MOUNT}/${name}`, bucketAt: () => null }).layer,
     { disableLogger: true },
   );
   // The tests below name a path as a BUCKET names it (`/main/nix-cache-info`),

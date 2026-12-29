@@ -91,6 +91,7 @@ import {
 import {
   type CacheBucket,
   CACHE_KEY,
+  CACHE_NARRATION,
   CacheRefused,
   type CacheStore,
   DEFAULT_RETENTION_DAYS,
@@ -1068,7 +1069,7 @@ export const cacheRow = (declared: StoreDeclarations) => definePlugin({
     const meter = cacheMeter();
     const say = (event: string, fields: Record<string, unknown>): void => {
       meter.observe(event, fields);
-      log.info(fields, `odu cache: ${event}`);
+      log.info(fields, `${CACHE_NARRATION} ${event}`);
     };
 
     // THE MOVE'S PURGE, LATE-BOUND. The cache is built before the server that
@@ -1125,12 +1126,12 @@ export const cacheRow = (declared: StoreDeclarations) => definePlugin({
     }
     const boot = booted.report;
     if (boot.caProved > 0) {
-      log.info({ proved: boot.caProved }, "odu cache: boot proved CA");
+      log.info({ proved: boot.caProved }, `${CACHE_NARRATION} boot proved CA`);
     }
     if (boot.orphansSwept > 0 || boot.tempSwept > 0) {
       log.info(
         { swept: boot.orphansSwept, temp: boot.tempSwept },
-        "odu cache: boot swept orphan objects",
+        `${CACHE_NARRATION} boot swept orphan objects`,
       );
     }
 
@@ -1171,8 +1172,8 @@ export const cacheRow = (declared: StoreDeclarations) => definePlugin({
     // has gone away mints nothing. Built AFTER the server because `bucketAt`
     // is the server's URL knowledge — which is the whole grant.
     const withdrawGrants = grants.register({
-      bucketAt: (substituter) => server.bucketAt(substituter),
-      mint: (request) => cache.grantRunToken(request),
+      bucketAt: async (substituter) => server.bucketAt(substituter),
+      mint: async (request) => cache.grantRunToken(request),
       revoke: (id) => cache.revokeToken(id),
     });
 
@@ -1191,7 +1192,7 @@ export const cacheRow = (declared: StoreDeclarations) => definePlugin({
     // collected by a host that has to know what a row is. The row answers a
     // bucket's anonymous consumer facts from the same URL builder the board's
     // row uses, so the page and a cURL cannot disagree about the address.
-    routes.add(cacheRoutes(cache, (name) => server.substituterUrl(name)));
+    routes.add(cacheRoutes(cache, server));
 
     // AND THE ROW'S NUMBERS, registered beside its routes: the counters the
     // tee has been keeping since this apply started, plus the per-bucket
@@ -1230,7 +1231,7 @@ export const cacheRow = (declared: StoreDeclarations) => definePlugin({
         if (backfilled.written > 0 || backfilled.failures > 0) {
           log.info(
             { rows: backfilled.rows, written: backfilled.written, failures: backfilled.failures },
-            "odu cache: narinfo objects backfilled",
+            `${CACHE_NARRATION} narinfo objects backfilled`,
           );
         }
         await cache.proveSelf();

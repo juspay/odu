@@ -109,6 +109,29 @@ export function provenanceStated(
 /** Where the push API lives — odu's own, beside the Nix protocol's mount. */
 export const PUSH_API = "/_odu/v1";
 
+/**
+ * WHERE A SEPARATE ODU ASKS FOR A RUN'S GRANT (issue #204) — the in-process
+ * `CacheGrants` broker's three questions, as the push API answers them to an
+ * `odu web` whose cache is another process: which bucket a substituter URL
+ * names, a run's own write token for it, and that token taken back.
+ *
+ * Spelled here for the reason the mount is: the SERVER answers them
+ * (`./routes`) and the CLIENT asks them (`./grants`), and the client must
+ * import no router and no database.
+ */
+export const GRANTS_API = `${PUSH_API}/grants`;
+export const GRANT_RESOLVE_PATH = `${GRANTS_API}/resolve`;
+
+/** Where a run's write token for one bucket is minted. */
+export function bucketGrantsPath(bucket: string): string {
+  return `${PUSH_API}/buckets/${encodeURIComponent(bucket)}/grants`;
+}
+
+/** Where one run's token is revoked. */
+export function grantPath(id: string): string {
+  return `${GRANTS_API}/${encodeURIComponent(id)}`;
+}
+
 /** What a narinfo request's path ends in — the Nix protocol's own spelling,
  *  beside the mount for the same reason: the router matches on it and the
  *  meter reads it off a refused request's path. */

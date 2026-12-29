@@ -341,6 +341,9 @@ describe("the target a flake names, said out loud", () => {
     connect: () => {
       throw new Error("odu cache target must not dial the service");
     },
+    serve: () => {
+      throw new Error("odu cache target must not serve");
+    },
   };
 
   /** Run the verb in `dir`, with stdout captured. */

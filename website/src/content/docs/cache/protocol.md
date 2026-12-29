@@ -2,7 +2,7 @@
 title: Protocol
 description: The HTTP routes an odu bucket serves, how it authenticates, how uploads are negotiated, and the lines its nix-cache-info adds.
 section: Binary cache
-order: 9
+order: 10
 ---
 
 One bucket is one Nix substituter. This page lists its routes for anyone writing a client, and the two lines its `nix-cache-info` adds for odu's own tools.
@@ -23,7 +23,10 @@ GET  …/nar/<file>/upload/<id>/parts/<i>         a presigned PUT for one part
 POST …/nar/<file>/upload/<id>/complete          join the parts, confirm the object
 PUT  /cache/<bucket>/<hash>.narinfo             server re-signs with the bucket key
 POST /_odu/v1/buckets/<bucket>/missing          batch "which of these are you missing"
-POST /_odu/v1/buckets/<bucket>/pin              name a closure a WRITE token keeps
+POST /_odu/v1/buckets/<bucket>/pin                name a closure a WRITE token keeps
+POST /_odu/v1/grants/resolve                    which bucket a substituter names
+POST /_odu/v1/buckets/<bucket>/grants           a run's own write token
+DELETE /_odu/v1/grants/<id>                     take that token back
 GET  /cache/<bucket>/                           a public bucket's facts: the use block,
                                                 or JSON on Accept: application/json
 ```
@@ -35,6 +38,7 @@ GET  /cache/<bucket>/                           a public bucket's facts: the use
 | [`missing`](#missing) | which paths to send |
 | [Uploads](#uploads) | the plain PUT, or the three `upload` routes |
 | [`pin`](#pin) | a pin a write cache token may make |
+| [Grants](#grants) | a run's write token, for a separate odu |
 
 ### Reads
 
@@ -81,6 +85,22 @@ The `pin` route is the one pin verb outside administration, and it takes write s
 - A write cache token may re-point a pin a write cache token made, never an admin's. A leaked CI token, or a typo in a workflow's `pin:`, cannot drop `release-1.0`.
 - Write cache tokens of one bucket are peers here, as they are in pushing to it.
 - Deleting a pin needs an admin.
+
+### Grants
+
+The three grant routes are what a separate `odu web` asks when one of its runs pushes here. Each takes `Authorization: Bearer <token>`, with the cache's root token or a grant cache token.
+
+| Route | Body | It returns |
+| --- | --- | --- |
+| `POST /_odu/v1/grants/resolve` | `{"substituter": "<url>"}` | 200 `{name, publicKey, origin, substituter}` for a bucket this cache advertises at that URL and the token reaches. 404 otherwise. |
+| `POST /_odu/v1/buckets/<bucket>/grants` | `{"runId": "<id>"}`, at most 200 characters and no whitespace | 201 `{id, token}`, a write cache token for that run. 404 for no such bucket, 403 for a token that cannot reach it. |
+| `DELETE /_odu/v1/grants/<id>` | — | 204, whether it was live or already revoked. 404 for no run token by that id within the token's reach. |
+
+- A bucket outside the token's glob answers the same 404 as a bucket that does not exist.
+- No credential is 401. A token below grant scope is 403, `that token cannot ask for a run's grant here`.
+- `DELETE` never revokes a cache token an administrator minted.
+
+[Let another odu's runs push here](/docs/cache/alone/#let-another-odus-runs-push-here) is the operator's side of these three.
 
 ## The cache describes itself
 

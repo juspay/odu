@@ -434,7 +434,7 @@ export function recordingPorts(opts: {
           }
         );
       },
-      grant: (request) => {
+      grant: async (request) => {
         pushGrants.push(request);
         return {
           tokenId: `tok-${pushGrants.length}`,

@@ -23,7 +23,7 @@ import { AUTH_KEY, oduAuthSurface } from "@odu/auth/surface";
 import { CACHE_KEY, oduCacheSurface } from "@odu/cache/surface";
 import { CLOUDFLARE_KEY, oduCloudflareSurface } from "@odu/cloudflare/surface";
 import { readDoor, readRows } from "@odu/cordis/services";
-import { oduServiceSurface } from "@odu/service-client/surface";
+import { CI_ROW, oduServiceSurface } from "@odu/service-client/surface";
 import { createSignal } from "solid-js";
 import { render } from "solid-js/web";
 import { App, doorAfterAnswer, type DoorState } from "./app";
@@ -46,11 +46,13 @@ const [door, setDoor] = createSignal<DoorState>(await readDoor(window.location.o
 
 /** WHICH ROWS THIS DAEMON MOUNTS — read with the door, before the first draw.
  *  A row that is absent gets no switch and no subscription. An unanswered ask
- *  is folded to `[]` DELIBERATELY (`readRows` warns a waiter not to): before
- *  the first draw there is nothing to wait for, and drawing no control is the
- *  safe direction — it hides a switch rather than opening a subscription
- *  nobody answers. */
-const rows = (await readRows(window.location.origin)) ?? [];
+ *  is folded DELIBERATELY (`readRows` warns a waiter not to): before the first
+ *  draw there is nothing to wait for, so the page draws the two rows every
+ *  `odu web` has always mounted — the runs and the cache — and no optional
+ *  one, which hides a switch rather than opening a subscription nobody
+ *  answers. A daemon that mounts fewer (`odu cache serve`, or an `odu web`
+ *  whose cache is a separate process) says so whenever it answers at all. */
+const rows = (await readRows(window.location.origin)) ?? [CI_ROW, CACHE_KEY];
 
 const connection = await connectSurfaces({
   // The rows. `cache` and `auth` are the keys the daemon mounts those rows at,
@@ -62,6 +64,9 @@ const connection = await connectSurfaces({
     [AUTH_KEY]: oduAuthSurface,
     [CLOUDFLARE_KEY]: oduCloudflareSurface,
   },
+  // THE RUNS' SURFACE AS THE CORE, even on a daemon with none: the identity
+  // cell (`service`) is served under one tag by every root, and with no `ci`
+  // in the rows the shell addresses nothing else through it.
   core: { surface: oduServiceSurface, name: "ci" },
   retired: reloadForUpdate,
 });

@@ -62,3 +62,4 @@ This replaces the running service with one in the foreground. The setting is rea
 | `ODU_WEB_ALLOWED_ORIGINS` | browser origins the service accepts besides its own |
 | `ODU_WEB_ORIGIN` | the address the service listens on, which is also its identity |
 | `ODU_PUBLIC_ORIGIN` | the address a bucket is published under when a proxy stands in front. See [Self-host on NixOS](/docs/self-host/). |
+| `ODU_CACHE_SERVER`, `ODU_CACHE_SERVER_TOKEN_FILE` | a separate cache this service's runs push to, and the grant cache token it issued. Set both or neither. See [Serve the cache on its own](/docs/cache/alone/). |

@@ -172,6 +172,12 @@ export const PORT_SLOT = {
    *  machines that post statuses for one commit to one fake GitHub. */
   twoMachinesA: 26,
   twoMachinesB: 27,
+  /** `cache-serve.e2e.test.ts` — `odu cache serve`'s two addresses (the cache,
+   *  bound to every interface, and its loopback administration), and an `odu
+   *  web` whose runs push to it as a separate process. */
+  cacheAlone: 28,
+  cacheAloneAdmin: 29,
+  cacheAloneRuns: 30,
 } as const;
 
 /** The port for one named slot in THIS suite's block. */

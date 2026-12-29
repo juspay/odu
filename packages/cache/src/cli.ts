@@ -2,8 +2,12 @@
  * `odu cache` — the cache's SHELL-NATIVE verbs, in the package that owns the
  * buckets.
  *
- * Four commands, and what they have in common is a machine:
+ * Five commands, and what they have in common is a machine:
  *
+ *   - **`serve`** is this cache on its own (issue #204): the cache row and no
+ *     other, on an address a LAN may reach, administered on loopback. The
+ *     serving is the host's — a row never names the host — so, like `connect`
+ *     below, it is a PORT the root binds; this face owns its grammar.
  *   - **`push`** is a client of the cache's HTTP API, run from the machine
  *     that holds the store paths. It imports `./push` and nothing else — no
  *     service, no catalog, no engine — which is the argument `@odu/cli`'s
@@ -84,7 +88,7 @@ function cacheClientOver(dispatch: SurfaceDispatch): CacheClient {
   ).cache as unknown as CacheClient;
 }
 
-/** What the root hands this face: the way in, and nothing else. */
+/** What the root hands this face: the way in, and the way to serve. */
 export interface CacheCliPorts {
   /** Reach the daemon — starting it when nothing is serving and the origin is
    *  this install's own. Bound at the composition root, because the bootstrap is
@@ -93,10 +97,27 @@ export interface CacheCliPorts {
     dispatch: SurfaceDispatch;
     dispose: () => Promise<void>;
   }>;
+  /** Serve this cache on its own, in this terminal, until Ctrl-C. The
+   *  host's (`@odu/host/cacheServe`), bound at the root for the same reason. */
+  serve(opts: { json: boolean }): Promise<number>;
 }
 
-export const CACHE_USAGE = `usage: odu cache <use|login|push|target> [args]
+export const CACHE_USAGE = `usage: odu cache <serve|use|login|push|target> [args]
 
+serve [-o json]               serve this cache ON ITS OWN, in this terminal,
+                              until Ctrl-C — no runs, no board for them, no
+                              /mcp run verbs, so it may face a LAN. Two
+                              addresses: $ODU_CACHE_ORIGIN (default
+                              http://127.0.0.1:18441) answers the Nix protocol
+                              and pushes and nothing else; bind it to a LAN or
+                              tailnet address, with $ODU_PUBLIC_ORIGIN naming
+                              the address clients use. $ODU_CACHE_ADMIN_ORIGIN
+                              (default http://127.0.0.1:18442, loopback only)
+                              is the board's bucket pages, \`odu surface cache
+                              … --origin\` and /mcp. Its buckets are its own,
+                              beside \`odu web\`'s. An \`odu web\` whose runs
+                              push here names it: $ODU_CACHE_SERVER and
+                              $ODU_CACHE_SERVER_TOKEN_FILE (a grant token)
 use <bucket>                  the nix.conf settings and the nixConfig block for
                               a bucket, and the netrc lines for a private one.
                               Needs NO token for a public bucket: a bucket's URL
@@ -264,6 +285,13 @@ export async function cacheCommand(
   ports: CacheCliPorts,
 ): Promise<number> {
   switch (sub) {
+    case "serve": {
+      const { values } = parseArgs({
+        args: rest,
+        options: { output: { type: "string", short: "o" } },
+      });
+      return ports.serve({ json: values.output === "json" });
+    }
     case "use":
       return useCommand(rest, ports);
     case "login":

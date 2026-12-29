@@ -10,11 +10,13 @@
  *
  * ## The declaration, in this repo's nouns
  *
- * - **Four roots**: `src/main.ts` (the CLI — Node), `packages/host/src/web.ts`
- *   (the daemon — Node), `packages/web-ui/src/main.tsx` (the browser's boot —
- *   it is where `connectSurfaces` is called) and `packages/web-ui/src/app.tsx`
- *   (the route table — browser). These are the files that may name more than one
- *   row.
+ * - **Five roots**: `src/main.ts` (the CLI — Node), `packages/host/src/web.ts`
+ *   (the daemon — Node), `packages/host/src/cacheServe.ts` (the cache on its
+ *   own, issue #204 — Node: its roster is one row, and it is a root because it
+ *   composes that row with the host's listeners and the ci row's identity
+ *   contract), `packages/web-ui/src/main.tsx` (the browser's boot — it is where
+ *   `connectSurfaces` is called) and `packages/web-ui/src/app.tsx` (the route
+ *   table — browser). These are the files that may name more than one row.
  * - **Rows from manifests.** Every package says `"cordis": { "row": … }`; the
  *   fence resolves them itself, so a new package that forgets to say which row
  *   it is behind is a finding rather than a silent member of nothing.
@@ -69,6 +71,7 @@ const declaration = {
   roots: [
     { entry: "src/main.ts", graph: "node" as const },
     { entry: "packages/host/src/web.ts", graph: "node" as const },
+    { entry: "packages/host/src/cacheServe.ts", graph: "node" as const },
     { entry: "packages/web-ui/src/main.tsx", graph: "browser" as const },
     { entry: "packages/web-ui/src/app.tsx", graph: "browser" as const },
   ],
@@ -122,6 +125,11 @@ const declaration = {
       // The bucket-domain gate: the page rewrite's `/cache/` and its own
       // 404 sentence. The path GRAMMAR moved to the row's `bucketOf` fact.
       "packages/host/src/bucketDomain.ts": 2,
+      // THE TENURE EVERY ROOT SHARES provides the two shared ports a cache
+      // meets on — `CachePurge` and `CacheGrants`, `@odu/cordis`'s tags — so
+      // a row settles under `odu web` and `odu cache serve` alike. It names no
+      // row's package, verb or database.
+      "packages/host/src/tenure.ts": 5,
       // The same header on the shared door reader's one request — and TWO
       // PORTS: the purge broker a CDN row registers on, and the GRANT broker
       // the runs' row asks for a run's write token through (PLAN 4.1). Both
@@ -355,6 +363,7 @@ describe("the row's word", () => {
   /** Every place that has to know it. */
   const FACES = [
     "packages/host/src/web.ts",
+    "packages/host/src/cacheServe.ts",
     "packages/web-ui/src/main.tsx",
     "packages/cli/src/serviceMcp.ts",
     "packages/cli/src/wire.ts",
@@ -382,7 +391,7 @@ describe("the row's word", () => {
     for (const file of FACES) {
       // The constant, or the row's own record that carries it (`CACHE_ROW`).
       expect(source(file), `${file} names neither CACHE_KEY nor CACHE_ROW`).toMatch(
-        /\bCACHE_(KEY|ROW)\b/,
+        /\bCACHE_(KEY|ROW|NARRATION)\b/,
       );
       // …and none of them spells the word itself as a SIBLING KEY.
       //
@@ -405,8 +414,16 @@ describe("the row's word", () => {
       /CACHE_ROW: RowFacts = \{\s*name:\s*CACHE_KEY,\s*key:\s*CACHE_KEY,/,
     );
     expect(source("packages/cache/src/server.ts")).toMatch(/\.\.\.CACHE_ROW,/);
+    // `odu web`'s roster: the runs first, then the cache — unless the cache is
+    // a separate process, which is the one condition on it.
     const roster = source("packages/host/src/web.ts");
-    expect(roster).toMatch(/ROWS: ReadonlyArray<Row> = \[\s*ciRowRecord,\s*cacheRowRecord\(cacheStores\.stores\),/);
+    expect(roster).toMatch(
+      /ROWS: ReadonlyArray<Row> = \[\s*ciRowRecord,[^\]]*?\.\.\.\(cacheServer\.kind === "embedded" \? \[cacheRowRecord\(cacheStores\.stores\)\] : \[\]\),/,
+    );
     expect(roster).not.toMatch(/_CONTRACT_VERSION/);
+    // `odu cache serve`'s: the cache, and nothing else.
+    const alone = source("packages/host/src/cacheServe.ts");
+    expect(alone).toMatch(/const ROWS = \[cacheRowRecord\(cacheStores\.stores\)\];/);
+    expect(alone).not.toMatch(/ciRowRecord|authRowRecord|cloudflareRowRecord/);
   });
 });

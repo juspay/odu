@@ -35,10 +35,12 @@ export function hashToken(token: string): string {
   return createHash("sha256").update(token, "utf8").digest("hex");
 }
 
-const RANK: Record<Scope, number> = { read: 1, write: 2, admin: 3 };
+const RANK: Record<Scope, number> = { read: 1, write: 2, grant: 3, admin: 4 };
 
 /** Does `have` cover `need`? The ordering is the whole of the authorisation
- *  model: an admin token reads and writes, a write token reads. */
+ *  model: an admin token grants, a grant token writes, a write token reads.
+ *  `grant` sits above `write` because it can mint a write token for any bucket
+ *  its glob reaches — pushing with it directly is no power it lacked. */
 export function scopeAtLeast(have: Scope, need: Scope): boolean {
   return RANK[have] >= RANK[need];
 }
@@ -86,7 +88,10 @@ export type TokenVerdict =
 export function verifyToken(
   repo: CacheRepo,
   presented: string,
-  bucket: string,
+  /** The bucket the token must reach — or `null` for a question asked before
+   *  there is one (`Cache.grantor`: which bucket is this URL?), whose glob the
+   *  caller then applies to whatever bucket the answer names. */
+  bucket: string | null,
   need: Scope,
   now: number,
 ): TokenVerdict {
@@ -96,7 +101,9 @@ export function verifyToken(
   if (row.expires !== null && row.expires <= now) {
     return { ok: false, reason: "expired", expiredAt: row.expires };
   }
-  if (!globMatches(row.bucketGlob, bucket)) return { ok: false, reason: "wrong_bucket" };
+  if (bucket !== null && !globMatches(row.bucketGlob, bucket)) {
+    return { ok: false, reason: "wrong_bucket" };
+  }
   if (!scopeAtLeast(row.scope, need)) return { ok: false, reason: "insufficient" };
   if (row.lastUsed === null || now - row.lastUsed >= TOKEN_TOUCH_MS) {
     repo.touchToken(row.id, now);
@@ -142,6 +149,20 @@ export function tokenFacts(row: TokenRow): TokenFacts {
     revoked: row.revoked,
     created: row.created,
   };
+}
+
+/** WHAT A RUN'S OWN TOKEN SAYS ABOUT ITSELF — `run <id>` on the bucket page's
+ *  Tokens list, and the one mark that tells a run's grant from a token an
+ *  administrator minted (whose label is null). Written and read here, so the
+ *  two cannot drift. */
+const RUN_LABEL_PREFIX = "run ";
+
+export function runTokenLabel(runId: string): string {
+  return `${RUN_LABEL_PREFIX}${runId}`;
+}
+
+export function isRunToken(row: TokenRow): boolean {
+  return row.label !== null && row.label.startsWith(RUN_LABEL_PREFIX);
 }
 
 /** A token id: short, random, and greppable in a log beside the bucket it

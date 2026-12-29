@@ -80,7 +80,11 @@ export interface MigrationRow {
   started: number;
 }
 
-export type Scope = "read" | "write" | "admin";
+/** What a token may do, ordered: admin covers grant covers write covers read.
+ *  `grant` is a SEPARATE odu's credential — it may ask this cache for a run's
+ *  own write token (and push itself, which that token could anyway), and it
+ *  administers nothing. */
+export type Scope = "read" | "write" | "grant" | "admin";
 
 /** A token. The plaintext exists exactly once, in the answer that minted it. */
 export interface TokenRow {
@@ -268,6 +272,7 @@ export interface CacheRepo {
 
   putToken(row: TokenRow): void;
   tokenByHash(hash: string): TokenRow | null;
+  tokenById(id: string): TokenRow | null;
   tokens(): TokenRow[];
   setTokenRevoked(id: string, revoked: boolean): boolean;
   touchToken(id: string, at: number): void;
@@ -914,6 +919,10 @@ export function openCacheRepo(path: string): CacheRepo {
     },
     tokenByHash: (hash) => {
       const row = db.query("SELECT * FROM token WHERE hash = ?").get(hash) as Row | null;
+      return row === null ? null : tokenOf(row);
+    },
+    tokenById: (id) => {
+      const row = db.query("SELECT * FROM token WHERE id = ?").get(id) as Row | null;
       return row === null ? null : tokenOf(row);
     },
     tokens: () => all("SELECT * FROM token ORDER BY created DESC", [], tokenOf),
