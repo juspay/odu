@@ -29,7 +29,7 @@
  * always-open subscription for a number nobody acts on, so there isn't one.
  */
 
-import type { SurfaceReadout } from "@kolu/surface/solid";
+import { createKeyedRoot, type SurfaceReadout } from "@kolu/surface/solid";
 import {
   CiFace,
   ciAmbient,
@@ -39,7 +39,7 @@ import {
 } from "@odu/ci/face";
 import { CacheFace, type CacheClient } from "@odu/cache/face";
 import { BucketRoute, TunnelFace, type CloudflareClient } from "@odu/cloudflare/face";
-import { LOCAL_OWNER, may, type Principal, type Role } from "@odu/cordis/principal";
+import type { Role } from "@odu/cordis/principal";
 import {
   PeopleFace,
   ProfileFace,
@@ -51,19 +51,12 @@ import {
 import { ThemeToggle } from "@odu/face/theme";
 import { Button } from "@odu/face/ui";
 
+import type { JSX } from "@solidjs/web";
 import { Effect } from "effect";
-import {
-  createEffect,
-  createMemo,
-  createRoot,
-  createSignal,
-  on,
-  onCleanup,
-  Show,
-  type JSX,
-} from "solid-js";
+import { createEffect, createMemo, createSignal, onSettled, Show } from "solid-js";
 import { parseRunHash, runHash, logHash } from "@odu/service-client/routes";
 import { faviconSvg, wireText } from "./format";
+import { holds, principalOf, showsBoard, type DoorState } from "./session";
 
 /**
  * Where the page is, in the URL hash.
@@ -84,51 +77,6 @@ type Route =
   | { at: "tunnel" }
   | { at: "profile" }
   | { at: "people" };
-
-/**
- * DOES THIS DAEMON HAVE A DOOR? `null` when the answer could not be fetched
- * before the first render — a daemon that is down, not one without a door.
- */
-export type DoorState = boolean | null;
-
-/**
- * WHO THIS PAGE APPLIES A ROW'S FLOOR TO. Pure, and exported, because it is
- * the one decision every control's visibility rests on:
- *
- *   - **no door** (`false`) ⇒ the LOCAL OWNER. A loopback daemon has no
- *     identity provider, so the person at this machine IS its owner and every
- *     floor is held — the same rule `may()` states for `local`.
- *   - **door, whoami still in flight, or anonymous** ⇒ nobody. Nothing
- *     privileged is drawn before the answer arrives, and a sign-in page draws
- *     none of it.
- *   - **door, answered with a person** ⇒ that person, with their role.
- */
-export function principalOf(door: DoorState, who: Who | null): Principal | null {
-  if (door === false) return LOCAL_OWNER;
-  if (door === null) return null;
-  return who === null || who.kind === "anonymous" ? null : who;
-}
-
-/** Does this principal hold `floor`? Nothing held by nobody. */
-export function holds(principal: Principal | null, floor: Role): boolean {
-  return principal !== null && may(principal, floor);
-}
-
-/** THE DOOR AFTER AN ANSWER. A re-ask that could not reach the host is not an
- *  answer — the wire already says the connection is down — so a door the page
- *  already knew stays known rather than going back to unknown and taking the
- *  board with it. */
-export function doorAfterAnswer(known: DoorState, answer: DoorState): DoorState {
-  return answer === null ? known : answer;
-}
-
-/** May the board be drawn? With no door it always may; with one, only for a
- *  person who is not anonymous; with an unknown door, not until it answers. */
-export function showsBoard(door: DoorState, who: Who | null): boolean {
-  if (door === false) return true;
-  if (door === null) return false;
-  return who !== null && who.kind !== "anonymous";
-}
 
 function routeOf(hash: string): Route {
   const run = parseRunHash(hash);
@@ -216,69 +164,23 @@ export function App(props: {
     // that is right whatever the value's shape.
     setRoute(() => routeOf(globalThis.location.hash));
   };
-  globalThis.addEventListener("hashchange", onHash);
-  onCleanup(() => globalThis.removeEventListener("hashchange", onHash));
+  onSettled(() => {
+    globalThis.addEventListener("hashchange", onHash);
+    return () => globalThis.removeEventListener("hashchange", onHash);
+  });
 
   // A clock the ages read. One interval for the whole page rather than one per
-  // row, and `unref`-less because a browser has no such notion — `onCleanup`
-  // is the disposal that matters here.
+  // row, and `unref`-less because a browser has no such notion — the cleanup
+  // the settled step returns is the disposal that matters here.
   const [now, setNow] = createSignal(Date.now());
-  const clock = setInterval(() => setNow(Date.now()), 1000);
-  onCleanup(() => clearInterval(clock));
+  onSettled(() => {
+    const clock = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(clock);
+  });
 
   /** THE RUNS' PRESENCE. A daemon with none (`odu cache serve`) draws no Runs
    *  or Machines row and opens no runs subscription. */
   const runsRow = createMemo(() => props.rows.includes("ci"));
-
-  // ── the tab ──
-  //
-  // THE TAB IS THE AMBIENT MONITOR, and the counts are the RUNS' — the board's
-  // rows, folded by `@odu/ci/face`. What they must NOT be is the runs' FACE's:
-  // a face unmounts when another row is on screen, and a run that fails while
-  // somebody reads buckets is exactly the fact the tab exists to carry. So the
-  // shell owns the subscription once, here, and the face is handed the same
-  // reading when it is drawn. A page left open is a page nobody is looking at,
-  // and a title and a favicon are the two pixels that stay visible from
-  // another window. Broken outranks busy: a run still going is worth a glance,
-  // a failure is worth coming back for — and it is a WORD as well as a glyph,
-  // because a title read aloud is the only version of this some people get.
-  //
-  // BUILT LAZILY, and that is a door fact: the monitor subscribes to `runs`,
-  // and a server with a door refuses that subscription to a connection with no
-  // session. Opening it on the sign-in page would be a subscription that dies
-  // on arrival, four times a second. So it opens when the board does.
-  const [ambient, setAmbient] = createSignal<CiAmbient | null>(null);
-  const restingIcon =
-    typeof document === "undefined"
-      ? null
-      : (document.querySelector<HTMLLinkElement>('link[rel="icon"]')?.href ??
-        null);
-  createEffect(() => {
-    if (typeof document === "undefined") return;
-    const held = ambient();
-    if (held === null) {
-      // Nobody is looking at runs: the tab says nothing about them.
-      document.title = "odu";
-      return;
-    }
-    const { failing, active } = held.tally();
-    document.title =
-      failing > 0
-        ? `✗ ${failing} failing · odu`
-        : active > 0
-          ? `● ${active} running · odu`
-          : "odu";
-    const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
-    if (link === null) return;
-    link.href =
-      failing > 0
-        ? faviconSvg("red")
-        : active > 0
-          ? faviconSvg("amber")
-          : // No resting icon means the document had no `<link rel="icon">`
-            // when this shell was built, so there is nothing to go back TO.
-            (restingIcon ?? link.href);
-  });
 
   // ── the door ──
   //
@@ -312,53 +214,104 @@ export function App(props: {
   //     revocation and an expiry all end the lease; the tab holding it is
   //     severed and redials, and what comes back is a NEW connection that may
   //     well be nobody.
+  //
+  // The transition is the effect's previous value: the forgetting of the
+  // person is an EVENT (the wire came back), so it is a write in the apply.
   createEffect(
-    on(
-      () => props.readout.status,
-      (status, previous) => {
-        if (status !== "live") return;
-        props.redialDoor();
-        if (previous !== undefined && previous !== "live") setWho(null);
-      },
-    ),
+    () => ({ status: props.readout.status, redialDoor: props.redialDoor }),
+    (wire, previous) => {
+      if (wire.status !== "live") return;
+      wire.redialDoor();
+      if (previous !== undefined && previous.status !== "live") setWho(null);
+    },
   );
 
-  createEffect(() => {
-    if (props.door !== true || who() !== null) return;
-    void Effect.runPromise(props.auth.procedures.user.whoami()).then(
-      (answer) => setWho(answer.who),
-      // A failed whoami on a daemon that says it has a door is a broken
-      // connection, not a person: the wire readout already says so, and a
-      // sign-in form would be a guess.
-      () => {},
-    );
-  });
+  // ASKED while the door is known and nobody is: the compute names the client
+  // to ask, or nothing, and the answer lands in a promise callback.
+  createEffect(
+    () => (props.door === true && who() === null ? props.auth : null),
+    (auth) => {
+      if (auth === null) return;
+      void Effect.runPromise(auth.procedures.user.whoami()).then(
+        (answer) => setWho(answer.who),
+        // A failed whoami on a daemon that says it has a door is a broken
+        // connection, not a person: the wire readout already says so, and a
+        // sign-in form would be a guess.
+        () => {},
+      );
+    },
+  );
   /** THE CONNECTION'S PRINCIPAL, as a row reads it — the one decision every
    *  control's visibility rests on (see {@link principalOf}). */
   const principal = createMemo(() => principalOf(props.door, who()));
   /** The rows' rule, read once here and handed to each face as a boolean. */
   const holdsFloor = (floor: Role): boolean => holds(principal(), floor);
   const boardShown = createMemo(() => showsBoard(props.door, who()));
-  let ambientRoot: (() => void) | undefined;
-  onCleanup(() => ambientRoot?.());
-  createEffect(() => {
-    // THE MONITOR FOLLOWS THE BOARD, BOTH WAYS. Its subscriptions belong to a
-    // page that can see runs: built before the door is known they are refused
-    // on every accept, and left standing when the board hides they keep
-    // receiving frames nobody draws. A detachable owner is what lets it go.
-    if (runsRow() && boardShown() && ambient() === null) {
-      createRoot((dispose) => {
-        ambientRoot = dispose;
-        setAmbient(ciAmbient(props.client));
-      });
-      return;
-    }
-    if (!boardShown() && ambient() !== null) {
-      ambientRoot?.();
-      ambientRoot = undefined;
-      setAmbient(null);
-    }
-  });
+
+  // ── the tab ──
+  //
+  // THE TAB IS THE AMBIENT MONITOR, and the counts are the RUNS' — the board's
+  // rows, folded by `@odu/ci/face`. What they must NOT be is the runs' FACE's:
+  // a face unmounts when another row is on screen, and a run that fails while
+  // somebody reads buckets is exactly the fact the tab exists to carry. So the
+  // shell owns the subscription once, here, and the face is handed the same
+  // reading when it is drawn. A page left open is a page nobody is looking at,
+  // and a title and a favicon are the two pixels that stay visible from
+  // another window. Broken outranks busy: a run still going is worth a glance,
+  // a failure is worth coming back for — and it is a WORD as well as a glyph,
+  // because a title read aloud is the only version of this some people get.
+  //
+  // BUILT LAZILY, and that is a door fact: the monitor subscribes to `runs`,
+  // and a server with a door refuses that subscription to a connection with no
+  // session. Opening it on the sign-in page would be a subscription that dies
+  // on arrival, four times a second. So it opens when the board does.
+  //
+  // THE MONITOR FOLLOWS THE BOARD, BOTH WAYS. Its subscriptions belong to a
+  // page that can see runs: built before the door is known they are refused
+  // on every accept, and left standing when the board hides they keep
+  // receiving frames nobody draws. So it lives in a root keyed on "may this
+  // page see runs": the key turning true builds the monitor, and the key
+  // turning false disposes that root, subscriptions and all.
+  const ambient = createKeyedRoot(
+    () => runsRow() && boardShown(),
+    (on): CiAmbient | null => (on ? ciAmbient(props.client) : null),
+  );
+  const restingIcon =
+    typeof document === "undefined"
+      ? null
+      : (document.querySelector<HTMLLinkElement>('link[rel="icon"]')?.href ??
+        null);
+  createEffect(
+    () => {
+      const held = ambient();
+      // Nobody is looking at runs: the tab says nothing about them.
+      return held === null ? null : held.tally();
+    },
+    (tally) => {
+      if (typeof document === "undefined") return;
+      if (tally === null) {
+        document.title = "odu";
+        return;
+      }
+      const { failing, active } = tally;
+      document.title =
+        failing > 0
+          ? `✗ ${failing} failing · odu`
+          : active > 0
+            ? `● ${active} running · odu`
+            : "odu";
+      const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+      if (link === null) return;
+      link.href =
+        failing > 0
+          ? faviconSvg("red")
+          : active > 0
+            ? faviconSvg("amber")
+            : // No resting icon means the document had no `<link rel="icon">`
+              // when this shell was built, so there is nothing to go back TO.
+              (restingIcon ?? link.href);
+    },
+  );
 
   // ── the route, read in slices ──
   //
@@ -438,7 +391,12 @@ export function App(props: {
     count?: { text: string; hue: string } | null;
     onPick: () => void;
   }): JSX.Element => (
-    <button type="button" class="nav-item" aria-pressed={rail.pressed} onClick={rail.onPick}>
+    <button
+      type="button"
+      class="nav-item"
+      aria-pressed={rail.pressed ? "true" : "false"}
+      onClick={rail.onPick}
+    >
       <span>{rail.label}</span>
       <Show when={rail.count}>
         {(count) => <span class={`nav-count hue-${count().hue}`}>{count().text}</span>}
@@ -454,7 +412,7 @@ export function App(props: {
   // draws the whole screen.
   return (
     <Show when={!anonymous()} fallback={<SignIn />}>
-      <div class="app" classList={{ "app-frame": route().at === "run" }}>
+      <div class={["app", { "app-frame": route().at === "run" }]}>
         {/* ── THE RAIL ──
             The wordmark, what the wire is doing, the rows, and who you are. It
             is an `<aside>` with a landmark label rather than a `<nav>` holding
@@ -626,11 +584,12 @@ export function App(props: {
                 )}
               </Show>
             </Show>
-            {/* ONE FACE AT A TIME, and each is BUILT ON ENTRY: the compiler
-                turns a `Show`'s children into a getter, so leaving a run and
-                coming back mints a fresh view rather than re-inserting the one
-                that was disposed on the way out — see `@odu/ci/face`'s `dom`
-                header for the failure that taught us to care. */}
+            {/* ONE FACE AT A TIME, and each is BUILT ON ENTRY: the `Show`'s
+                child is a function, run each time its condition turns true, so
+                leaving a run and coming back mints a fresh view rather than
+                re-inserting the one that was disposed on the way out — see
+                `@odu/face`'s `ui.tsx` header for the failure that taught us
+                to care. */}
             <Show when={atRuns() ? ambient() : null}>
               {(held) => (
                 <CiFace

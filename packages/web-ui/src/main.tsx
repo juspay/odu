@@ -25,8 +25,9 @@ import { CLOUDFLARE_KEY, oduCloudflareSurface } from "@odu/cloudflare/surface";
 import { readDoor, readRows } from "@odu/cordis/services";
 import { CI_ROW, oduServiceSurface } from "@odu/service-client/surface";
 import { createSignal } from "solid-js";
-import { render } from "solid-js/web";
-import { App, doorAfterAnswer, type DoorState } from "./app";
+import { render } from "@solidjs/web";
+import { App } from "./app";
+import { doorAfterAnswer, type DoorState } from "./session";
 
 const root = document.getElementById("odu");
 if (root === null) {

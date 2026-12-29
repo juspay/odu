@@ -25,10 +25,11 @@
  * disposes a branch's computations the first time its condition goes false,
  * and a child built once and handed over as a value is re-inserted DEAD when
  * the condition comes back true. In JSX that hazard is the compiler's problem
- * — `<Show>`'s children compile to a `get children()` accessor — which is why
- * nothing here takes a prebuilt element where a branch is meant.
+ * — a `<Show>`'s branch compiles to a thunk the condition runs again each
+ * time it turns true — which is why nothing here takes a prebuilt element
+ * where a branch is meant.
  *
- * **Solid's JSX is a compile target.** `babel-preset-solid` turns each element
+ * **Solid's JSX is a compile target.** `@solidjs/babel-plugin` turns each element
  * into a cloned `<template>` plus one effect per dynamic binding; Bun's own
  * JSX transform would emit `jsx(Component, props)` calls and silently give you
  * a React-shaped render where every component re-runs and every signal inside
@@ -36,7 +37,8 @@
  * `.tsx` in the repo so that cannot happen by accident.
  */
 
-import { createEffect, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
+import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
+import type { JSX } from "@solidjs/web";
 
 /**
  * THE FIVE SEMANTIC HUES — the vocabulary every coloured thing on this page
@@ -86,7 +88,8 @@ export type ButtonProps = {
    * otherwise carried only by a colour, and a colour is not readable by
    * assistive tech, by a keyboard user's ear, or by a test. Absent — the
    * common case — emits no attribute at all: `aria-pressed="false"` on a plain
-   * action button would announce it as an unpressed toggle.
+   * action button would announce it as an unpressed toggle. Present, it is
+   * written as the string `"true"` or `"false"`.
    */
   pressed?: boolean;
 } & ButtonAction;
@@ -112,8 +115,9 @@ export function Button(props: ButtonProps): JSX.Element {
       title={props.title}
       value={props.value}
       // `undefined` REMOVES the attribute and `false` writes `"false"`, which
-      // is exactly the distinction `pressed` above is about.
-      aria-pressed={props.pressed}
+      // is exactly the distinction `pressed` above is about. The strings are
+      // spelled out because Solid removes an attribute given a bare `false`.
+      aria-pressed={props.pressed === undefined ? undefined : props.pressed ? "true" : "false"}
       onClick={props.onClick}
     >
       {props.children}
@@ -483,7 +487,7 @@ export function Table<T>(props: {
               <Show when={props.note?.(row)}>
                 {(note) => (
                   <tr class="table-note">
-                    <td colSpan={props.columns.length}>{note()}</td>
+                    <td colspan={props.columns.length}>{note()}</td>
                   </tr>
                 )}
               </Show>
@@ -544,7 +548,7 @@ export function Disclosure(props: {
       <button
         type="button"
         class="disclosure-summary"
-        aria-expanded={props.open}
+        aria-expanded={props.open ? "true" : "false"}
         onClick={() => props.onToggle()}
       >
         {/* THE CARET IS DECORATION, and it has to be an ELEMENT to say so.
@@ -760,19 +764,22 @@ export function Confirm(props: {
   onClose: () => void;
 }): JSX.Element {
   let dialog: HTMLDialogElement | undefined;
-  createEffect(() => {
-    const el = dialog;
-    if (el === undefined) return;
-    // Guarded both ways: `showModal()` on an already-open dialog throws, and
-    // `close()` on a shut one fires a second `close` event. The verdict is
-    // cleared on the way IN, so a dialog opened a second time cannot answer
-    // with the button somebody pressed the first time.
-    if (props.open && !el.open) {
-      el.returnValue = "";
-      el.showModal();
-    }
-    if (!props.open && el.open) el.close();
-  });
+  createEffect(
+    () => props.open,
+    (open) => {
+      const el = dialog;
+      if (el === undefined) return;
+      // Guarded both ways: `showModal()` on an already-open dialog throws, and
+      // `close()` on a shut one fires a second `close` event. The verdict is
+      // cleared on the way IN, so a dialog opened a second time cannot answer
+      // with the button somebody pressed the first time.
+      if (open && !el.open) {
+        el.returnValue = "";
+        el.showModal();
+      }
+      if (!open && el.open) el.close();
+    },
+  );
   return (
     <dialog
       class="confirm"
@@ -829,8 +836,7 @@ export function Receipt(props: {
 }): JSX.Element {
   return (
     <p
-      class="receipt"
-      classList={{ "receipt-bad": props.tone === "refused" }}
+      class={["receipt", { "receipt-bad": props.tone === "refused" }]}
       role={props.tone === "refused" ? "alert" : "status"}
     >
       <span class="receipt-text">{props.children}</span>

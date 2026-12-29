@@ -2,14 +2,15 @@
  * WHO THE BOARD THINKS IS HERE — the one decision every control's visibility
  * rests on.
  *
- * It is pure and exported from the shell for exactly one reason: a mistake in
- * it hides buttons instead of throwing. Round 2 shipped one — with no door the
- * page granted nobody any floor, so a loopback daemon lost Start run, Retry,
- * Run again and both cancels, and only a browser would have said so.
+ * It is pure and kept beside the shell (`./session`) for exactly one reason:
+ * a mistake in it hides buttons instead of throwing. Round 2 shipped one —
+ * with no door the page granted nobody any floor, so a loopback daemon lost
+ * Start run, Retry, Run again and both cancels, and only a browser would have
+ * said so.
  */
 
 import { describe, expect, it } from "bun:test";
-import { doorAfterAnswer, holds, principalOf, showsBoard } from "./app";
+import { doorAfterAnswer, holds, principalOf, showsBoard } from "./session";
 
 const MEMBER = { kind: "user", login: "srid", role: "member" } as const;
 const ADMIN = { kind: "user", login: "srid", role: "admin" } as const;
