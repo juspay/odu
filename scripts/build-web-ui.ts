@@ -34,9 +34,11 @@ import solid from "@solidjs/babel-plugin";
 import typescript from "@babel/preset-typescript";
 import type { BunPlugin } from "bun";
 import { existsSync } from "node:fs";
-import { readFile, readdir } from "node:fs/promises";
+import { readFile, readdir, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { SOLID_OBSERVE_GLOBAL } from "../packages/web-ui/src/solidDiagnostics.ts";
+import { solidDevManifest, solidDists } from "./solid-dev-manifest.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, "..");
@@ -58,6 +60,13 @@ const distDir = resolve(process.argv[2] ?? join(repoRoot, "packages", "web-ui", 
  * stated. So the two values are the only two answers, and anything else —
  * unset included — stops the build before it bundles a page in a mode nobody
  * named.
+ *
+ * THE TWO BUILDS DIFFER IN THAT AND NOTHING ELSE. `production` is the page
+ * odu ships (`.#web-ui`). `development` is the page `e2e-web-solid-dev` drives
+ * (`.#web-ui-solid-dev`, served by `odu-solid-dev`): Solid's development
+ * runtime, the compiler's `dev` output (component and binding names, source
+ * locations), and `solid-dev.json` at the dist's root — the manifest that
+ * turns the harness's check on (`packages/web-acceptance/support/solidDev.ts`).
  */
 const mode = process.env.NODE_ENV;
 if (mode !== "production" && mode !== "development") {
@@ -69,13 +78,28 @@ if (mode !== "production" && mode !== "development") {
   );
 }
 
+/** Where the development page's manifest sits, at the dist's root. */
+const MANIFEST_FILE = "solid-dev.json";
+
 /**
- * A string only Solid's DEVELOPMENT runtime carries: a diagnostic code that is
- * in `@solidjs/signals`' `dist/dev*.js` and in none of `dist/prod` or
- * `dist/observe`. A production page that contains it shipped the development
- * runtime; a development page that lacks it did not get one.
+ * A code only Solid's ATTRIBUTION ENGINE raises, in its development build.
+ * Nineteen of Solid's codes come from that engine, and it does nothing until
+ * `attribution.enable()` installs it (`solidDiagnosticsExpose.ts`), so a
+ * development page must carry it and a shipped one must not. Typed here and
+ * then checked against the installed runtime below, so a renamed code stops
+ * the build instead of leaving a check that can match nothing.
  */
-const DEV_RUNTIME_PROBE = "REACTIVE_WRITE_IN_OWNED_SCOPE";
+const ATTRIBUTION_CODE = "EFFECT_WRITES_OWN_SOURCE";
+
+/**
+ * An option name only `solidDiagnosticsExpose.ts`'s `attribution.enable()`
+ * call contributes (`SOLID_ATTRIBUTION_OPTIONS`). A bundler keeps the keys of
+ * an object handed to another package, so its presence proves the CALL is in
+ * the page — which is what proves the shipped page dropped the branch: the
+ * engine's own code alone would still be absent there if the branch survived,
+ * because the shipped page resolves the inert engine.
+ */
+const ENABLE_OPTION = "wastedRecompute";
 
 /**
  * THE TYPEFACES, FROM NIXPKGS — never from a font CDN.
@@ -207,7 +231,9 @@ const solidJsx: BunPlugin = {
         // Inline, so Bun's own `linked` sourcemap for the bundle points back at
         // the `.tsx` a person wrote rather than at babel's output.
         sourceMaps: "inline",
-        plugins: [[solid, {}]],
+        // `dev` is the development page's: names and source locations for
+        // the diagnostics Solid's development runtime reports.
+        plugins: [[solid, { dev: mode === "development" }]],
         presets: [[typescript, { isTSX: true, allExtensions: true }]],
       });
       if (out?.code == null) {
@@ -349,24 +375,96 @@ async function emittedScripts(dir: string): Promise<{ file: string; text: string
   return found;
 }
 
-// THE MODE, CHECKED ON WHAT WAS EMITTED. The mode above is what the caller
-// asked for; this is what Bun actually resolved. A production page carrying
-// the development runtime ships Solid's warnings and its slower paths to every
-// user, and nothing about the page looks different — so it fails here.
+// THE STRINGS, READ OUT OF THE RUNTIME THIS PAGE WAS BUNDLED FROM — for both
+// pages: the development one ships them, and both are checked against them.
+const dists = solidDists(join(repoRoot, "packages", "web-ui"));
+const manifest = solidDevManifest(dists);
+
+// THE TWO HAND-TYPED STRINGS, HELD TO THE INSTALLED ENGINE. The code must be in
+// the engine's own development file and in no other development file, or a hit
+// in a page would say nothing about the engine; the option must still be one
+// the engine takes, and absent from Solid's production tier, or a hit in a
+// shipped page would not prove the enable call escaped.
 {
-  const scripts = await emittedScripts(distDir);
-  const carrying = scripts.filter(({ text }) => text.includes(DEV_RUNTIME_PROBE));
-  if (mode === "production" && carrying.length > 0) {
+  const engine = await readFile(join(dists.signals, "dev.attribution.js"), "utf-8");
+  if (!engine.includes(ATTRIBUTION_CODE)) {
     throw new Error(
-      `build-web-ui: the production page carries Solid's development runtime ` +
-        `(${DEV_RUNTIME_PROBE} in ${carrying.map(({ file }) => relative(distDir, file)).join(", ")}).`,
+      `build-web-ui: ${ATTRIBUTION_CODE} is not in ${dists.signals}/dev.attribution.js — ` +
+        "Solid renamed the code these checks key on.",
     );
   }
-  if (mode === "development" && carrying.length === 0) {
+  for (const other of ["dev.js", "dev-shared.js"]) {
+    if ((await readFile(join(dists.signals, other), "utf-8")).includes(ATTRIBUTION_CODE)) {
+      throw new Error(
+        `build-web-ui: ${ATTRIBUTION_CODE} is in ${dists.signals}/${other} as well — it no ` +
+          "longer proves the attribution engine is in a page.",
+      );
+    }
+  }
+  if (!engine.includes(ENABLE_OPTION)) {
     throw new Error(
-      `build-web-ui: the development page does not carry Solid's development ` +
-        `runtime (no ${DEV_RUNTIME_PROBE} in any emitted script).`,
+      `build-web-ui: ${ENABLE_OPTION} is not an option of ${dists.signals}/dev.attribution.js — ` +
+        "Solid renamed the option the shipped-page check keys on.",
     );
+  }
+  const production = await emittedScripts(join(dists.signals, "prod"));
+  const carried = production.filter(({ text }) => text.includes(ENABLE_OPTION));
+  if (carried.length > 0) {
+    throw new Error(
+      `build-web-ui: ${ENABLE_OPTION} is in Solid's production tier ` +
+        `(${carried.map(({ file }) => file).join(", ")}) — it no longer proves the enable call escaped.`,
+    );
+  }
+}
+
+// THE DEVELOPMENT PAGE'S MANIFEST, at the root of its dist: what the harness
+// keys on, and the global it subscribes through. Serving it is what turns the
+// check on, and only this build writes it.
+if (mode === "development") {
+  await writeFile(
+    join(distDir, MANIFEST_FILE),
+    `${JSON.stringify({ ...manifest, observeGlobal: SOLID_OBSERVE_GLOBAL }, null, 2)}\n`,
+  );
+}
+
+// THE MODE, CHECKED ON WHAT WAS EMITTED. The mode above is what the caller
+// asked for; this is what Bun actually resolved and what the page carries. A
+// shipped page carrying the development runtime, the diagnostics channel or
+// the engine ships Solid's warnings, its slower paths and its bookkeeping to
+// every user, and nothing about the page looks different; a development page
+// missing any of them is a lane that reports nothing for having no channel.
+// Either fails here.
+{
+  const scripts = await emittedScripts(distDir);
+  const strings = [
+    { what: "Solid's development runtime", text: manifest.marker },
+    { what: "the diagnostics channel's global", text: SOLID_OBSERVE_GLOBAL },
+    { what: "Solid's attribution engine", text: ATTRIBUTION_CODE },
+    { what: "the attribution engine's enable call", text: ENABLE_OPTION },
+  ];
+  const hasManifest = existsSync(join(distDir, MANIFEST_FILE));
+  for (const { what, text } of strings) {
+    const carrying = scripts.filter((script) => script.text.includes(text));
+    if (mode === "production" && carrying.length > 0) {
+      throw new Error(
+        `build-web-ui: the production page carries ${what} ("${text}" in ` +
+          `${carrying.map(({ file }) => relative(distDir, file)).join(", ")}).`,
+      );
+    }
+    if (mode === "development" && carrying.length === 0) {
+      throw new Error(
+        `build-web-ui: the development page does not carry ${what} (no "${text}" in any emitted script).`,
+      );
+    }
+  }
+  if (mode === "production" && hasManifest) {
+    throw new Error(
+      `build-web-ui: the production dist carries ${MANIFEST_FILE} — the harness would turn its ` +
+        "Solid check on against a shipped page.",
+    );
+  }
+  if (mode === "development" && !hasManifest) {
+    throw new Error(`build-web-ui: the development dist carries no ${MANIFEST_FILE}.`);
   }
 }
 

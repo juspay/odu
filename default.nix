@@ -125,11 +125,21 @@ let
   # A DERIVATION of its own rather than a step inside `base`: the bundle is what
   # a browser downloads and `base` is what a coordinator runs, and a lane host
   # realising the runner closure has no business fetching a stylesheet.
-  web-ui =
+  #
+  # TWO BUILDS OF ONE PAGE, differing only in `NODE_ENV`. Bun picks a
+  # package's build from that variable as the build process starts, so it is
+  # set here, in the build's environment, and the script refuses to run
+  # without it. `production` is the page a person is served (`web-ui`);
+  # `development` is the same page on Solid's development runtime, with the
+  # manifest that turns the browser suite's Solid check on
+  # (`web-ui-solid-dev`, served only by `odu-solid-dev` below). The script
+  # checks each emitted page against its mode, so neither can pass for the
+  # other.
+  mkWebUi = { name, mode, description }:
     if b2n == null
     then throw "odu's web bundle needs `b2n` (lib.mkBun2nix output) — invoke via flake.nix"
     else
-      pkgs.runCommand "odu-web-ui"
+      pkgs.runCommand name
         {
           nativeBuildInputs = [ pkgs.bun ];
           # The two typefaces the bundle carries, from nixpkgs rather than
@@ -137,13 +147,8 @@ let
           # (`nix/env.nix`), so a developer's bundle and the packaged one name
           # the same files.
           ODU_GEIST_FONTS = pkgs.odu-geist-fonts;
-          # The page a person is served carries Solid's PRODUCTION build. Bun
-          # picks a package's build from this variable as the build process
-          # starts — unset gives Solid's development runtime — so it is set
-          # here, in the build's environment, and the script refuses to run
-          # without it.
-          NODE_ENV = "production";
-          meta.description = "odu's browser bundle";
+          NODE_ENV = mode;
+          meta.description = description;
         } ''
         cp -r ${base} ./tree
         chmod -R u+w ./tree
@@ -154,6 +159,16 @@ let
         ${pkgs.lib.optionalString (selfRev != null) ''export ODU_COMMIT_HASH="${selfRev}"''}
         bun scripts/build-web-ui.ts $out
       '';
+  web-ui = mkWebUi {
+    name = "odu-web-ui";
+    mode = "production";
+    description = "odu's browser bundle";
+  };
+  web-ui-solid-dev = mkWebUi {
+    name = "odu-web-ui-solid-dev";
+    mode = "development";
+    description = "odu's browser bundle on Solid's development runtime, for the e2e-web-solid-dev lane";
+  };
 
   # WHAT `bun install` MAKES, and nothing of the source tree. Keyed on the
   # manifests and the lockfile, so it is ONE store path for as long as the
@@ -364,7 +379,12 @@ let
       ]}
   '';
 
-  odu = pkgs.runCommand "odu"
+  # THE PACKAGE, AS A FUNCTION OF THE PAGE IT SERVES. `odu` serves the shipped
+  # page; `odu-solid-dev` is the same wrapper over the development page, the
+  # server `e2e-web-solid-dev` drives and nothing ships. Its build id is its
+  # own `$out`, like every package's (below), so the two never share an
+  # identity and neither can adopt a daemon the other started.
+  mkOdu = { name, webUi }: pkgs.runCommand name
     {
       nativeBuildInputs = [ pkgs.makeWrapper ];
       meta.mainProgram = "odu";
@@ -430,7 +450,7 @@ let
       --add-flags "${base}/src/main.ts" \
       --set-default ODU_GH_BIN "${pkgs.gh}/bin/gh" \
       --set ODU_SELF "$out/bin/odu" \
-      --set ODU_WEB_DIST "${web-ui}" \
+      --set ODU_WEB_DIST "${webUi}" \
       --set ODU_BUILD_ID "$out" \
       --set ODU_OSFACTS_BIN "${pkgs.osfacts}/bin/osfacts" \
       ${pkgs.lib.optionalString (selfRev != null) ''--set ODU_COMMIT_HASH "${selfRev}"''} \
@@ -453,9 +473,11 @@ let
         pkgs.bzip2
       ]}
   '';
+  odu = mkOdu { name = "odu"; webUi = web-ui; };
+  odu-solid-dev = mkOdu { name = "odu-solid-dev"; webUi = web-ui-solid-dev; };
 in
 {
-  inherit odu odu-runner base odu-deps web-ui;
+  inherit odu odu-runner base odu-deps web-ui web-ui-solid-dev odu-solid-dev;
   # The tree a remote host resolves the lane runner from, with the
   # `binary-cache.json` sidecar and `commit-hash` beside it. The `odu` wrapper
   # bakes this same derivation; `nix-cache.yml`'s `publish-closure` step

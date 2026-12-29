@@ -50,8 +50,26 @@ NODE_ENV=production bun scripts/build-web-ui.ts [<distDir>]
 
 `NODE_ENV` is the build's mode and the script refuses to guess it: Bun picks
 Solid's development or production runtime from it as the process starts, so
-it must come from the caller. `.#web-ui` sets `production`, and the build
-fails if the page it emitted carries Solid's development runtime anyway.
+it must come from the caller.
+
+**Two builds, one source.**
+
+| Build | `NODE_ENV` | What it is for |
+| --- | --- | --- |
+| `.#web-ui`, baked into `.#odu` | `production` | The page a person is served. |
+| `.#web-ui-solid-dev`, baked into `.#odu-solid-dev` | `development` | The page the `e2e-web-solid-dev` lane drives: Solid's development runtime, which reports every rule a page breaks ([web-acceptance](../web-acceptance/README.md#the-solid-check)). |
+
+The development build compiles the views with the compiler's `dev` output (so
+a finding names its component and source line), exposes Solid's `OBSERVE`
+diagnostics channel on `window.__SOLID_OBSERVE__`
+(`src/solidDiagnosticsExpose.ts`, a branch the production bundler drops), turns
+on the attribution checks named in `src/solidDiagnostics.ts`, and writes
+`solid-dev.json` beside the page: the footer and warning strings of the Solid
+runtime it was built from, which the lane keys on. Each build checks the page
+it emitted and fails on the other mode's runtime — a production page with the
+development runtime, the channel or the manifest in it; a development page
+without them. `.#odu-solid-dev` is a `legacyPackages` output: no person installs
+it, and nothing pushes it.
 
 `buildSurfaceClient` (`@kolu/surface-app/bun`) owns the whole freshness contract
 the server half is built to serve: content-hashed assets under `/assets/`

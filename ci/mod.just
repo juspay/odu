@@ -9,7 +9,7 @@ nix_shell_e2e := if env('PLAYWRIGHT_BROWSERS_PATH', '') != '' { '' } else { 'nix
 
 [parallel]
 [metadata("ci")]
-default: typecheck unit fmt nix agent-flake-nix e2e-cli e2e-web bun-nix-fresh nixos-module website
+default: typecheck unit fmt nix agent-flake-nix e2e-cli e2e-web e2e-web-solid-dev bun-nix-fresh nixos-module website
 
 install:
     {{ nix_shell }} bun install --frozen-lockfile
@@ -30,10 +30,27 @@ unit: install
 e2e-cli: install nix
     {{ nix_shell }} bun run test:e2e-cli
 
+# The browser suite on the SHIPPED page: the odu a person installs.
 e2e-web: install nix
+    just ci::_e2e-web-suite .#odu
+
+# THE SAME SUITE ON SOLID'S DEVELOPMENT BUILD: `odu-solid-dev` serves the board
+# on Solid's development runtime, and a scenario whose pages raise any Solid
+# finding fails (packages/web-acceptance/README.md). `ODU_E2E_SOLID_DEV=1` is
+# the lane's assertion that it got that build — a shipped one fails the suite
+# before its first scenario — and it refuses a retry budget, because a retry
+# can only hide a finding. The package is `legacyPackages`, so it is built here
+# with `--no-link` and pushed nowhere.
+e2e-web-solid-dev: install nix
+    ODU_E2E_SOLID_DEV=1 just ci::_e2e-web-suite .#odu-solid-dev
+
+# The body both browser lanes share: build the odu they drive (and warm the
+# runner every fixture run realises), then run the suite against it.
+[private]
+_e2e-web-suite package:
     #!/usr/bin/env bash
     set -euo pipefail
-    odu="$(nix build .#odu --no-link --print-out-paths --accept-flake-config)/bin/odu"
+    odu="$(nix build {{ package }} --no-link --print-out-paths --accept-flake-config)/bin/odu"
     nix build .#odu-runner --no-link --accept-flake-config
     cd packages/web-acceptance
     ODU_BIN="$odu" {{ nix_shell_e2e }} bun run test

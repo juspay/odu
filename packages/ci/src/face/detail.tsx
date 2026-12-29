@@ -294,13 +294,15 @@ function LaneHead(props: {
           five tooltips down a lane header would be five boxes chasing a
           pointer across a row of digits. */}
       <span class="lane-counts">
-        <For each={counts()}>
+        {/* Keyed by status: the counts are built again on every update, and
+            the span for a status still present stays and takes its count. */}
+        <For each={counts()} keyed={(entry) => entry.status}>
           {(entry) => (
-            <span title={`${entry.count} ${NODE_WORD[entry.status]}`}>
-              <span class={`glyph hue-${NODE_STATUS[entry.status].hue}`}>
-                {NODE_STATUS[entry.status].glyph}
+            <span title={`${entry().count} ${NODE_WORD[entry().status]}`}>
+              <span class={`glyph hue-${NODE_STATUS[entry().status].hue}`}>
+                {NODE_STATUS[entry().status].glyph}
               </span>
-              {entry.count}
+              {entry().count}
             </span>
           )}
         </For>

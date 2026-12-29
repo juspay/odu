@@ -17,6 +17,10 @@
  *     throw is a white tab.
  */
 
+// FIRST, before any module of the app evaluates: on the development build it
+// hands Solid's diagnostics channel to the page and enables the attribution
+// engine (see the module).
+import "./solidDiagnosticsExpose";
 import { reloadForUpdate } from "@kolu/surface-app/lifecycle";
 import { connectSurfaces } from "@kolu/surface-app/solid";
 import { AUTH_KEY, oduAuthSurface } from "@odu/auth/surface";

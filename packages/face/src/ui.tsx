@@ -661,16 +661,19 @@ export function LaneStrip(props: {
         <span class="lane-strip-label">{props.label}</span>
       </Show>
       <span class="lane-cells">
-        <For each={props.cells}>
+        {/* Keyed by position: a cell is one node, the nodes keep their order,
+            and the cells are built again whole on every update — so the cell
+            at a place stays and takes the new status. */}
+        <For each={props.cells} keyed={false}>
           {(cell) => (
             <span
               role="img"
-              aria-label={cell.label}
-              title={cell.label}
+              aria-label={cell().label}
+              title={cell().label}
               class={[
                 "cell",
-                cell.hue === null ? "hue-grey" : `hue-${cell.hue}`,
-                cell.skipped === true ? "cell-skipped" : "",
+                cell().hue === null ? "hue-grey" : `hue-${cell().hue}`,
+                cell().skipped === true ? "cell-skipped" : "",
               ]
                 .filter((one) => one !== "")
                 .join(" ")}

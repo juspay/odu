@@ -78,6 +78,18 @@ type Route =
   | { at: "profile" }
   | { at: "people" };
 
+/** The runs' board as the CI face is handed it while another row's screen is
+ *  up: one object, so moving between those screens hands it the same route
+ *  rather than an equal new one that re-runs everything reading it. */
+const BOARD_ROUTE: CiRoute = { at: "board" };
+
+/** Two `{ text, hue }` answers that say the same thing are one answer. The
+ *  memos that build them make a new object on every upstream change; without
+ *  this as their `equals`, every reader re-ran each time. */
+function sameWords<W extends { text: string; hue: string }>(a: W | null, b: W | null): boolean {
+  return a === b || (a !== null && b !== null && a.text === b.text && a.hue === b.hue);
+}
+
 function routeOf(hash: string): Route {
   const run = parseRunHash(hash);
   if (run !== null) return { at: "run", ...run };
@@ -346,7 +358,7 @@ export function App(props: {
   const ciRoute = createMemo<CiRoute>(() => {
     const here = route();
     return here.at === "cache" || here.at === "tunnel" || here.at === "profile" || here.at === "people"
-      ? { at: "board" }
+      ? BOARD_ROUTE
       : here;
   });
   /** The runs are showing when nothing else is. One reading, because the rail
@@ -357,19 +369,22 @@ export function App(props: {
 
   /** What the connection indicator says, and in which hue — one call, because
    *  the sentence and the colour are two halves of one answer. */
-  const wire = createMemo(() => wireText(props.readout));
+  const wire = createMemo(() => wireText(props.readout), { equals: sameWords });
 
   /** WHAT THE RAIL SAYS BESIDE "RUNS": the ambient monitor's own tally, the
    *  subscription this shell already holds. Failing outranks running for the
    *  same reason it does in the tab — one is worth coming back for. */
-  const runsCount = createMemo<{ text: string; hue: string } | null>(() => {
-    const held = ambient();
-    if (held === null) return null;
-    const { failing, active } = held.tally();
-    if (failing > 0) return { text: `${failing} failing`, hue: "red" };
-    if (active > 0) return { text: `${active} running`, hue: "amber" };
-    return null;
-  });
+  const runsCount = createMemo<{ text: string; hue: string } | null>(
+    () => {
+      const held = ambient();
+      if (held === null) return null;
+      const { failing, active } = held.tally();
+      if (failing > 0) return { text: `${failing} failing`, hue: "red" };
+      if (active > 0) return { text: `${active} running`, hue: "amber" };
+      return null;
+    },
+    { equals: sameWords },
+  );
 
   /** THE RAIL'S ROWS, spelled out rather than mapped.
    *

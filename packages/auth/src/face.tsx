@@ -375,17 +375,20 @@ export function ProfileFace(props: ProfileFaceProps): JSX.Element {
             fallback={<p class="empty">{reading() ? "reading…" : "No sessions."}</p>}
           >
             <ul class="facts">
-              <For each={sessions()}>
+              {/* Keyed by the session's id: a re-read sends every row again as
+                  a new object, and the row for a session that is still there
+                  must stay the same row. */}
+              <For each={sessions()} keyed={(session) => session.id}>
                 {(session) => (
                   <li>
                     <span>
-                      <strong>{session.agent ?? "unknown browser"}</strong>
-                      <span class="fact-line bucket-facts">{sessionLife(session, props.now)}</span>
+                      <strong>{session().agent ?? "unknown browser"}</strong>
+                      <span class="fact-line bucket-facts">{sessionLife(session(), props.now)}</span>
                     </span>
                     <button
                       type="button"
                       class="text-action"
-                      onClick={() => endSession(session.id)}
+                      onClick={() => endSession(session().id)}
                     >
                       revoke
                     </button>
@@ -460,28 +463,29 @@ export function ProfileFace(props: ProfileFaceProps): JSX.Element {
               fallback={<p class="empty">{reading() ? "reading…" : "No tokens yet."}</p>}
             >
               <ul class="tokens">
-                <For each={tokens()}>
+                {/* Keyed by the token's id, as the sessions are by theirs. */}
+                <For each={tokens()} keyed={(token) => token.id}>
                   {(token) => (
                     <li>
                       <span>
-                        <strong>{token.name}</strong>
-                        <span class="fact-line bucket-facts">{tokenLife(token, props.now)}</span>
+                        <strong>{token().name}</strong>
+                        <span class="fact-line bucket-facts">{tokenLife(token(), props.now)}</span>
                       </span>
                       <span class="control-row">
-                        <Show when={token.id === mintedId()}>
+                        <Show when={token().id === mintedId()}>
                           <Pill hue="amber">just created</Pill>
                         </Show>
                         {/* THE ID IS IN THE CONTROL'S NAME. Two tokens may both
                             be called `laptop`, and "revoke" alone would be two
                             controls with one name — to a screen reader and to
                             the acceptance suite alike. */}
-                        <Show when={!token.revoked}>
+                        <Show when={!token().revoked}>
                           <button
                             type="button"
                             class="text-action"
-                            onClick={() => revoke(token.id)}
+                            onClick={() => revoke(token().id)}
                           >
-                            revoke {token.id}
+                            revoke {token().id}
                           </button>
                         </Show>
                       </span>
@@ -664,36 +668,45 @@ export function PeopleFace(props: PeopleFaceProps): JSX.Element {
             }
           >
             <ul class="people facts">
-              <For each={listed()}>
+              {/* Keyed by login: a re-read sends every person again as a new
+                  object, and a row whose person is still there stays put —
+                  its select included — while its facts update in place. */}
+              <For each={listed()} keyed={(person) => person.login}>
                 {(person) => (
                   <li>
                     <span class="control-row">
                       <span class="avatar" aria-hidden="true">
-                        {person.login.slice(0, 1).toUpperCase()}
+                        {person().login.slice(0, 1).toUpperCase()}
                       </span>
                       <span>
-                        <code class="path">{person.login}</code>
-                        <span class="fact-line bucket-facts">{personLife(person, props.now)}</span>
+                        <code class="path">{person().login}</code>
+                        <span class="fact-line bucket-facts">{personLife(person(), props.now)}</span>
                       </span>
                       {/* A ROLE IS A PROPERTY, not a verdict: a square grey tag
                           and not a hued pill, because every colour this page
                           owns already means something about a run. */}
-                      <Tag>{person.role}</Tag>
+                      <Tag>{person().role}</Tag>
                     </span>
                     {/* CHANGING A ROLE IS A GRANT. The select shows the role
                         held; choosing another one grants it at once, and the
                         list is re-read so the row says what the daemon now
-                        holds. */}
+                        holds. The row is not rebuilt by that re-read, so the
+                        select is put back on the held role as the grant is
+                        asked: a refused grant leaves the role it names
+                        unheld, and the select must not say otherwise. A
+                        granted one moves it when the re-read lands. */}
                     <select
                       class="input"
-                      aria-label={`role of ${person.login}`}
+                      aria-label={`role of ${person().login}`}
                       disabled={control.busy()}
                       onChange={(event) => {
                         const value = event.currentTarget.value;
-                        if (isRole(value) && value !== person.role) grant(person.login, value);
+                        const held = person();
+                        event.currentTarget.value = held.role;
+                        if (isRole(value) && value !== held.role) grant(held.login, value);
                       }}
                     >
-                      <RoleOptions held={person.role} />
+                      <RoleOptions held={person().role} />
                     </select>
                   </li>
                 )}
