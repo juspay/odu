@@ -10,9 +10,9 @@
  * passes a typecheck and it bundles.
  *
  * The claim is the same one `@odu/web-ui`'s `compile.test.ts` makes for its own
- * views, over the same pinned presets: DOM-mode Solid, cloned templates, no
- * `jsx-runtime`. The presets are reached through the ROOT's toolchain — they are
- * build-time dependencies, never runtime ones.
+ * views, over the same pinned compiler: DOM-mode Solid, cloned templates, no
+ * `jsx-runtime`. The compiler is reached through the ROOT's toolchain — it is a
+ * build-time dependency, never a runtime one.
  */
 
 import { readFileSync } from "node:fs";
@@ -28,7 +28,7 @@ const babel = require_("@babel/core") as {
     options: Record<string, unknown>,
   ) => { code?: string | null } | null;
 };
-const solidPreset: unknown = require_("babel-preset-solid");
+const solidPlugin: unknown = require_("@solidjs/babel-plugin");
 const typescriptPreset: unknown = require_("@babel/preset-typescript");
 
 describe("the Solid compiler that builds the Cache view", () => {
@@ -38,16 +38,14 @@ describe("the Solid compiler that builds the Cache view", () => {
       filename: "face.tsx",
       babelrc: false,
       configFile: false,
-      presets: [
-        [typescriptPreset, { isTSX: true, allExtensions: true }],
-        [solidPreset, {}],
-      ],
+      plugins: [[solidPlugin, {}]],
+      presets: [[typescriptPreset, { isTSX: true, allExtensions: true }]],
     });
     const code = out?.code;
     expect(code).toBeTruthy();
-    // `template` is dom-expressions' clone-a-parsed-fragment helper: its
-    // presence is the signature of the DOM-mode Solid transform.
-    expect(code).toContain('from "solid-js/web"');
+    // `template` is the clone-a-parsed-fragment helper: its presence is the
+    // signature of the DOM-mode Solid transform.
+    expect(code).toContain('from "@solidjs/web"');
     expect(code).toContain("_$template(");
     // The tell of a generic React-shaped transform, which would bundle and
     // render and re-run the whole component on every update.

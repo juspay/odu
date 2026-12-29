@@ -115,8 +115,8 @@ let
   #
   # SOLID'S COMPILER RUNS HERE, and that is the point of building the bundle in
   # Nix rather than committing one: `packages/web-ui` is written in Solid JSX,
-  # `scripts/build-web-ui.ts` runs `babel-preset-solid` over it as a `Bun.build`
-  # plugin, and the presets are pinned exactly in the root manifest and fetched
+  # `scripts/build-web-ui.ts` runs `@solidjs/babel-plugin` over it as a `Bun.build`
+  # plugin, and the compiler is pinned exactly in the root manifest and fetched
   # through `bun.nix` like every other dependency. So the page a user gets is
   # compiled by the same toolchain as the page a developer builds, with no step
   # that depends on what happens to be installed — Nix stays the only supported
@@ -137,6 +137,12 @@ let
           # (`nix/env.nix`), so a developer's bundle and the packaged one name
           # the same files.
           ODU_GEIST_FONTS = pkgs.odu-geist-fonts;
+          # The page a person is served carries Solid's PRODUCTION build. Bun
+          # picks a package's build from this variable as the build process
+          # starts — unset gives Solid's development runtime — so it is set
+          # here, in the build's environment, and the script refuses to run
+          # without it.
+          NODE_ENV = "production";
           meta.description = "odu's browser bundle";
         } ''
         cp -r ${base} ./tree

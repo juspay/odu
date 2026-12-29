@@ -5,42 +5,35 @@
  * a localhost spawn (unused on real ssh), and `makeSession` takes a structured
  * `Logger` rather than a bare line callback. One place so lane + lease can't
  * drift.
- */
-
-import type { Logger } from "@kolu/log";
-import type { AgentClient, Session, SshProv } from "@kolu/surface-remote";
-import { type LaneClient, laneClientOver } from "../common/laneSurface";
-
-/**
- * odu's links to a machine carry NO one-question watchdog — every session the
- * coordinator opens to odu-runner (a lease, a probe, a lane) passes this as
- * `makeSession`'s `liveness`. A link ends only through a party that KNOWS the
- * far end is gone, or through an answer.
  *
- * Why not the watchdog kolu arms by default (`@kolu/surface/heartbeat`: one
- * `system.live` round trip every 15s, 10s to answer, and one miss is the
- * verdict): on an ssh link a miss force-cycles the link, which tears down the
- * ssh child — and the far end of that child is the odu-runner whose own child
- * holds the venue `flock`, or the runner carrying a lane's live state. The
- * cure IS the loss it was meant to detect: odu released its own lease, or
- * killed its own lane, because a busy machine took eleven seconds to answer
- * one question. The redial kolu then narrates starts a fresh runner that holds
- * nothing and knows nothing.
+ * HOW A LINK TO A MACHINE ENDS. Every session the coordinator opens to
+ * odu-runner (a lease, a probe, a lane) is judged by no question: kolu's
+ * session ends a CONNECTED link when, and only when, the connection's `closed`
+ * resolves, or when a caller asks (`session.ts`'s header). That is the rule odu
+ * needs, because the far end of the ssh child is the odu-runner whose own child
+ * holds the venue `flock`, or the runner carrying a lane's live state: a link
+ * cycled because a busy machine answered one round trip late would release
+ * odu's own lease, or kill its own lane, and the redial would start a fresh
+ * runner that holds nothing and knows nothing.
  *
- * Who ends a link instead, and how long each takes:
+ * Who ends a link, and how long each takes:
  *
- *   - The far process exits or the machine reboots: the pipe closes at once
- *     and the session reports `disconnected`.
+ *   - The far process exits or the machine reboots: the pipe closes at once,
+ *     `closed` resolves with `ClosedInfo`'s `exit`, and the session reports
+ *     `disconnected`.
  *   - The machine or the network is gone silently: ssh's own keepalive
  *     (`DEFAULT_SSH_KEEPALIVE`, every 10s, giving up after three unanswered)
- *     ends ssh, and the session reports `disconnected` — within about 40s.
+ *     ends ssh, `closed` resolves with `transport-failed`, and the session
+ *     reports `disconnected` — within about 40s.
  *   - The far end says nothing at all, not one frame, for 60s: kolu's link
- *     keep-alive (`@kolu/surface/keepAlive`) ends the link by 65s. Every
- *     parked call and every open stream on it then FAILS
- *     (`SurfaceStdioTransportClosed`, `death: "keepAliveUnanswered"`) — and
- *     the session keeps saying `connected`. Those failing calls are the only
- *     report, which is why a lease pulse that fails and a lane state stream
- *     that fails each count as the machine lost.
+ *     keep-alive (`@kolu/surface/keepAlive`, `RPC_PING_TIMEOUT_MS`) ends the
+ *     link by 65s. Every parked call and every open stream on it fails
+ *     (`SurfaceStdioTransportClosed`, `death: "keepAliveUnanswered"`), the ssh
+ *     connector resolves `closed` with `link-ended` and kills the child, and
+ *     the session reports `disconnected`. The failing calls can land before
+ *     the state does, which is why a lease pulse that fails and a lane state
+ *     stream that fails each count as the machine lost, as `disconnected`
+ *     does: whichever report arrives first decides.
  *   - On the machine, the lock holder lets go by itself after 45s without any
  *     inbound bytes (`deadManMs`, `runner/leaseHold.ts`) and exits, which the
  *     coordinator sees as a closed pipe. ssh gives up first (40s ≤ 45s), so
@@ -50,7 +43,10 @@ import { type LaneClient, laneClientOver } from "../common/laneSurface";
  * An answer that is merely slow decides nothing: a question in flight stays in
  * flight until one of the parties above ends the link under it.
  */
-export const LINK_LIVENESS = false as const;
+
+import type { Logger } from "@kolu/log";
+import type { AgentClient, Session, SshProv } from "@kolu/surface-remote";
+import { type LaneClient, laneClientOver } from "../common/laneSurface";
 
 /** Wait for the session to hold a client, then build odu's TYPED lane face over
  *  the same wire.

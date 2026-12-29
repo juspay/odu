@@ -43,11 +43,19 @@ const MANIFEST = JSON.parse(
 
 const DECLARED = Object.keys(MANIFEST.dependencies ?? {});
 
-/** Pinned as a literal set: `effect` and `solid-js` — the second is `./face`'s
- *  cost, and the reason the face is a separate DOOR rather than a module the
- *  server could reach. `@kolu/surface` is HYDRATED from a Nix pin and so is
- *  absent here by design. */
-const EXPECTED_DEPENDENCIES = ["@odu/cordis", "@odu/credentials", "@odu/face", "@odu/objects", "effect", "solid-js"];
+/** Pinned as a literal set: `effect`, `solid-js` and `@solidjs/web` — the last
+ *  two are `./face`'s cost, and the reason the face is a separate DOOR rather
+ *  than a module the server could reach. `@kolu/surface` is HYDRATED from a
+ *  Nix pin and so is absent here by design. */
+const EXPECTED_DEPENDENCIES = [
+  "@odu/cordis",
+  "@odu/credentials",
+  "@odu/face",
+  "@odu/objects",
+  "@solidjs/web",
+  "effect",
+  "solid-js",
+];
 
 /** The `@kolu/*` sources hydrated from a Nix pin rather than installed. Four
  *  doors of this package open the framework: the surface (`/define`,
@@ -79,12 +87,12 @@ const FORBIDDEN = new Set([
 const TEST_ONLY = new Set([
   "bun:test",
   "typescript",
-  // `face.test.ts` compiles the view with the app's own compiler; the presets
-  // are the ROOT's build toolchain (see the root manifest), never a runtime
-  // dependency — nothing a consumer installs includes them.
+  // `face.test.ts` compiles the view with the app's own compiler; it is the
+  // ROOT's build toolchain (see the root manifest), never a runtime
+  // dependency — nothing a consumer installs includes it.
   "@babel/core",
   "@babel/preset-typescript",
-  "babel-preset-solid",
+  "@solidjs/babel-plugin",
   // `teardown.test.ts` hands the row a `Log` and so names the daemon's `Logger`
   // type. A type-only import of a hydrated pin, used by one test and by nothing
   // the package ships.

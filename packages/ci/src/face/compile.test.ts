@@ -1,7 +1,7 @@
 /**
  * THE COMPILER IS PART OF THIS APP, so it is checked like part of this app.
  *
- * Solid's JSX is a compile target, not a call convention. `babel-preset-solid`
+ * Solid's JSX is a compile target, not a call convention. `@solidjs/babel-plugin`
  * turns `<p class="n">{props.count}</p>` into a cloned `<template>` plus ONE
  * effect for the one dynamic binding; the component function itself runs exactly
  * once. Hand the same file to a generic JSX transform — Bun's built-in one, for
@@ -17,23 +17,24 @@
  *
  * Three claims, over the REAL sources rather than a fixture:
  *
- *   1. every view compiles to `solid-js/web` templates — the preset is actually
- *      reaching the files that ship;
+ *   1. every view compiles to `@solidjs/web` templates — the compiler is
+ *      actually reaching the files that ship;
  *   2. a signal read lands in a thunk rather than in the component body — which
  *      IS the statement "a component does not re-run when a value changes";
- *   3. a `<Show>`'s children compile to a getter — the compiler's answer to the
- *      dead-node bug `@odu/face`'s `ui.tsx` header records.
+ *   3. a `<Show>`'s branch is built inside a thunk — the compiler's answer to
+ *      the dead-node bug `@odu/face`'s `ui.tsx` header records.
  *
  * The RUN VIEWS live in `@odu/ci` now (they are the `ci` row's face), so this
  * list follows them; `@odu/web-ui`'s twin checks the shell's own views. Both
- * compile with the same pinned presets, and the two lists together are every
+ * compile with the same pinned compiler, and the two lists together are every
  * `.tsx` the bundle carries.
  *
- * The presets are reached through `createRequire` because neither ships type
- * declarations, and a `.d.ts` shim in this package would be a shipped-looking
- * file that is really a build-tool detail. They are the ROOT's build-time
- * toolchain (see the root manifest), not this package's closure — nothing here
- * imports them outside this test, and nothing a consumer installs includes them.
+ * The compiler is reached through `createRequire` because neither it nor the
+ * TypeScript preset ships type declarations, and a `.d.ts` shim in this
+ * package would be a shipped-looking file that is really a build-tool detail.
+ * They are the ROOT's build-time toolchain (see the root manifest), not this
+ * package's closure — nothing here imports them outside this test, and nothing
+ * a consumer installs includes them.
  */
 
 import { readFileSync } from "node:fs";
@@ -48,23 +49,22 @@ const babel = require_("@babel/core") as {
     options: Record<string, unknown>,
   ) => { code?: string | null } | null;
 };
-const solidPreset: unknown = require_("babel-preset-solid");
+const solidPlugin: unknown = require_("@solidjs/babel-plugin");
 const typescriptPreset: unknown = require_("@babel/preset-typescript");
 
 const SRC = import.meta.dirname;
 
-/** THE SAME presets, in the same order, as `scripts/build-web-ui.ts`. Two
- *  spellings of one toolchain is a drift that goes quiet — so if this list and
- *  that one ever disagree, this suite is checking a compiler nothing ships. */
+/** THE SAME plugin and preset, in the same places, as
+ *  `scripts/build-web-ui.ts`. Two spellings of one toolchain is a drift that
+ *  goes quiet — so if this and that ever disagree, this suite is checking a
+ *  compiler nothing ships. */
 function compile(source: string, filename: string): string {
   const out = babel.transformSync(source, {
     filename,
     babelrc: false,
     configFile: false,
-    presets: [
-      [typescriptPreset, { isTSX: true, allExtensions: true }],
-      [solidPreset, {}],
-    ],
+    plugins: [[solidPlugin, {}]],
+    presets: [[typescriptPreset, { isTSX: true, allExtensions: true }]],
   });
   const code = out?.code;
   if (code == null) throw new Error(`the Solid compiler produced nothing for ${filename}`);
@@ -86,7 +86,7 @@ const VIEWS = [
 /** The views that carry markup of their own. `ci.tsx` composes other components
  *  and renders no element itself, so its compiled output has no template to
  *  clone — the signature of the Solid transform there is `createComponent`
- *  imported from `solid-js/web`, which the shared assertions below check. */
+ *  imported from `@solidjs/web`, which the shared assertions below check. */
 const MARKUP = new Set(["board.tsx", "commit.tsx", "create.tsx", "detail.tsx", "ops.tsx"]);
 
 describe("the Solid compiler that builds this app", () => {
@@ -95,8 +95,8 @@ describe("the Solid compiler that builds this app", () => {
     // `template` is dom-expressions' clone-a-parsed-fragment helper. Its
     // presence is the signature of the DOM-mode Solid transform; its absence
     // means some other transform ran.
-    expect(code, `${view} compiled without a solid-js/web import`).toContain(
-      'from "solid-js/web"',
+    expect(code, `${view} compiled without an @solidjs/web import`).toContain(
+      'from "@solidjs/web"',
     );
     if (MARKUP.has(view)) expect(code).toContain("_$template(");
     // The tell of a generic React-shaped transform. It would bundle and render;
@@ -122,10 +122,13 @@ describe("the Solid compiler that builds this app", () => {
   });
 
   it("makes a Show branch re-buildable", () => {
-    // Children as a GETTER is what makes leaving a branch and coming back mint a
-    // fresh one. Under hyperscript they were a value, built once when the props
-    // object was spelled — so a branch that had gone false re-inserted its own
-    // disposed nodes, and the app showed run A's page under run B's address.
+    // A branch built INSIDE a thunk is what makes leaving it and coming back
+    // mint a fresh one: Solid 2's compiler lowers a `<Show>` with element
+    // children to a memo whose condition picks a template clone, so each time
+    // the condition turns true the clone runs again. Under hyperscript the
+    // children were a value, built once when the props object was spelled — so
+    // a branch that had gone false re-inserted its own disposed nodes, and the
+    // app showed run A's page under run B's address.
     // `@odu/face`'s `ui.tsx` header tells that story — the primitives moved
     // there, and the story moved with them; this is the line that keeps it
     // told for the views that remain here.
@@ -135,7 +138,7 @@ describe("the Solid compiler that builds this app", () => {
       "probe.tsx",
     );
     expect(code, "a Show's children were compiled as a value").toMatch(
-      /get children\(\)/,
+      /_\$memo\(\(\) =>.*\?\s*_tmpl\$\(\)/,
     );
   });
 });

@@ -22,9 +22,9 @@
       },
       "branch": "master",
       "submodules": false,
-      "revision": "31fd0fd41388a470af6bf6a8aa54fd9fb02a6eba",
-      "url": "https://github.com/juspay/kolu/archive/31fd0fd41388a470af6bf6a8aa54fd9fb02a6eba.tar.gz",
-      "hash": "sha256-x3A5Su/gPriOmrkV3iLc+LHp+L7GjFRb+J7xQsQLX1c="
+      "revision": "fdf520603fb66a9ab385509c60391a2b6c5f7b32",
+      "url": "https://github.com/juspay/kolu/archive/fdf520603fb66a9ab385509c60391a2b6c5f7b32.tar.gz",
+      "hash": "sha256-43b7lANemYbx4HzU3vLE6W87IkLahpbmYmfvmvB1nUg="
     },
     "nixpkgs": {
       "type": "Git",

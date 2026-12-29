@@ -85,7 +85,7 @@ import { bucketDomainGate } from "./bucketDomain";
 import { connectionLayer, UPGRADE_HEADERS } from "./principal";
 import { serveRoutes } from "./routesListener";
 import { servingOptions } from "./serving";
-import { readStarter } from "./starter";
+import { readStarter, unreadableStarter } from "./starter";
 import {
   configured,
   exitCodeOf,
@@ -169,17 +169,26 @@ export function readCacheAddresses(env: Record<string, string | undefined>): Add
 
 /** `odu cache serve`: serve the cache here, until Ctrl-C or the starter ends. */
 export async function cacheServeCommand(opts: { json: boolean }): Promise<number> {
-  // FIRST, before anything awaits (see `./starter`).
-  const starter = readStarter();
+  // A misbuilt package must not take the gate and then serve a board with no
+  // page — the same refusal `odu web` makes, before anything is claimed. And
+  // before the starter: reading it needs `ODU_OSFACTS_BIN`, which this check
+  // names, and both are synchronous, so nothing awaits in between.
+  assertPackaged();
+  // FIRST of the rest, before anything awaits (see `./starter`).
+  const starter = readStarter(readProcessIdentity);
   const log = foregroundNarration((message) => message.startsWith(CACHE_NARRATION));
   if (starter.kind === "gone") {
     log.warn({}, "odu cache serve: the process that started it has ended, so it is not serving");
     return 0;
   }
+  if (starter.kind === "unreadable") {
+    process.stderr.write(`${unreadableStarter("odu cache serve", starter)}\n`);
+    return 1;
+  }
   return serveCache({
     log,
     lifetime:
-      starter.kind === "parent" ? { kind: "boundToPid", pid: starter.pid } : { kind: "forever" },
+      starter.kind === "parent" ? { kind: "boundToPid", run: starter.run } : { kind: "forever" },
     json: opts.json,
   });
 }
@@ -189,9 +198,6 @@ async function serveCache(tenure: {
   lifetime: DaemonLifetime;
   json: boolean;
 }): Promise<number> {
-  // A misbuilt package must not take the gate and then serve a board with no
-  // page — the same refusal `odu web` makes, before anything is claimed.
-  assertPackaged();
   const dist = process.env.ODU_WEB_DIST as string;
   const { log } = tenure;
   const addresses = readCacheAddresses(process.env);
