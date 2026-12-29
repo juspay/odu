@@ -184,7 +184,7 @@ jobs:
       # rather than from anything the declaration spells. WITH `sidecar`,
       # installables are full flake installables, and the revision the entries
       # are keyed under defaults to the published commit.
-      - uses: juspay/kolu/.github/actions/publish-closure@31fd0fd41388a470af6bf6a8aa54fd9fb02a6eba
+      - uses: juspay/kolu/.github/actions/publish-closure@fdf520603fb66a9ab385509c60391a2b6c5f7b32
         with:
           sidecar: ${{ runner.temp }}/declaration/binary-cache.json
           installables: .#odu-runner
