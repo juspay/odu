@@ -333,13 +333,16 @@ export function Create(props: {
           >
             <div class="panel-body">
               <ul class="tokens">
-                <For each={pipeline().tasks}>
+                {/* Keyed by recipe: the preview is read again when the
+                    checkout field moves, and a recipe both answers name keeps
+                    its chip. */}
+                <For each={pipeline().tasks} keyed={(task) => task.id}>
                   {(task) => (
                     <li>
                       <span>
-                        <code>{task.id}</code>
-                        <Show when={task.needs.length > 0}>
-                          <span class="hint">{` needs ${task.needs.join(", ")}`}</span>
+                        <code>{task().id}</code>
+                        <Show when={task().needs.length > 0}>
+                          <span class="hint">{` needs ${task().needs.join(", ")}`}</span>
                         </Show>
                       </span>
                     </li>

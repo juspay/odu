@@ -17,6 +17,8 @@
 import type { SurfaceClient } from "@kolu/surface/solid";
 import type { SurfaceReadout } from "@kolu/surface/solid";
 import { refusalText } from "@odu/face/refusal";
+import { createResettingSignal } from "@odu/face/reset";
+import { sameFields, sameItems } from "@odu/face/same";
 import { formatLogKey, parseLogKey } from "@odu/service-client/logKey";
 import { logHasMore, LOG_TAIL_BYTES } from "@odu/service-client/surface";
 import { type oduServiceSurface } from "@odu/service-client/surface";
@@ -175,7 +177,8 @@ export function ciAmbient(client: CiClient): CiAmbient {
     // says to treat as a set rather than a list. The order itself is
     // `@odu/service-client/board`'s, so every reader of a board sorts alike.
     return newestFirst(out);
-  });
+    // The same rows in the same order are the same list, compared by item.
+  }, { equals: sameItems });
 
   // ── one subscription per checkout ──
   //
@@ -196,16 +199,21 @@ export function ciAmbient(client: CiClient): CiAmbient {
       }),
     ),
   );
-  const checkouts = createMemo<CheckoutFrame[]>(() => {
-    const out: CheckoutFrame[] = [];
-    for (const { sub } of checkoutSubs()) {
-      const frame = sub();
-      // A checkout whose first frame has not landed yet is not an empty
-      // checkout, so it is absent from the list rather than an empty row.
-      if (frame !== undefined) out.push(frame);
-    }
-    return out;
-  });
+  const checkouts = createMemo<CheckoutFrame[]>(
+    () => {
+      const out: CheckoutFrame[] = [];
+      for (const { sub } of checkoutSubs()) {
+        const frame = sub();
+        // A checkout whose first frame has not landed yet is not an empty
+        // checkout, so it is absent from the list rather than an empty row.
+        if (frame !== undefined) out.push(frame);
+      }
+      return out;
+    },
+    // Built again whenever the subscriptions move; the same frames are the
+    // same list.
+    { equals: sameItems },
+  );
   /**
    * The checkouts the service could not be read for.
    *
@@ -216,29 +224,43 @@ export function ciAmbient(client: CiClient): CiAmbient {
    * `repoRoot`, which is why the path is held beside the subscription rather
    * than recovered from the reading that did not arrive.
    */
-  const unreadable = createMemo<{ repoRoot: string; message: string }[]>(() => {
-    const out: { repoRoot: string; message: string }[] = [];
-    for (const { repoRoot, sub } of checkoutSubs()) {
-      const failure = sub.error();
-      if (failure !== undefined) out.push({ repoRoot, message: String(failure) });
-    }
-    return out;
-  });
+  const unreadable = createMemo<{ repoRoot: string; message: string }[]>(
+    () => {
+      const out: { repoRoot: string; message: string }[] = [];
+      for (const { repoRoot, sub } of checkoutSubs()) {
+        const failure = sub.error();
+        if (failure !== undefined) out.push({ repoRoot, message: String(failure) });
+      }
+      return out;
+    },
+    // Built again whenever a checkout is added or a subscription moves; the
+    // same failures are the same list.
+    {
+      equals: (a, b) =>
+        a.length === b.length && a.every((one, index) => sameFields(one, b[index])),
+    },
+  );
   /** The run each checkout STANDS FOR — what the board shows, and so what the
    *  tab counts. */
-  const standingFor = createMemo<RunRow[]>(() => {
-    const out: RunRow[] = [];
-    for (const checkout of checkouts()) {
-      if (checkout.latest !== null) out.push(checkout.latest.run);
-    }
-    return out;
-  });
+  const standingFor = createMemo<RunRow[]>(
+    () => {
+      const out: RunRow[] = [];
+      for (const checkout of checkouts()) {
+        if (checkout.latest !== null) out.push(checkout.latest.run);
+      }
+      return out;
+    },
+    { equals: sameItems },
+  );
 
   return {
     rows,
     checkouts,
     unreadable,
-    tally: createMemo(() => boardTally(standingFor())),
+    // Two numbers, built again on every checkout frame whether they moved or
+    // not: compared by value, so the tab's title and the count beside "Runs"
+    // move when a count does.
+    tally: createMemo(() => boardTally(standingFor()), { equals: sameFields }),
     rowOf: (runId) => runs.byKey(runId)?.(),
   };
 }
@@ -348,10 +370,10 @@ export function CiFace(props: CiFaceProps): JSX.Element {
    * reading, which is the whole point of comparing two attempts' push logs.
    */
   const selectedNodeId = createMemo<string | null>(() => address()?.node ?? null);
-  const [streamChoice, setStreamChoice] = createSignal<LogStream>((): LogStream => {
-    selectedNodeId();
-    return "recipe";
-  });
+  const [streamChoice, setStreamChoice] = createResettingSignal<LogStream>(
+    () => [selectedNodeId()],
+    "recipe",
+  );
   /** WHICH STREAM IS ACTUALLY ASKED FOR — the choice, narrowed by what the
    *  selected node HAS. A node with no push step has no push log, and asking
    *  for one would be a read nobody can answer, drawn under tabs that are not
@@ -375,11 +397,7 @@ export function CiFace(props: CiFaceProps): JSX.Element {
    * is the same staleness wearing a different label. So it is a signal that
    * resets to `null` when either of the two it reads moves.
    */
-  const [page, setPage] = createSignal<LogPage | null>(() => {
-    logKey();
-    stream();
-    return null;
-  });
+  const [page, setPage] = createResettingSignal<LogPage | null>(() => [logKey(), stream()], null);
   const tails = props.client.collections.logTails.use({
     keys: () => {
       const key = logKey();
@@ -583,14 +601,7 @@ export function CiFace(props: CiFaceProps): JSX.Element {
    * pane must not carry one log's text, size or refusal under another's
    * heading.
    */
-  const subject = (): void => {
-    logKey();
-    stream();
-  };
-  const [followed, setFollowed] = createSignal<string | null>(() => {
-    subject();
-    return null;
-  });
+  const [followed, setFollowed] = createResettingSignal<string | null>(() => [logKey(), stream()], null);
   /**
    * WHAT THE FOLLOW LEARNED BESIDES THE TEXT — the last page's size and
    * whether the file is whole.
@@ -607,10 +618,10 @@ export function CiFace(props: CiFaceProps): JSX.Element {
    * Null until a page lands, and null again on every new subject, because
    * "how big is this file" has no answer before the first read of it.
    */
-  const [followedPage, setFollowedPage] = createSignal<FollowedPage | null>(() => {
-    subject();
-    return null;
-  });
+  const [followedPage, setFollowedPage] = createResettingSignal<FollowedPage | null>(
+    () => [logKey(), stream()],
+    null,
+  );
   /** Why this log could not be READ — a refused page, or a follow that gave up.
    *  ONE destination for one event class: the two read paths used to report the
    *  same refusal in two widgets, the follow's beside the pane it is about and
@@ -618,10 +629,7 @@ export function CiFace(props: CiFaceProps): JSX.Element {
    *  which function happened to make the call. Shown rather than swallowed,
    *  because a pane that has quietly stopped updating looks exactly like a log
    *  that has quietly stopped growing. */
-  const [logFault, setLogFault] = createSignal<string | null>(() => {
-    subject();
-    return null;
-  });
+  const [logFault, setLogFault] = createResettingSignal<string | null>(() => [logKey(), stream()], null);
   // BOTH HALVES of what is being read are tracked here. The key names the
   // attempt; the stream names which of its two logs — and an effect that read
   // only the key went on appending the recipe's bytes into a pane that had

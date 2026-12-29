@@ -202,7 +202,8 @@ function Row(props: {
         />
       </span>
       {/* THE PIPELINE — what this run is actually doing, as cells. `For` over
-          the lanes because a lane is identified by its platform name, so a
+          the lanes KEYED BY PLATFORM because a lane is identified by its
+          platform name — the lane objects are built again on every frame — so a
           frame that re-sends everything leaves the strips alone.
 
           EVERY ROW DRAWS SOMETHING HERE. A superseded run's nodes are not on
@@ -224,11 +225,11 @@ function Row(props: {
             </span>
           }
         >
-          <For each={lanes()}>
+          <For each={lanes()} keyed={(lane) => lane.platform}>
             {(lane) => (
               <LaneStrip
-                label={lanes().length > 1 ? platformShort(lane.platform) : undefined}
-                cells={laneCells(lane.nodes)}
+                label={lanes().length > 1 ? platformShort(lane().platform) : undefined}
+                cells={laneCells(lane().nodes)}
               />
             )}
           </For>
@@ -433,11 +434,13 @@ export function Board(props: {
         {/* ABOVE the rows and outside every filter: this is not a run state
             that a bucket could be about, it is the board failing to read a
             checkout, and the person it concerns is whoever is looking now. */}
-        <For each={props.unreadable}>
+        {/* Keyed by the checkout: the list is built again whenever a
+            subscription moves, and a checkout still unreadable keeps its line. */}
+        <For each={props.unreadable} keyed={(checkout) => checkout.repoRoot}>
           {(checkout) => (
             <p class="fault" role="alert">
-              {projectOf(checkout.repoRoot)} could not be read —{" "}
-              {checkout.message}
+              {projectOf(checkout().repoRoot)} could not be read —{" "}
+              {checkout().message}
             </p>
           )}
         </For>

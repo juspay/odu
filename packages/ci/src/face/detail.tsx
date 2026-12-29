@@ -52,6 +52,8 @@ import {
   Receipt,
 } from "@odu/face/ui";
 import { bytes } from "@odu/cordis/format";
+import { createResettingSignal } from "@odu/face/reset";
+import { sameFields, sameItems } from "@odu/face/same";
 import { CommitRef } from "./commit";
 import {
   duration,
@@ -363,13 +365,18 @@ function NodeRow(props: {
    * a bar with no label or a label with no bar. There is one question, so it
    * is asked once and both drawings hang off the answer.
    */
-  const step = createMemo(() => {
-    const push = props.node.push;
-    if (push === undefined) return null;
-    const { text, as } = pushStep(push, props.bucket);
-    const status = NODE_STATUS[as];
-    return { text, hue: status.hue, glyph: status.glyph, span: props.push };
-  });
+  // Compared by value: the node is sent again on every frame, and the same
+  // step is the same answer.
+  const step = createMemo(
+    () => {
+      const push = props.node.push;
+      if (push === undefined) return null;
+      const { text, as } = pushStep(push, props.bucket);
+      const status = NODE_STATUS[as];
+      return { text, hue: status.hue, glyph: status.glyph, span: props.push };
+    },
+    { equals: sameFields },
+  );
   /** Why this row can be opened, or why it cannot. Said once and drawn twice:
    *  as the native `title` and as the `.tip` beside it. */
   const hint = (): string =>
@@ -660,13 +667,13 @@ export function LogPanel(props: {
    *  STREAM is one of the three things that make it a new subject: switching
    *  to the push log is asking to read a different file, and inheriting the
    *  scroll position of the recipe's would land a reader in the middle of
-   *  it. */
-  const [stuck, setStuck] = createSignal(() => {
-    void props.node?.id;
-    void props.attempt;
-    void props.stream;
-    return true;
-  });
+   *  it. The node is named by its ID: the node object is sent again on every
+   *  frame, and a reader scrolled up must stay where they are while the run
+   *  moves. */
+  const [stuck, setStuck] = createResettingSignal(
+    () => [props.node?.id, props.attempt, props.stream],
+    true,
+  );
   /** Long lines wrapped rather than scrolled. Off by default, and remembered. */
   const [wrap, setWrap] = createSignal(readWrap());
 
@@ -1068,7 +1075,9 @@ export function Detail(props: {
   const live = createMemo(
     () => props.run !== undefined && isActive(props.run),
   );
-  const nodes = createMemo<RunNode[]>(() => [...(props.frame?.nodes ?? [])]);
+  const nodes = createMemo<RunNode[]>(() => [...(props.frame?.nodes ?? [])], {
+    equals: sameItems,
+  });
   /** The nodes, grouped by the kind of machine that runs them, in the order
    *  the frame first mentions each platform — the coordinator's own order,
    *  which is stable between ticks, unlike a sort that would re-order the
@@ -1079,7 +1088,9 @@ export function Detail(props: {
   const laneMap = createMemo(
     () => new Map(lanesOf(nodes()).map((lane) => [lane.platform, lane.nodes])),
   );
-  const lanes = createMemo(() => [...laneMap().keys()]);
+  // The platform names, which move only when a lane is added: compared by
+  // value, so a frame that changes a node leaves the lane list alone.
+  const lanes = createMemo(() => [...laneMap().keys()], { equals: sameItems });
   const laneNodes = (platform: string): readonly RunNode[] =>
     laneMap().get(platform) ?? [];
   /** WHERE THIS RUN'S PUSHES GO, or `null` for a run that pushes nowhere —
@@ -1106,16 +1117,27 @@ export function Detail(props: {
    * failed at nothing — most runs — leaves the header quiet rather than
    * printing a row of zeroes.
    */
-  const pushed = createMemo(() => {
-    const total = pushTotals(
-      nodes().flatMap((node) =>
-        node.push === undefined
-          ? []
-          : [[node.id, node.push] as readonly [string, NodePush]],
-      ),
-    );
-    return total.landed === 0 && total.failedOn.length === 0 ? null : total;
-  });
+  const pushed = createMemo(
+    () => {
+      const total = pushTotals(
+        nodes().flatMap((node) =>
+          node.push === undefined
+            ? []
+            : [[node.id, node.push] as readonly [string, NodePush]],
+        ),
+      );
+      return total.landed === 0 && total.failedOn.length === 0 ? null : total;
+    },
+    // Summed again on every frame: the same totals are the same answer.
+    {
+      equals: (a, b) =>
+        a === b ||
+        (a !== null &&
+          b !== null &&
+          sameFields({ ...a, failedOn: null }, { ...b, failedOn: null }) &&
+          sameItems(a.failedOn, b.failedOn)),
+    },
+  );
   /** The whole-run cancel, held behind a question — see the `Confirm` below. */
   const [confirmingCancel, setConfirmingCancel] = createSignal(false);
   return (

@@ -48,6 +48,7 @@ import {
   type AuthClient,
   type Who,
 } from "@odu/auth/face";
+import { sameFields } from "@odu/face/same";
 import { ThemeToggle } from "@odu/face/theme";
 import { Button } from "@odu/face/ui";
 
@@ -82,13 +83,6 @@ type Route =
  *  up: one object, so moving between those screens hands it the same route
  *  rather than an equal new one that re-runs everything reading it. */
 const BOARD_ROUTE: CiRoute = { at: "board" };
-
-/** Two `{ text, hue }` answers that say the same thing are one answer. The
- *  memos that build them make a new object on every upstream change; without
- *  this as their `equals`, every reader re-ran each time. */
-function sameWords<W extends { text: string; hue: string }>(a: W | null, b: W | null): boolean {
-  return a === b || (a !== null && b !== null && a.text === b.text && a.hue === b.hue);
-}
 
 function routeOf(hash: string): Route {
   const run = parseRunHash(hash);
@@ -369,7 +363,8 @@ export function App(props: {
 
   /** What the connection indicator says, and in which hue — one call, because
    *  the sentence and the colour are two halves of one answer. */
-  const wire = createMemo(() => wireText(props.readout), { equals: sameWords });
+  // A new `{ text, hue }` on every readout; the same words are the same answer.
+  const wire = createMemo(() => wireText(props.readout), { equals: sameFields });
 
   /** WHAT THE RAIL SAYS BESIDE "RUNS": the ambient monitor's own tally, the
    *  subscription this shell already holds. Failing outranks running for the
@@ -383,7 +378,8 @@ export function App(props: {
       if (active > 0) return { text: `${active} running`, hue: "amber" };
       return null;
     },
-    { equals: sameWords },
+    // Built again on every tally; the same words are the same answer.
+    { equals: sameFields },
   );
 
   /** THE RAIL'S ROWS, spelled out rather than mapped.

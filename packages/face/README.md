@@ -10,7 +10,10 @@ rows import it and none owns it.
 | `./theme` | `ThemeToggle`, `THEME_KEY`, `readTheme`, `applyTheme` — which of the two schemes is showing, and remembering it | `@odu/web-ui` (the shell) |
 | `./ui` | the primitives: `Button` `Field` `TextInput` `SearchInput` `Toggle` `Choice` `Pill` `Tag` `Stat` `Panel` `KeyValue` `CopyButton` `LaneStrip` `BackLink` `PageHead` `Confirm` `Receipt`, and `StatusHue` | every row's face, and the shell |
 | `./control` | `createControl(call)` — one control's story: idle, busy, then an answer or a refusal | `@odu/cache/face`, `@odu/auth/face`, `@odu/ci/face` |
-| `./refusal` | `refusalText(err)` — a refusal as the sentence a person reads, with the recovery when it carries one | the same three |
+| `./read` | `createRead(ask)` / `createRead(question, ask)` — one read's story: asked, then an answer or the refusal's sentence, loading, read again on request | `@odu/cache/face`, `@odu/auth/face`, `@odu/cloudflare/face` |
+| `./reset` | `createResettingSignal(sources, initial)` — state that is `initial` again whenever one of its sources changes value | `@odu/cache/face`, `@odu/auth/face`, `@odu/ci/face` |
+| `./same` | `sameItems`, `sameFields` — the two value comparisons a memo that builds a new array or object is given as its `equals` | every row's face, and the shell |
+| `./refusal` | `refusalText(err)` — a refusal as the sentence a person reads, with the recovery when it carries one | `./control`, `./read`, `@odu/cache/face`, `@odu/ci/face` |
 
 **One vocabulary, and only the shared half of it.** A component here is markup
 and semantics only — not one of them names a colour, a size or a layout. The
@@ -49,7 +52,23 @@ that lands after the control's page closed writes nowhere, and nothing is
 module-level. That is what lets it cross a package boundary.
 
 **The edge stays the shell's.** A control is handed `call`, the page's one
-`Effect.runPromise`; this package never runs an `Effect` itself.
+`Effect.runPromise`; this package never runs an `Effect` itself. A read is
+handed the same thing, inside its `ask`.
+
+**A read is Solid 2's own async computation.** Unkeyed, `createRead` is an
+async memo asked when the page opens; keyed by a question, a deferred memo
+that keeps the answer on screen while the next one is read. `null` is the
+declared loading value, so nothing waits on it, and a refusal is caught and
+returned as `fault` rather than thrown at whoever reads it. The question is
+memoized and compared field by field, and both the computation and `loading`
+read it.
+
+**A reset compares its sources by value.** A source read off an object the
+wire sends again every frame would otherwise reset the state every frame.
+
+**A list sent again whole is keyed.** `Table` takes `rowKey` from its caller
+and hands each cell its row as an accessor, so a re-read or a publish updates a
+row in place rather than drawing it anew.
 
 **Why not `@odu/cordis`.** Cordis is the contract the host and every
 server-side row load; a reactive UI helper is not vocabulary they share, and

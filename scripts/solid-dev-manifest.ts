@@ -17,6 +17,10 @@
  *     development builds, cut at the first interpolation. Those print outside
  *     the diagnostics channel and carry no footer.
  *
+ * {@link attributionStrings} holds the build's two TYPED strings — the
+ * attribution engine's code and its enable option — to the same installed
+ * files, so this is the one module that knows how Solid's runtime is laid out.
+ *
  * Every miss stops the build: a footer found other than exactly once, or a
  * package that contributes no prefix, means the runtime moved and the lane
  * would otherwise pass for having nothing to report. kolu's
@@ -155,4 +159,75 @@ export function solidDevManifest(dists: SolidDists): SolidDevStrings {
     for (const prefix of own) warnings.add(prefix);
   }
   return { marker, warnings: [...warnings].sort() };
+}
+
+/**
+ * A code only Solid's ATTRIBUTION ENGINE raises, in its development build.
+ * Nineteen of Solid's codes come from that engine, and it does nothing until
+ * `attribution.enable()` installs it (`solidDiagnosticsExpose.ts`), so a
+ * development page must carry it and a shipped one must not.
+ */
+const ATTRIBUTION_CODE = "EFFECT_WRITES_OWN_SOURCE";
+
+/**
+ * An option name only `solidDiagnosticsExpose.ts`'s `attribution.enable()`
+ * call contributes (`SOLID_ATTRIBUTION_OPTIONS`). A bundler keeps the keys of
+ * an object handed to another package, so its presence proves the CALL is in
+ * the page — which is what proves the shipped page dropped the branch: the
+ * engine's own code alone would still be absent there if the branch survived,
+ * because the shipped page resolves the inert engine.
+ */
+const ENABLE_OPTION = "wastedRecompute";
+
+/** Every `.js` file under `dir`. */
+function scriptsUnder(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true, recursive: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".js"))
+    .map((entry) => join(entry.parentPath, entry.name));
+}
+
+/**
+ * THE TWO STRINGS THAT SAY THE ATTRIBUTION ENGINE AND ITS ENABLE CALL ARE IN A
+ * PAGE — typed, unlike the manifest's, and so held to the installed engine
+ * here before the build checks a page for them. The code must be in the
+ * engine's own development file and in no other development file, or a hit in
+ * a page would say nothing about the engine; the option must still be one the
+ * engine takes, and absent from Solid's production tier, or a hit in a
+ * shipped page would not prove the enable call escaped. Here, beside the rest
+ * of what knows Solid's file layout, so a release that moves a file touches
+ * this module alone.
+ */
+export function attributionStrings(dists: SolidDists): {
+  readonly code: string;
+  readonly option: string;
+} {
+  const engineFile = join(dists.signals, "dev.attribution.js");
+  const engine = readFileSync(engineFile, "utf-8");
+  if (!engine.includes(ATTRIBUTION_CODE)) {
+    fail(`${ATTRIBUTION_CODE} is not in ${engineFile} — Solid renamed the code these checks key on.`);
+  }
+  for (const other of ["dev.js", "dev-shared.js"]) {
+    if (readFileSync(join(dists.signals, other), "utf-8").includes(ATTRIBUTION_CODE)) {
+      fail(
+        `${ATTRIBUTION_CODE} is in ${dists.signals}/${other} as well — it no longer proves ` +
+          "the attribution engine is in a page.",
+      );
+    }
+  }
+  if (!engine.includes(ENABLE_OPTION)) {
+    fail(
+      `${ENABLE_OPTION} is not an option of ${engineFile} — Solid renamed the option the ` +
+        "shipped-page check keys on.",
+    );
+  }
+  const carried = scriptsUnder(join(dists.signals, "prod")).filter((file) =>
+    readFileSync(file, "utf-8").includes(ENABLE_OPTION),
+  );
+  if (carried.length > 0) {
+    fail(
+      `${ENABLE_OPTION} is in Solid's production tier (${carried.join(", ")}) — it no longer ` +
+        "proves the enable call escaped.",
+    );
+  }
+  return { code: ATTRIBUTION_CODE, option: ENABLE_OPTION };
 }

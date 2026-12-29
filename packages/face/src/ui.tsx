@@ -37,7 +37,7 @@
  * `.tsx` in the repo so that cannot happen by accident.
  */
 
-import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
+import { type Accessor, createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 
 /**
@@ -404,6 +404,12 @@ export function KeyValue(props: {
  * draws the same six cells rather than a second grammar; a `note` is one
  * full-width row under them, which is where "reading…", a refusal, or "the
  * newest 20 of 105" belongs.
+ *
+ * ROWS ARE KEYED BY THE CALLER (`rowKey`), sub-rows too. Every table here is
+ * a list sent again whole — a re-read, a publish — so a row keyed by its
+ * object would be drawn anew each time, and the control a person had focused
+ * in it would go with it. Keyed, a row stays and its cells update in place:
+ * each cell gets its row as an accessor and reads it where it draws it.
  */
 export interface TableColumn<T> {
   /** Also the sort key this header asks for, when `sortable`. */
@@ -414,12 +420,18 @@ export interface TableColumn<T> {
   /** A fixed width. The column that gives none takes what is left. */
   readonly width?: string;
   readonly sortable?: boolean;
-  readonly cell: (row: T) => JSX.Element;
+  /** What the cell draws. The row is an accessor: read it inside the JSX
+   *  that draws each fact, so a row sent again updates the fact rather than
+   *  drawing the cell anew. */
+  readonly cell: (row: Accessor<T>) => JSX.Element;
 }
 
 export function Table<T>(props: {
   columns: ReadonlyArray<TableColumn<T>>;
   rows: readonly T[];
+  /** What identifies a row, across the lists the caller sends — sub-rows
+   *  included. */
+  rowKey: (row: T) => string;
   class?: string;
   label?: string;
   /** Which column the rows arrived ordered by, and which way. */
@@ -435,7 +447,7 @@ export function Table<T>(props: {
     if (props.sorted.key !== column.key) return "none";
     return props.sorted.descending ? "descending" : "ascending";
   };
-  const cells = (row: T): JSX.Element => (
+  const cells = (row: Accessor<T>): JSX.Element => (
     <For each={props.columns}>
       {(column) => <td class={column.align === "right" ? "right" : undefined}>{column.cell(row)}</td>}
     </For>
@@ -477,14 +489,14 @@ export function Table<T>(props: {
         </tr>
       </thead>
       <tbody>
-        <For each={props.rows}>
+        <For each={props.rows} keyed={(row) => props.rowKey(row)}>
           {(row) => (
             <>
               <tr class="table-row">{cells(row)}</tr>
-              <For each={props.under?.(row) ?? []}>
+              <For each={props.under?.(row()) ?? []} keyed={(under) => props.rowKey(under)}>
                 {(under) => <tr class="table-sub-row">{cells(under)}</tr>}
               </For>
-              <Show when={props.note?.(row)}>
+              <Show when={props.note?.(row())}>
                 {(note) => (
                   <tr class="table-note">
                     <td colspan={props.columns.length}>{note()}</td>
@@ -517,11 +529,14 @@ export interface Fact {
 export function Facts(props: { items: readonly Fact[] }): JSX.Element {
   return (
     <span class="facts-line">
-      <For each={props.items}>
+      {/* Keyed by position: a caller's facts are a fixed sequence written
+          inline, so each read of `items` builds every object again, and the
+          fact at a place is the same fact with a new value. */}
+      <For each={props.items} keyed={false}>
         {(fact) => (
-          <span class={fact.muted === true ? "fact muted" : "fact"}>
-            <Show when={fact.label}>{(label) => <span class="fact-label">{label()}</span>}</Show>
-            {fact.value}
+          <span class={fact().muted === true ? "fact muted" : "fact"}>
+            <Show when={fact().label}>{(label) => <span class="fact-label">{label()}</span>}</Show>
+            {fact().value}
           </span>
         )}
       </For>
@@ -673,10 +688,8 @@ export function LaneStrip(props: {
               class={[
                 "cell",
                 cell().hue === null ? "hue-grey" : `hue-${cell().hue}`,
-                cell().skipped === true ? "cell-skipped" : "",
-              ]
-                .filter((one) => one !== "")
-                .join(" ")}
+                { "cell-skipped": cell().skipped === true },
+              ]}
             />
           )}
         </For>

@@ -28,7 +28,8 @@
 
 import { createControl } from "@odu/face/control";
 import { ago } from "@odu/cordis/format";
-import { refusalText } from "@odu/face/refusal";
+import { createRead } from "@odu/face/read";
+import { createResettingSignal } from "@odu/face/reset";
 import {
   BackLink,
   Button,
@@ -42,17 +43,7 @@ import {
 import type { SurfaceClient } from "@kolu/surface/solid";
 import type { JSX } from "@solidjs/web";
 import type { Effect } from "effect";
-import {
-  affects,
-  createMemo,
-  createSignal,
-  For,
-  isPending,
-  Match,
-  refresh,
-  Show,
-  Switch,
-} from "solid-js";
+import { createSignal, For, Match, Show, Switch } from "solid-js";
 import {
   AUTH_SIGN_IN_PATH,
   AUTH_SIGN_OUT_PATH,
@@ -212,15 +203,6 @@ export function SignedInHeader(props: {
   );
 }
 
-type Readings =
-  | {
-      readonly ok: true;
-      readonly sessions: readonly AuthSession[];
-      readonly tokens: readonly AuthToken[];
-    }
-  | { readonly ok: false; readonly message: string };
-
-
 /** How a token's life reads, in one phrase. */
 function tokenLife(token: AuthToken, now: number): string {
   if (token.revoked) return "revoked";
@@ -254,29 +236,16 @@ export interface ProfileFaceProps {
 }
 
 export function ProfileFace(props: ProfileFaceProps): JSX.Element {
-  /** The sessions and tokens, read when the page opens: an async memo with
-   *  `null` declared as its loading value, so nothing waits on it, and a
-   *  refusal returned as an answer. */
-  const readings = createMemo<Readings | null>(
-    async () => {
-      try {
-        const [sessions, tokens] = await Promise.all([
-          props.call(props.client.procedures.session.list()),
-          props.call(props.client.procedures.token.list()),
-        ]);
-        return { ok: true, sessions: sessions.sessions, tokens: tokens.tokens };
-      } catch (err) {
-        return { ok: false, message: refusalText(err) };
-      }
-    },
-    { loadingValue: null },
-  );
-  /** Read again after a change, DECLARED as a reload so the lists read as
-   *  pending until the new answer lands. */
-  const reread = (): void => {
-    affects(readings);
-    void refresh(readings);
-  };
+  /** The sessions and tokens, read when the page opens and again after every
+   *  change (`@odu/face/read`). */
+  const readings = createRead(async () => {
+    const [sessions, tokens] = await Promise.all([
+      props.call(props.client.procedures.session.list()),
+      props.call(props.client.procedures.token.list()),
+    ]);
+    return { sessions: sessions.sessions, tokens: tokens.tokens };
+  });
+  const reread = readings.reread;
 
   /** The token just minted — the ONE time it can be read. */
   const [mintedId, setMintedId] = createSignal<string | null>(null);
@@ -329,20 +298,11 @@ export function ProfileFace(props: ProfileFaceProps): JSX.Element {
     );
   };
 
-  const tokens = (): readonly AuthToken[] => {
-    const value = readings();
-    return value !== null && value.ok ? value.tokens : [];
-  };
-  const sessions = (): readonly AuthSession[] => {
-    const value = readings();
-    return value !== null && value.ok ? value.sessions : [];
-  };
-  const refusal = (): string | null => {
-    const value = readings();
-    return value !== null && !value.ok ? value.message : null;
-  };
+  const tokens = (): readonly AuthToken[] => readings.value()?.tokens ?? [];
+  const sessions = (): readonly AuthSession[] => readings.value()?.sessions ?? [];
+  const refusal = readings.fault;
   /** Not read yet, or being read again. */
-  const reading = (): boolean => readings() === null || isPending(readings);
+  const reading = readings.loading;
 
   return (
     <section class="screen profile" aria-label="profile">
@@ -548,20 +508,22 @@ export interface PeopleFaceProps {
  * NEXT connection (the row ends their open ones), so the page says so.
  */
 export function PeopleFace(props: PeopleFaceProps): JSX.Element {
-  type People =
-    | { readonly ok: true; readonly people: readonly AuthPerson[] }
-    | { readonly ok: false; readonly message: string };
-  const people = createMemo<People | null>(
-    async () => {
-      try {
-        const answer = await props.call(props.client.procedures.grant.list());
-        return { ok: true, people: answer.people };
-      } catch (err) {
-        return { ok: false, message: refusalText(err) };
-      }
-    },
-    { loadingValue: null },
+  const people = createRead(
+    async () => (await props.call(props.client.procedures.grant.list())).people,
   );
+  /** THE ROLE A ROW'S SELECT HAS ASKED FOR, while that grant is out: the
+   *  select shows it until the list is read again, and from then on shows
+   *  what the daemon holds — the asked role if it was granted, the old one if
+   *  it was refused. Cleared by any new answer of the list. */
+  const [asked, setAsked] = createResettingSignal<{ login: string; role: RoleName } | null>(
+    () => [people.value(), people.fault()],
+    null,
+  );
+  /** What a person's select shows: the role asked for them, else the one held. */
+  const shownRole = (person: AuthPerson): RoleName => {
+    const pending = asked();
+    return pending !== null && pending.login === person.login ? pending.role : person.role;
+  };
 
   const [login, setLogin] = createSignal("");
   const [role, setRole] = createSignal<RoleName>("member");
@@ -582,21 +544,12 @@ export function PeopleFace(props: PeopleFaceProps): JSX.Element {
         return `${answer.login} is now ${answer.role} — it takes effect at their next connection.`;
       },
       // Read again, DECLARED as a reload so the list reads as pending.
-      () => {
-        affects(people);
-        void refresh(people);
-      },
+      people.reread,
     );
   };
 
-  const listed = (): readonly AuthPerson[] => {
-    const value = people();
-    return value !== null && value.ok ? value.people : [];
-  };
-  const refusal = (): string | null => {
-    const value = people();
-    return value !== null && !value.ok ? value.message : null;
-  };
+  const listed = (): readonly AuthPerson[] => people.value() ?? [];
+  const refusal = people.fault;
 
   return (
     <section class="screen people-page" aria-label="people">
@@ -662,7 +615,7 @@ export function PeopleFace(props: PeopleFaceProps): JSX.Element {
             fallback={
               <Show when={refusal() === null}>
                 <p class="empty">
-                  {people() === null || isPending(people) ? "reading…" : "Nobody has signed in yet."}
+                  {people.loading() ? "reading…" : "Nobody has signed in yet."}
                 </p>
               </Show>
             }
@@ -690,11 +643,8 @@ export function PeopleFace(props: PeopleFaceProps): JSX.Element {
                     {/* CHANGING A ROLE IS A GRANT. The select shows the role
                         held; choosing another one grants it at once, and the
                         list is re-read so the row says what the daemon now
-                        holds. The row is not rebuilt by that re-read, so the
-                        select is put back on the held role as the grant is
-                        asked: a refused grant leaves the role it names
-                        unheld, and the select must not say otherwise. A
-                        granted one moves it when the re-read lands. */}
+                        holds. While the grant is out it shows the role asked
+                        for ({@link shownRole}). */}
                     <select
                       class="input"
                       aria-label={`role of ${person().login}`}
@@ -702,11 +652,13 @@ export function PeopleFace(props: PeopleFaceProps): JSX.Element {
                       onChange={(event) => {
                         const value = event.currentTarget.value;
                         const held = person();
-                        event.currentTarget.value = held.role;
-                        if (isRole(value) && value !== held.role) grant(held.login, value);
+                        if (isRole(value) && value !== held.role) {
+                          setAsked({ login: held.login, role: value });
+                          grant(held.login, value);
+                        }
                       }}
                     >
-                      <RoleOptions held={person().role} />
+                      <RoleOptions held={shownRole(person())} />
                     </select>
                   </li>
                 )}

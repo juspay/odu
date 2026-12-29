@@ -135,20 +135,20 @@ function venueColumns(now: () => number, probedAt: () => number): ReadonlyArray<
       label: "Machine",
       width: "15rem",
       cell: (row) => (
-        <span class="venue-host" title={row.host}>
-          {row.host}
-          <Show when={row.slots > 1}>
-            <span class="venue-slot">{` ${row.slot + 1}/${row.slots}`}</span>
+        <span class="venue-host" title={row().host}>
+          {row().host}
+          <Show when={row().slots > 1}>
+            <span class="venue-slot">{` ${row().slot + 1}/${row().slots}`}</span>
           </Show>
         </span>
       ),
     },
-    { key: "platform", label: "Platform", width: "11rem", cell: (row) => <code>{row.platform}</code> },
+    { key: "platform", label: "Platform", width: "11rem", cell: (row) => <code>{row().platform}</code> },
     {
       key: "state",
       label: "State",
       width: "6rem",
-      cell: (row) => <Pill hue={VENUE_HUE[row.state]}>{row.state}</Pill>,
+      cell: (row) => <Pill hue={VENUE_HUE[row().state]}>{row().state}</Pill>,
     },
     {
       key: "age",
@@ -160,9 +160,9 @@ function venueColumns(now: () => number, probedAt: () => number): ReadonlyArray<
       // somebody last looked" call for opposite moves) and the one a column
       // states once. A row still being dialled has no reading to be the age
       // OF, and a `0s` there would be a reading nobody took.
-      cell: (row) => (row.state === "probing" ? "—" : ago(probedAt(), now())),
+      cell: (row) => (row().state === "probing" ? "—" : ago(probedAt(), now())),
     },
-    { key: "holder", label: "Holder", cell: (row) => venueHolder(row, now()) },
+    { key: "holder", label: "Holder", cell: (row) => venueHolder(row(), now()) },
   ];
 }
 
@@ -299,6 +299,8 @@ export function Machines(props: {
               label="venues"
               columns={venueColumns(() => props.now, () => answer().at)}
               rows={answer().rows}
+              // A machine's slot is the row: every probe sends the rows again.
+              rowKey={(row) => `${row.host}#${row.slot}`}
               // A dead machine's reason is the one fact no column can hold: a
               // sentence from ssh, as long as ssh wants. One line under the
               // row, clipped, with the whole of it on hover.
