@@ -388,7 +388,6 @@ if (mode === "development") {
     { what: "Solid's attribution engine", text: attribution.code },
     { what: "the attribution engine's enable call", text: attribution.option },
   ];
-  const hasManifest = existsSync(join(distDir, MANIFEST_FILE));
   for (const { what, text } of strings) {
     const carrying = scripts.filter((script) => script.text.includes(text));
     if (mode === "production" && carrying.length > 0) {
@@ -403,14 +402,13 @@ if (mode === "development") {
       );
     }
   }
-  if (mode === "production" && hasManifest) {
+  // A production dist built into a reused directory can still hold a
+  // development build's manifest.
+  if (mode === "production" && existsSync(join(distDir, MANIFEST_FILE))) {
     throw new Error(
       `build-web-ui: the production dist carries ${MANIFEST_FILE} — the harness would turn its ` +
         "Solid check on against a shipped page.",
     );
-  }
-  if (mode === "development" && !hasManifest) {
-    throw new Error(`build-web-ui: the development dist carries no ${MANIFEST_FILE}.`);
   }
 }
 

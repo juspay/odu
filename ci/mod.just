@@ -4,9 +4,6 @@ set working-directory := '..'
 
 nix_shell := if env('IN_NIX_SHELL', '') != '' { '' } else { 'nix develop --accept-flake-config -c' }
 
-# The default devshell has no browsers; use the e2e shell unless they are present.
-nix_shell_e2e := if env('PLAYWRIGHT_BROWSERS_PATH', '') != '' { '' } else { 'nix develop .#e2e --accept-flake-config -c' }
-
 [parallel]
 [metadata("ci")]
 default: typecheck unit fmt nix agent-flake-nix e2e-cli e2e-web e2e-web-solid-dev bun-nix-fresh nixos-module website
@@ -32,7 +29,7 @@ e2e-cli: install nix
 
 # The browser suite on the SHIPPED page: the odu a person installs.
 e2e-web: install nix
-    just ci::_e2e-web-suite .#odu
+    just _e2e-web-suite .#odu
 
 # THE SAME SUITE ON SOLID'S DEVELOPMENT BUILD: `odu-solid-dev` serves the board
 # on Solid's development runtime, and a scenario whose pages raise any Solid
@@ -42,18 +39,7 @@ e2e-web: install nix
 # can only hide a finding. The package is `legacyPackages`, so it is built here
 # with `--no-link` and pushed nowhere.
 e2e-web-solid-dev: install nix
-    ODU_E2E_SOLID_DEV=1 just ci::_e2e-web-suite .#odu-solid-dev
-
-# The body both browser lanes share: build the odu they drive (and warm the
-# runner every fixture run realises), then run the suite against it.
-[private]
-_e2e-web-suite package:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    odu="$(nix build {{ package }} --no-link --print-out-paths --accept-flake-config)/bin/odu"
-    nix build .#odu-runner --no-link --accept-flake-config
-    cd packages/web-acceptance
-    ODU_BIN="$odu" {{ nix_shell_e2e }} bun run test
+    ODU_E2E_SOLID_DEV=1 just _e2e-web-suite .#odu-solid-dev
 
 # THE NIXOS MODULE, booted: two VMs, a real nginx, a real `nix copy` through it.
 #

@@ -57,7 +57,7 @@ import { Effect } from "effect";
 import { createEffect, createMemo, createSignal, onSettled, Show } from "solid-js";
 import { parseRunHash, runHash, logHash } from "@odu/service-client/routes";
 import { faviconSvg, wireText } from "./format";
-import { holds, principalOf, showsBoard, type DoorState } from "./session";
+import { holds, principalOf, type DoorState } from "./session";
 
 /**
  * Where the page is, in the URL hash.
@@ -252,7 +252,8 @@ export function App(props: {
   const principal = createMemo(() => principalOf(props.door, who()));
   /** The rows' rule, read once here and handed to each face as a boolean. */
   const holdsFloor = (floor: Role): boolean => holds(principal(), floor);
-  const boardShown = createMemo(() => showsBoard(props.door, who()));
+  /** The board is drawn for a principal, and for nobody else. */
+  const boardShown = createMemo(() => principal() !== null);
 
   // ── the tab ──
   //

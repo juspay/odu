@@ -1,6 +1,7 @@
 /**
- * WHO THE BOARD THINKS IS HERE, and whether it may draw — the shell's pure
- * decisions, in a plain module beside it as `./format` is.
+ * WHO THE BOARD THINKS IS HERE — and so whether it may draw: the board is
+ * drawn for a principal and for nobody else. The shell's pure decisions, in a
+ * plain module beside it as `./format` is.
  *
  * Plain `.ts` so a unit test can import them without loading the shell's
  * views, which only Solid's compiler can build. The shell (`./app`) and the
@@ -48,12 +49,4 @@ export function holds(principal: Principal | null, floor: Role): boolean {
  *  board with it. */
 export function doorAfterAnswer(known: DoorState, answer: DoorState): DoorState {
   return answer === null ? known : answer;
-}
-
-/** May the board be drawn? With no door it always may; with one, only for a
- *  person who is not anonymous; with an unknown door, not until it answers. */
-export function showsBoard(door: DoorState, who: Who | null): boolean {
-  if (door === false) return true;
-  if (door === null) return false;
-  return who !== null && who.kind !== "anonymous";
 }

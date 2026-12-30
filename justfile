@@ -72,7 +72,8 @@ e2e-web: install
 e2e-web-solid-dev *features: install
     ODU_E2E_SOLID_DEV=1 just _e2e-web-suite .#odu-solid-dev {{ features }}
 
-# The body both browser recipes share.
+# The body every browser recipe shares — these two and CI's `ci::e2e-web` and
+# `ci::e2e-web-solid-dev`.
 [private]
 _e2e-web-suite package *features:
     #!/usr/bin/env bash

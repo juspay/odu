@@ -365,13 +365,12 @@ export function CiFace(props: CiFaceProps): JSX.Element {
    * subject, so a new subject gets the default lens: somebody who read one
    * node's push log and then clicked the failure below it is asking about
    * that node's work, not about its upload. So the choice is a signal that
-   * resets to `recipe` whenever {@link selectedNodeId} moves — keyed on the
-   * node alone, because switching ATTEMPT stays on the stream you were
-   * reading, which is the whole point of comparing two attempts' push logs.
+   * resets to `recipe` whenever the address's node moves — keyed on the node
+   * alone, because switching ATTEMPT stays on the stream you were reading,
+   * which is the whole point of comparing two attempts' push logs.
    */
-  const selectedNodeId = createMemo<string | null>(() => address()?.node ?? null);
   const [streamChoice, setStreamChoice] = createResettingSignal<LogStream>(
-    () => [selectedNodeId()],
+    () => [address()?.node ?? null],
     "recipe",
   );
   /** WHICH STREAM IS ACTUALLY ASKED FOR — the choice, narrowed by what the

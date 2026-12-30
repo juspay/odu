@@ -1134,7 +1134,10 @@ export function Detail(props: {
         a === b ||
         (a !== null &&
           b !== null &&
-          sameFields({ ...a, failedOn: null }, { ...b, failedOn: null }) &&
+          a.stored === b.stored &&
+          a.present === b.present &&
+          a.bytes === b.bytes &&
+          a.landed === b.landed &&
           sameItems(a.failedOn, b.failedOn)),
     },
   );

@@ -51,7 +51,7 @@
  */
 
 import { createControl, type Control } from "@odu/face/control";
-import { ago, ahead, bytes } from "@odu/cordis/format";
+import { ago, bytes } from "@odu/cordis/format";
 import { createRead } from "@odu/face/read";
 import { refusalText } from "@odu/face/refusal";
 import { createResettingSignal } from "@odu/face/reset";
@@ -98,7 +98,6 @@ import {
   type CacheMigration,
   type CacheKeptBy,
   type CachePath,
-  type CachePaths,
   type CachePin,
   type CacheStore,
   type CacheToken,
@@ -757,12 +756,9 @@ interface PathsQuestion {
     readonly descending: boolean;
   };
   readonly retentionDays: number;
-}
-
-/** What a later read was asked under — checked again when it lands. */
-interface AskedUnder {
-  readonly question: PathsQuestion;
-  readonly generation: number;
+  /** How many times "refresh paths" or "try again" asked it again: asking
+   *  again is a new question with the same words. Not sent. */
+  readonly read: number;
 }
 
 /**
@@ -849,8 +845,13 @@ function BucketPaths(props: {
    * the number it was read under.
    *
    * A MEMO, so a new question is a new object and the same question is the
-   * same one: what a late answer is checked against.
+   * same one: what a late answer is checked against. Asking the same words
+   * AGAIN ("refresh paths", "try again") moves `read`, so it is a new
+   * question too: the first page is read again with the rows on screen kept
+   * while it is, the pages after it reset, and every later read still out
+   * is dropped when it lands.
    */
+  const [reads, setReads] = createSignal(0);
   const question = createMemo<PathsQuestion>(() => ({
     asked: {
       bucket: props.bucket,
@@ -860,6 +861,7 @@ function BucketPaths(props: {
       descending: descending(),
     },
     retentionDays: retention(),
+    read: reads(),
   }));
 
   /**
@@ -873,7 +875,7 @@ function BucketPaths(props: {
    * the list stayed and asked for page two a second time, appending it twice.
    *
    * These three are about ONE question's pages, so each resets when the
-   * question moves; "refresh paths" and "try again" reset them by hand.
+   * question moves.
    */
   const [appended, setAppended] = createResettingSignal<AppendedPages | null>(
     () => [question()],
@@ -883,26 +885,20 @@ function BucketPaths(props: {
   const [loadingMore, setLoadingMore] = createResettingSignal(() => [question()], false);
 
   /**
-   * EVERY LATER READ CARRIES WHAT IT WAS ASKED UNDER.
+   * EVERY LATER READ CARRIES THE QUESTION IT WAS ASKED UNDER.
    *
    * A keystroke supersedes the question, and a "more" page is a click on a
    * list that a keystroke — or a refresh of the same question — can replace
-   * while the page is in flight. So each read takes the QUESTION and a
-   * GENERATION with it, and an answer for which either is no longer current
-   * is DROPPED rather than painted into a list it does not describe. A
-   * refresh moves the generation; `onCleanup` moves it on unmount, so a read
-   * that lands after the page is gone writes nothing at all.
+   * while the page is in flight. So each read takes the QUESTION with it, and
+   * an answer whose question is no longer current is DROPPED rather than
+   * painted into a list it does not describe. A read that lands after the
+   * page is gone writes nothing at all.
    */
-  let generation = 0;
-  const supersede = (): void => {
-    generation += 1;
-  };
+  let gone = false;
   onCleanup(() => {
-    supersede();
+    gone = true;
   });
-  const askedUnder = (): AskedUnder => ({ question: question(), generation });
-  const stillAsked = (asked: AskedUnder): boolean =>
-    asked.question === question() && asked.generation === generation;
+  const stillAsked = (asked: PathsQuestion): boolean => !gone && asked === question();
 
   /**
    * THE FIRST PAGE, AS A DEFERRED READ OF THE QUESTION.
@@ -930,15 +926,9 @@ function BucketPaths(props: {
   });
   /** Not read yet, or a new question being read. */
   const loading = first.loading;
-  /** ASK THE SAME QUESTION AGAIN — "refresh paths" and "try again". The pages
-   *  read against the old answer go with it, and any still in flight are
-   *  retired, before the re-read is DECLARED so the list reads as pending. */
+  /** ASK THE SAME QUESTION AGAIN — "refresh paths" and "try again". */
   const reread = (): void => {
-    supersede();
-    setAppended(null);
-    setFailure(null);
-    setLoadingMore(false);
-    first.reread();
+    setReads((n) => n + 1);
   };
   /** The retention the rows on screen were READ under — what every `kept by`
    *  sentence turns `until` back into a want with. */
@@ -948,14 +938,14 @@ function BucketPaths(props: {
    *  answered for the SAME question — which is exactly why it carries what it
    *  was asked under. */
   const more = (after: string): void => {
-    const asked = askedUnder();
+    const asked = question();
     setLoadingMore(true);
     // ASKING AGAIN RETIRES THE LAST REFUSAL: it is a sentence about the page
     // that failed, and left standing over the page that arrived it reports a
     // failure this list no longer has.
     setFailure(null);
     void props
-      .call(props.client.procedures.bucket.paths({ ...asked.question.asked, after }))
+      .call(props.client.procedures.bucket.paths({ ...asked.asked, after }))
       .then(
         (answer) => {
           if (!stillAsked(asked)) return; // the question moved on
@@ -1037,7 +1027,7 @@ function BucketPaths(props: {
    * bucket) or after a refresh is dropped: `stillAsked` is what was asked.
    */
   const readVersions = (name: string, after: string | null): void => {
-    const asked = askedUnder();
+    const asked = question();
     const standing = versions().get(name);
     held(
       name,

@@ -85,49 +85,6 @@ export function solidDevCheck(manifest: SolidDevManifest): SolidDevCheck {
   };
 }
 
-/** How a server answered `/solid-dev.json`, as the decision needs it. */
-export type ManifestAnswer =
-  /** The page shell (every unmatched path answers it) or a 404: a shipped build. */
-  | { readonly kind: "absent" }
-  | { readonly kind: "manifest"; readonly body: unknown };
-
-/** The manifest in `answer`, or `undefined` for a shipped build — which, on
- *  the lane, is a failure. A body that is not a manifest is a failure either
- *  way: a server this suite cannot read. The lane flag is read FIRST. */
-export function manifestFrom(
-  answer: ManifestAnswer,
-  origin: string,
-  env: NodeJS.ProcessEnv = process.env,
-): SolidDevManifest | undefined {
-  const lane = laneDemandsDevBuild(env);
-  if (answer.kind === "absent") {
-    if (lane) {
-      throw new Error(
-        `Solid development-build lane: the server at ${origin} serves no ${MANIFEST_PATH}, ` +
-          `so its page is not built on Solid's development runtime. ODU_BIN must be ` +
-          "the development-build odu (.#odu-solid-dev).",
-      );
-    }
-    return undefined;
-  }
-  const { marker, warnings, observeGlobal } = (answer.body ?? {}) as Partial<SolidDevManifest>;
-  if (
-    typeof marker !== "string" ||
-    marker === "" ||
-    typeof observeGlobal !== "string" ||
-    observeGlobal === "" ||
-    !Array.isArray(warnings) ||
-    warnings.length === 0 ||
-    warnings.some((prefix) => typeof prefix !== "string" || prefix === "")
-  ) {
-    throw new Error(
-      `Solid check: ${origin}${MANIFEST_PATH} is not a { marker, warnings, observeGlobal } ` +
-        `manifest: ${JSON.stringify(answer.body)}`,
-    );
-  }
-  return { marker, warnings, observeGlobal };
-}
-
 async function fetchText(url: URL): Promise<string> {
   const response = await fetch(url);
   if (!response.ok) throw new Error(`Solid check: GET ${url} answered ${response.status}`);
@@ -136,7 +93,10 @@ async function fetchText(url: URL): Promise<string> {
 
 /**
  * The check for the server at `origin`, or `undefined` when it serves a
- * shipped page.
+ * shipped page — the page shell (every unmatched path answers it) or a 404 —
+ * which, on the lane, is a failure. A body that is not a manifest is a
+ * failure either way: a server this suite cannot read. The lane flag is read
+ * FIRST, so a misspelt value fails whatever the server serves.
  *
  * A server that has a manifest is then MEASURED, not trusted: the shell's own
  * scripts and module preloads are fetched and one of them must carry the
@@ -147,23 +107,43 @@ export async function solidDevCheckFor(
   origin: string,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<SolidDevCheck | undefined> {
-  laneDemandsDevBuild(env);
+  const lane = laneDemandsDevBuild(env);
   const url = new URL(MANIFEST_PATH, origin);
   const response = await fetch(url);
   const type = response.headers.get("content-type") ?? "";
-  let answer: ManifestAnswer;
   if (response.status === 404 || (response.ok && type.startsWith("text/html"))) {
-    answer = { kind: "absent" };
-  } else if (response.ok && type.startsWith("application/json")) {
-    answer = { kind: "manifest", body: await response.json() };
-  } else {
+    if (lane) {
+      throw new Error(
+        `Solid development-build lane: the server at ${origin} serves no ${MANIFEST_PATH}, ` +
+          `so its page is not built on Solid's development runtime. ODU_BIN must be ` +
+          "the development-build odu (.#odu-solid-dev).",
+      );
+    }
+    return undefined;
+  }
+  if (!response.ok || !type.startsWith("application/json")) {
     throw new Error(
       `Solid check: GET ${url} answered ${response.status} as "${type}" — neither the ` +
         "manifest nor the page shell",
     );
   }
-  const manifest = manifestFrom(answer, origin, env);
-  if (manifest === undefined) return undefined;
+  const body: unknown = await response.json();
+  const { marker, warnings, observeGlobal } = (body ?? {}) as Partial<SolidDevManifest>;
+  if (
+    typeof marker !== "string" ||
+    marker === "" ||
+    typeof observeGlobal !== "string" ||
+    observeGlobal === "" ||
+    !Array.isArray(warnings) ||
+    warnings.length === 0 ||
+    warnings.some((prefix) => typeof prefix !== "string" || prefix === "")
+  ) {
+    throw new Error(
+      `Solid check: ${url} is not a { marker, warnings, observeGlobal } manifest: ` +
+        JSON.stringify(body),
+    );
+  }
+  const manifest: SolidDevManifest = { marker, warnings, observeGlobal };
 
   const shellUrl = new URL("/", origin);
   const shell = await fetchText(shellUrl);
