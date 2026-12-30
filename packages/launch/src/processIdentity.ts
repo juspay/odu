@@ -86,6 +86,7 @@ export function readProcessIdentity(pid: number): ProcessIdentity | undefined {
     throw new Error(
       `odu: pid ${pid} is alive but its start time could not be read ` +
         `(${(err as Error).message}) — refusing to treat its gate as free`,
+      { cause: err },
     );
   }
 }

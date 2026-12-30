@@ -2,14 +2,15 @@
  * WHO THE BOARD THINKS IS HERE — the one decision every control's visibility
  * rests on.
  *
- * It is pure and exported from the shell for exactly one reason: a mistake in
- * it hides buttons instead of throwing. Round 2 shipped one — with no door the
- * page granted nobody any floor, so a loopback daemon lost Start run, Retry,
- * Run again and both cancels, and only a browser would have said so.
+ * It is pure and kept beside the shell (`./session`) for exactly one reason:
+ * a mistake in it hides buttons instead of throwing. Round 2 shipped one —
+ * with no door the page granted nobody any floor, so a loopback daemon lost
+ * Start run, Retry, Run again and both cancels, and only a browser would have
+ * said so.
  */
 
 import { describe, expect, it } from "bun:test";
-import { doorAfterAnswer, holds, principalOf, showsBoard } from "./app";
+import { doorAfterAnswer, holds, principalOf } from "./session";
 
 const MEMBER = { kind: "user", login: "srid", role: "member" } as const;
 const ADMIN = { kind: "user", login: "srid", role: "admin" } as const;
@@ -24,7 +25,8 @@ describe("with no door", () => {
   });
 
   it("draws the board — there is nothing to sign in to", () => {
-    expect(showsBoard(false, null)).toBe(true);
+    // The shell draws the board for a principal, and for nobody else.
+    expect(principalOf(false, null)).not.toBeNull();
   });
 });
 
@@ -33,21 +35,19 @@ describe("with a door", () => {
     const principal = principalOf(true, null);
     expect(principal).toBeNull();
     expect(holds(principal, "member")).toBe(false);
-    expect(showsBoard(true, null)).toBe(false);
   });
 
   it("grants nothing to an anonymous connection", () => {
     const principal = principalOf(true, { kind: "anonymous" });
     expect(principal).toBeNull();
     expect(holds(principal, "member")).toBe(false);
-    expect(showsBoard(true, { kind: "anonymous" })).toBe(false);
   });
 
   it("grants a member the member floor and not the admin one", () => {
     const principal = principalOf(true, MEMBER);
     expect(holds(principal, "member")).toBe(true);
     expect(holds(principal, "admin")).toBe(false);
-    expect(showsBoard(true, MEMBER)).toBe(true);
+    expect(principal).not.toBeNull();
   });
 
   it("grants an admin the admin floor", () => {
@@ -75,6 +75,5 @@ describe("with an unknown door", () => {
     // A daemon that never answered is not a loopback daemon: assuming one would
     // draw every run control for a server that is not there.
     expect(principalOf(null, null)).toBeNull();
-    expect(showsBoard(null, null)).toBe(false);
   });
 });

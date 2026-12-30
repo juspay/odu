@@ -18,6 +18,7 @@ import { setWorldConstructor, World } from "@cucumber/cucumber";
 import type { Browser, BrowserContext, Locator, Page } from "playwright";
 import type { Service } from "./service.ts";
 import type { GithubStub } from "./githubStub.ts";
+import type { StampedDiagnostic } from "./solidDev.ts";
 
 /**
  * How long a scenario may spend ARRANGING a run before its first assertion.
@@ -83,6 +84,17 @@ export class OduWorld extends World {
    *  put it on the World, and `support/corpus.ts`'s guard is only as useful as
    *  the list of scenarios it can name. */
   scenarioName = "(unnamed scenario)";
+  /** The step running now, recorded as each starts, so a Solid finding is
+   *  stamped with the step that raised it. */
+  currentStep?: string;
+
+  /** WHAT SOLID SAID, on a development-build server (`./solidDev.ts`): the
+   *  findings the diagnostics channel handed over, the console lines that are
+   *  a plain Solid warning, and the console footers kept apart from both. The
+   *  `After` verdict reads all three. Empty on a shipped build. */
+  solidEvents: StampedDiagnostic[] = [];
+  solidWarnings: string[] = [];
+  solidFooters: string[] = [];
 
   /** The fixture checkout this scenario is about, and the run in it. */
   checkout?: string;

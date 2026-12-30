@@ -19,17 +19,17 @@
  * why this module gained no retry loop: the death is reported here, and what a
  * run makes of it belongs to the run.
  *
- * A lane's link carries no one-question watchdog (`LINK_LIVENESS` in
- * `surfaceRemoteOpts.ts`, which is also where the account of who ends a link
- * lives). Being one-shot is exactly why: a watchdog that force-cycles the ssh
- * link because a busy machine answered one round trip late would end the
- * runner, and the lane with it, on a machine that was alive. What ends a lane
- * instead is a party that knows: the far process exiting (a closed pipe), ssh's
- * own keepalive giving up on a silently gone machine or network, or kolu's link
- * keep-alive ending a link that has said nothing for 60s — which the session
- * does not report, so the lane hears it as its state stream FAILING, and dies
- * of that. Resurrection is what makes the RUN survive a lane death, at the
- * cost of re-running whichever node was in flight.
+ * A lane's link is judged by no question (the account of who ends a link lives
+ * in `surfaceRemoteOpts.ts`'s header). Being one-shot is exactly why that
+ * matters: a link force-cycled because a busy machine answered one round trip
+ * late would end the runner, and the lane with it, on a machine that was alive.
+ * What ends a lane instead is a party that knows: the far process exiting (a
+ * closed pipe), ssh's own keepalive giving up on a silently gone machine or
+ * network, or kolu's link keep-alive ending a link that has said nothing for
+ * 60s. The lane hears each as the session going `disconnected` or as its state
+ * stream FAILING, whichever lands first, and dies of it. Resurrection is what
+ * makes the RUN survive a lane death, at the cost of re-running whichever node
+ * was in flight.
  */
 
 import {
@@ -52,11 +52,7 @@ import { runUnary, subscribe } from "../common/effectEdge";
 import { type LaneClient, laneSurface } from "../common/laneSurface";
 import type { ResolveRunnerDrv } from "./runnerFlake";
 import { withTimeout } from "../common/withTimeout";
-import {
-  LINK_LIVENESS,
-  localhostSpawnEnv,
-  pinLaneFace,
-} from "./surfaceRemoteOpts";
+import { localhostSpawnEnv, pinLaneFace } from "./surfaceRemoteOpts";
 
 import { uploadSnapshot, type LaneSnapshot } from "./snapshotTransport";
 
@@ -283,7 +279,6 @@ export function startLane(opts: LaneOptions): Lane {
         localEnv: localhostSpawnEnv(),
       }),
     label: `host:${opts.host}`,
-    liveness: LINK_LIVENESS,
   });
 
   /** Every in-flight drain's progress listener. A SET, not a slot: two drains

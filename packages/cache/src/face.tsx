@@ -51,8 +51,11 @@
  */
 
 import { createControl, type Control } from "@odu/face/control";
-import { ago, ahead, bytes } from "@odu/cordis/format";
+import { ago, bytes } from "@odu/cordis/format";
+import { createRead } from "@odu/face/read";
 import { refusalText } from "@odu/face/refusal";
+import { createResettingSignal } from "@odu/face/reset";
+import { sameFields, sameItems } from "@odu/face/same";
 import {
   BackLink,
   Button,
@@ -77,19 +80,17 @@ import {
   Toggle,
 } from "@odu/face/ui";
 import type { SurfaceClient } from "@kolu/surface/solid";
+import type { JSX } from "@solidjs/web";
 import type { Effect } from "effect";
 import {
   createEffect,
   createMemo,
-  createResource,
   createSignal,
   For,
-  on,
   onCleanup,
   Show,
   Switch,
   Match,
-  type JSX,
 } from "solid-js";
 import {
   type CacheBucket,
@@ -97,8 +98,8 @@ import {
   type CacheMigration,
   type CacheKeptBy,
   type CachePath,
-  type CachePaths,
   type CachePin,
+  type CacheStore,
   type CacheToken,
   FLAKE_CONFIG_NOTE,
   flakeBlock,
@@ -118,27 +119,18 @@ import {
   useCommand,
   type CacheScope,
 } from "./surface";
+import {
+  emptyBucketsText,
+  keptByText,
+  migrationText,
+  pathRow,
+  pathRows,
+  type PathRow,
+  pinName,
+  readsFromText,
+} from "./format";
 
 type CacheSpec = (typeof oduCacheSurface)["spec"];
-
-/**
- * WHO ANSWERS A READ OF THIS BUCKET, as the facts line says it (PLAN 2.8).
- *
- * `readsFrom` is the row's own answer and the URL beside it is where it
- * points, so the sentence names the HOST rather than repeating the whole
- * substituter line the "Use it" block already carries. Exported and pure, so
- * both halves are pinned by a unit test rather than by reading JSX.
- */
-export function readsFromText(bucket: Pick<CacheBucket, "readsFrom" | "url">): string {
-  if (bucket.readsFrom !== "store") return "reads served by odu";
-  try {
-    return `reads served from ${new URL(bucket.url).host}`;
-  } catch {
-    // A URL this row could not parse is still the fact it advertised; printing
-    // it whole beats printing nothing where a person is checking a domain.
-    return `reads served from ${bucket.url}`;
-  }
-}
 
 /** The cache's client as a VIEW holds it — exported so a shell can type the
  *  prop it threads down without naming the surface framework itself. */
@@ -326,7 +318,10 @@ function CreateBucket(
   const [upstream, setUpstream] = createSignal(true);
   /** The stores this daemon declared; one store is no choice, so no control. */
   const stores = props.client.cells.stores.use();
-  const offered = createMemo(() => stores.value() ?? []);
+  const offered = createMemo<readonly Pick<CacheStore, "name" | "kind" | "default">[]>(
+    () => stores.value() ?? [],
+    { equals: sameItems },
+  );
   /** The entry the row marks as its default: the card that starts chosen. */
   const fallback = createMemo(() => offered().find((one) => one.default)?.name ?? "");
   /** `null` while the default is chosen: nothing is sent, and the row decides. */
@@ -378,16 +373,18 @@ function CreateBucket(
               <fieldset class="toggles">
                 <legend>where its objects live</legend>
                 <div class="form-pair">
-                  <For each={offered()}>
+                  {/* Keyed by name: the stores cell is published whole, and the
+                      radio a person had focused must stay the same radio. */}
+                  <For each={offered()} keyed={(one) => one.name}>
                     {(one) => (
                       <Choice
                         name="bucket-store"
-                        value={one.name}
-                        checked={chosen() === one.name}
-                        label={one.name}
+                        value={one().name}
+                        checked={chosen() === one().name}
+                        label={one().name}
                         note={
-                          (one.kind === "local" ? "this server's disk" : "an S3 store") +
-                          (one.default ? ", the default" : "")
+                          (one().kind === "local" ? "this server's disk" : "an S3 store") +
+                          (one().default ? ", the default" : "")
                         }
                         onPick={(picked) => setStore(picked === fallback() ? null : picked)}
                       />
@@ -410,42 +407,6 @@ function CreateBucket(
   );
 }
 
-/**
- * ROWS THAT KEEP THEIR IDENTITY ACROSS A PUBLISH.
- *
- * `<For>` keys by the row VALUE, so a publish that re-creates every row object
- * disposes and re-inserts every row — and the button a person was tabbing to,
- * or had focused, is gone. So a row whose facts did not change is handed back as
- * the SAME object: the cache publishes a bundle's counters every second, and a
- * keyboard user should not pay for it.
- */
-function keepIdentity<T>(keyOf: (row: T) => string): (row: T) => T {
-  const held = new Map<string, { readonly row: T; readonly encoded: string }>();
-  return (row) => {
-    const key = keyOf(row);
-    const encoded = JSON.stringify(row);
-    const seen = held.get(key);
-    if (seen !== undefined && seen.encoded === encoded) return seen.row;
-    held.set(key, { row, encoded });
-    return row;
-  };
-}
-
-/**
- * WHAT AN EMPTY CACHE SAYS, to whoever is looking — the one sentence that
- * depends on the person rather than on the data. Exported and pure so the three
- * answers are pinned by a unit test rather than by reading JSX.
- */
-export function emptyBucketsText(viewer: { canAdminister: boolean; local: boolean }): string {
-  // No door: the person at this machine owns it, and a shell is how they have
-  // always done it — the form below works too, with the root token.
-  if (viewer.local) {
-    return "No buckets yet — odu surface cache bucket_create makes one, or use the form below.";
-  }
-  if (viewer.canAdminister) return "No buckets yet — name one in the form below to create it.";
-  return "There are no buckets yet.";
-}
-
 function BucketList(
   props: AdminProps &
     TokenField & {
@@ -456,16 +417,18 @@ function BucketList(
     },
 ): JSX.Element {
   const held = props.client.collections.buckets.use();
-  const stable = keepIdentity<CacheBucket>((row) => row.name);
-  const rows = createMemo<CacheBucket[]>(() => {
-    const out: CacheBucket[] = [];
-    for (const key of held.keys()) {
-      const row = held.byKey(key)?.();
-      if (row !== undefined) out.push(stable(row));
-    }
-    // By name, because a bucket list is a directory rather than a timeline.
-    return out.sort((left, right) => left.name.localeCompare(right.name));
-  });
+  const rows = createMemo<CacheBucket[]>(
+    () => {
+      const out: CacheBucket[] = [];
+      for (const key of held.keys()) {
+        const row = held.byKey(key)?.();
+        if (row !== undefined) out.push(row);
+      }
+      // By name, because a bucket list is a directory rather than a timeline.
+      return out.sort((left, right) => left.name.localeCompare(right.name));
+    },
+    { equals: sameItems },
+  );
   return (
     <section class="screen cache" aria-label="buckets">
       <PageHead
@@ -501,7 +464,11 @@ function BucketList(
             at them, and a list's own label is that name — not a second heading
             saying what the list already is. */}
         <ul class="buckets cards" aria-label="Buckets">
-          <For each={rows()}>
+          {/* KEYED BY NAME: the cache publishes a bucket's counters every
+              second, and a card keyed by its object would be drawn anew each
+              time — the button a person was tabbing to, or had focused, gone
+              with it. Keyed, the card stays and its figures update in place. */}
+          <For each={rows()} keyed={(bucket) => bucket.name}>
             {(bucket) => (
               <li>
                 {/* A real button: reachable by Tab, fired by Enter and Space,
@@ -510,35 +477,35 @@ function BucketList(
                 <button
                   type="button"
                   class="bucket card"
-                  onClick={() => props.onOpen(bucket.name)}
+                  onClick={() => props.onOpen(bucket().name)}
                 >
                   <span class="card-head">
                     <span class="field">
-                      <span class="card-name">{bucket.name}</span>
-                      <span class="card-url">{bucket.url}</span>
+                      <span class="card-name">{bucket().name}</span>
+                      <span class="card-url">{bucket().url}</span>
                     </span>
                     {/* WHERE THE BYTES ARE, as a property and not a status: the
                         design canvas tints R2 orange and local blue, and this
                         page spends colour on run state alone — so a store is a
                         plain grey `Tag` like every other fact about a thing. */}
-                    <Tag>{bucket.store}</Tag>
+                    <Tag>{bucket().store}</Tag>
                   </span>
                   <span class="stats-strip">
-                    <Stat value={bucket.objects} label="paths" />
-                    <Stat value={bytes(bucket.bytes)} label="stored" />
-                    <Stat value={bucket.hits} label="reads" />
+                    <Stat value={bucket().objects} label="paths" />
+                    <Stat value={bytes(bucket().bytes)} label="stored" />
+                    <Stat value={bucket().hits} label="reads" />
                   </span>
                   <span class="fact-line bucket-facts">
                     <span>
-                      {bucket.lastPush === null
+                      {bucket().lastPush === null
                         ? "nothing pushed"
-                        : `pushed ${ago(bucket.lastPush, props.now)}`}
+                        : `pushed ${ago(bucket().lastPush as number, props.now)}`}
                     </span>
                     {/* What it takes to read it, and how long what it holds
                         survives: the two creation facts a card's foot carries. */}
                     <span>
-                      {bucket.public ? "public" : "private"} ·{" "}
-                      {bucket.retentionDays > 0 ? `${bucket.retentionDays}d` : "kept"}
+                      {bucket().public ? "public" : "private"} ·{" "}
+                      {bucket().retentionDays > 0 ? `${bucket().retentionDays}d` : "kept"}
                     </span>
                   </span>
                 </button>
@@ -565,22 +532,27 @@ function BucketList(
   );
 }
 
-/** What a read of one bucket answered: the page, or the sentence explaining why
- *  there is none. A refusal is an ANSWER (`CacheRefused` is a typed failure),
- *  not an outage, so it travels as the value rather than as a resource error.
+/** What a read of one bucket answered: the page. A refusal is an ANSWER
+ *  (`CacheRefused` is a typed failure), not an outage, and `@odu/face/read`
+ *  carries it as the read's `fault`.
  *
  *  `retentionDays` is the bucket's AS THIS PAGE WAS ASKED FOR, kept beside the
  *  rows: a `kept by` sentence turns `until` back into a want with it, and a
  *  retention read from the live row after a change would contradict the cell
  *  it explains. A change to it is a new read (see `BucketPaths`). */
-type FirstPage =
-  | {
-      readonly ok: true;
-      readonly rows: readonly PathRow[];
-      readonly next: string | null;
-      readonly retentionDays: number;
-    }
-  | { readonly ok: false; readonly message: string };
+interface FirstPage {
+  readonly rows: readonly PathRow[];
+  readonly next: string | null;
+  readonly retentionDays: number;
+}
+
+/** WHAT IDENTIFIES A PATH ROW: its STORE PATH, which is unique in every answer
+ *  — a package's row carries its newest version's. A row's NAME is not:
+ *  ungrouped, three builds of `widget-1.0` are three rows with one name, and
+ *  keying on it would collide them into one slot. */
+function pathKey(row: PathRow): string {
+  return row.storePath;
+}
 
 /**
  * WHAT AN OPEN PACKAGE'S READ HAS COME TO: it is out, it answered, or it was
@@ -706,149 +678,6 @@ const SHA_SHOWN = 7;
 export type PathColumn = PathSort;
 
 /**
- * ONE LINE OF THE PATHS TABLE — a package, or a single path.
- *
- * GROUPED is the default because a bucket is mostly one package over and
- * over: a screen of `odu-base-0.1.0` six times, `odu-runner` five times and
- * `odu-web-ui` three times says nothing about what is in the bucket.
- *
- * BOTH KINDS ARE COUNTED BY THE ROW. A group's `versions`, `bytes` and `hits`
- * are the bucket's, counted in SQL over everything that matched the filter —
- * never over the page on screen, which would state one number and then change
- * it at **Show 100 more**. An ungrouped path is the same shape with one
- * version, so the table draws one kind of row either way.
- */
-export interface PathRow {
-  /** The package name, which is also the key its disclosure is held by. */
-  readonly name: string;
-  /** The NEWEST version's store path: what the hash cell shows and copies. */
-  readonly storePath: string;
-  /** How many versions the BUCKET holds — 1 for an ungrouped path. */
-  readonly versions: number;
-  readonly bytes: number;
-  readonly hits: number;
-  readonly pushed: number;
-  readonly wanted: number;
-  /** WHAT BUILT IT, as the push stated it: the run that put it there and the
-   *  commit it was built from, or null where nothing was said. A group's are
-   *  the NEWEST version's, read off the same row the hash is. */
-  readonly run: string | null;
-  readonly commit: string | null;
-  /** WHAT KEEPS IT, and until when (cache 4.9) — the row's verdict, never
-   *  the page's: a page holding twenty rows cannot see the reference graph.
-   *  A group's is its version held longest. Null from an older daemon. */
-  readonly keptBy: CacheKeptBy | null;
-}
-
-/**
- * ONE STORED PATH AS A ROW, and the NAME is the caller's.
- *
- * A path listed on its own is labelled by its package; one listed UNDER its
- * package's row is labelled by nothing, because the row above it already says
- * the name. Everything else is the same reading of the same answer, and said
- * twice — once for the ungrouped page, once for an open package's versions —
- * it was two places to correct when a column moved.
- */
-const pathRow = (path: CachePath, name: string): PathRow => ({
-  name,
-  storePath: path.storePath,
-  versions: 1,
-  bytes: path.narSize,
-  hits: path.hits,
-  pushed: path.created,
-  wanted: path.lastWanted,
-  // A DAEMON OLDER THAN 4.7 ANSWERS NEITHER FIELD, and a path pushed before
-  // this said nothing: both read as "unknown", which the cells draw as empty.
-  run: path.run ?? null,
-  commit: path.commit ?? null,
-  keptBy: path.keptBy ?? null,
-});
-
-/**
- * THE TABLE, FROM THE PAGE THE ROW ANSWERED — a view, and only a view.
- *
- * Grouping, aggregation and order are the row's (`bucket.paths` takes
- * `group`, `sort` and `descending`), so this is the one mapping left: two
- * answer shapes into the one row the table draws.
- */
-export function pathRows(page: CachePaths): readonly PathRow[] {
-  if (page.groups !== undefined) {
-    return page.groups.map((group) => ({
-      name: group.name,
-      storePath: group.storePath,
-      versions: group.versions,
-      bytes: group.bytes,
-      hits: group.hits,
-      pushed: group.pushed,
-      wanted: group.wanted,
-      run: group.run ?? null,
-      commit: group.commit ?? null,
-      keptBy: group.keptBy ?? null,
-    }));
-  }
-  return page.paths.map((path) => pathRow(path, storePathParts(path.storePath).name));
-}
-
-const DAY_MS = 24 * 60 * 60 * 1000;
-
-/**
- * WHY A PATH IS STILL HERE, AND WHEN IT GOES — a cell short enough to scan
- * down a column, and the whole sentence as its `title`.
- *
- * The VERDICT is the row's (`kind`, decided when the page was answered); the
- * "in 83d" is drawn against the page's clock from the absolute `until`, the
- * way `wanted` is. `retentionDays` is the bucket's, and it is what turns
- * `until` back into the moment the clock was last wound: `until` is that
- * want plus the bucket's days, for the path's own clock and for `via`'s.
- *
- * `grouped` is a package row of several versions, which shows the one held
- * longest and says so. Exported and pure, so the wording is pinned by a unit
- * test rather than by reading JSX.
- */
-export function keptByText(
-  keptBy: CacheKeptBy,
-  now: number,
-  options: { grouped: boolean; retentionDays: number },
-): { cell: string; title: string } {
-  const leaves = `leaves at the first collection after ${new Date(keptBy.until).toISOString().slice(0, 10)}`;
-  const wanted = ago(keptBy.until - options.retentionDays * DAY_MS, now);
-  // A PACKAGE ROW says whose verdict it is showing; a path's says nothing more.
-  const said = (cell: string, title: string): { cell: string; title: string } => ({
-    cell,
-    title: options.grouped ? `${title} — the version held longest; open the row for each` : title,
-  });
-  switch (keptBy.kind) {
-    case "pin": {
-      const [first, ...rest] = keptBy.pins;
-      const one = rest.length === 0;
-      return said(
-        `pin ${first ?? ""}${one ? "" : ` +${rest.length}`}`,
-        `held by ${one ? "the pin" : "the pins"} ${keptBy.pins.join(", ")}; ` +
-          `it stays until ${one ? "the pin is" : "every one of them is"} deleted or re-pointed; ` +
-          `after that: ${now > keptBy.until ? "the next collection" : ahead(keptBy.until, now)}`,
-      );
-    }
-    case "retention":
-      return said(
-        `retention · ${ahead(keptBy.until, now)}`,
-        `wanted ${wanted}; the bucket keeps a path ${options.retentionDays} ` +
-          `day${options.retentionDays === 1 ? "" : "s"} after the last want; ${leaves}`,
-      );
-    case "reference":
-      return said(
-        `reference · ${ahead(keptBy.until, now)}`,
-        `${keptBy.via ?? "a path"} still needs it, and was wanted ${wanted}; ${leaves}`,
-      );
-    case "nothing":
-      return said(
-        "nothing · next collection",
-        `expired ${ago(keptBy.until, now)}; nothing references it and no pin holds it; ` +
-          "the daily collection or Run GC takes it",
-      );
-  }
-}
-
-/**
  * THE HASH, AND THE WHOLE PATH BEHIND IT.
  *
  * Eight characters is what a person compares two builds by; the other
@@ -896,11 +725,15 @@ function KeptByCell(props: {
   grouped: boolean;
   retentionDays: number;
 }): JSX.Element {
-  const said = createMemo(() =>
-    keptByText(props.keptBy, props.now, {
-      grouped: props.grouped,
-      retentionDays: props.retentionDays,
-    }),
+  // Said again on every tick of the clock; the same two strings are the same
+  // answer, so the cell's bindings move only when the sentence does.
+  const said = createMemo(
+    () =>
+      keptByText(props.keptBy, props.now, {
+        grouped: props.grouped,
+        retentionDays: props.retentionDays,
+      }),
+    { equals: sameFields },
   );
   return <span title={said().title}>{said().cell}</span>;
 }
@@ -910,6 +743,22 @@ function KeptByCell(props: {
 interface AppendedPages {
   readonly rows: readonly PathRow[];
   readonly next: string | null;
+}
+
+/** What one read of a bucket's list asks `bucket.paths`, and the retention
+ *  its answer is read under. */
+interface PathsQuestion {
+  readonly asked: {
+    readonly bucket: string;
+    readonly filter?: string;
+    readonly group?: "name";
+    readonly sort: PathColumn;
+    readonly descending: boolean;
+  };
+  readonly retentionDays: number;
+  /** How many times "refresh paths" or "try again" asked it again: asking
+   *  again is a new question with the same words. Not sent. */
+  readonly read: number;
 }
 
 /**
@@ -940,32 +789,22 @@ function BucketPaths(props: {
   retentionDays: number;
 }): JSX.Element {
   /** What the person typed, and what the query is allowed to see. Two signals:
-   *  the box must track every keystroke, and the request must not. */
-  const [typed, setTyped] = createSignal("");
-  const [filter, setFilter] = createSignal("");
-  let pending: ReturnType<typeof setTimeout> | undefined;
+   *  the box must track every keystroke, and the request must not.
+   *
+   *  A FILTER IS ABOUT ONE BUCKET. Opening another one starts with an empty
+   *  box and an empty query, or the second bucket is read through the first
+   *  one's words and shows nothing — so both reset when the bucket moves. */
+  const [typed, setTyped] = createResettingSignal(() => [props.bucket], "");
+  const [filter, setFilter] = createResettingSignal(() => [props.bucket], "");
+  // THE DEBOUNCE: each keystroke arms a timer and the next one's cleanup
+  // disarms it, so only a pause reaches the query. The cleanup is also what
+  // a bucket change and an unmount run, so no timer outlives its box.
   createEffect(
-    on(typed, (value) => {
-      if (pending !== undefined) clearTimeout(pending);
-      pending = setTimeout(() => setFilter(value), FILTER_DEBOUNCE_MS);
-    }),
-  );
-  onCleanup(() => {
-    if (pending !== undefined) clearTimeout(pending);
-  });
-  // A FILTER IS ABOUT ONE BUCKET. Opening another one starts with an empty box
-  // and an empty query, or the second bucket is read through the first one's
-  // words and shows nothing.
-  createEffect(
-    on(
-      () => props.bucket,
-      () => {
-        if (pending !== undefined) clearTimeout(pending);
-        setTyped("");
-        setFilter("");
-      },
-      { defer: true },
-    ),
+    () => typed(),
+    (value) => {
+      const pending = setTimeout(() => setFilter(value), FILTER_DEBOUNCE_MS);
+      return () => clearTimeout(pending);
+    },
   );
 
   /**
@@ -991,6 +830,40 @@ function BucketPaths(props: {
     }
   };
 
+  /** THE BUCKET'S RETENTION, as a value that moves only when the NUMBER does:
+   *  the bucket row republishes on every push, and a read keyed on the row
+   *  would re-read the list each time somebody pushed. */
+  const retention = createMemo(() => props.retentionDays);
+
+  /**
+   * THE QUESTION, ONE VALUE: what the row is asked — the bucket, the filter,
+   * the grouping and the order, as `bucket.paths` takes them — and the
+   * retention the answer will be read under. A page of "more" asks exactly the
+   * same question with a cursor on it. The RETENTION rides beside the ask, not
+   * in it: `bucket.paths` does not take it, but every `kept by` on the page is
+   * a sentence about it, so a change to it is a new read and the answer keeps
+   * the number it was read under.
+   *
+   * A MEMO, so a new question is a new object and the same question is the
+   * same one: what a late answer is checked against. Asking the same words
+   * AGAIN ("refresh paths", "try again") moves `read`, so it is a new
+   * question too: the first page is read again with the rows on screen kept
+   * while it is, the pages after it reset, and every later read still out
+   * is dropped when it lands.
+   */
+  const [reads, setReads] = createSignal(0);
+  const question = createMemo<PathsQuestion>(() => ({
+    asked: {
+      bucket: props.bucket,
+      ...(filter() === "" ? {} : { filter: filter() }),
+      ...(grouped() ? { group: "name" as const } : {}),
+      sort: column(),
+      descending: descending(),
+    },
+    retentionDays: retention(),
+    read: reads(),
+  }));
+
   /**
    * THE PAGES AFTER THE FIRST, AS ONE VALUE — the rows they held, and where
    * the next one starts.
@@ -1000,114 +873,82 @@ function BucketPaths(props: {
    * signal beside the first page's they shared one spelling: a last page
    * answering no cursor left the FIRST page's standing, so the button under
    * the list stayed and asked for page two a second time, appending it twice.
-   */
-  const [appended, setAppended] = createSignal<AppendedPages | null>(null);
-  const [failure, setFailure] = createSignal<string | null>(null);
-  const [loadingMore, setLoadingMore] = createSignal(false);
-
-  /**
-   * EVERY READ CARRIES THE QUERY IT BELONGS TO.
    *
-   * A keystroke supersedes the read before it, and a "more" page is a click on
-   * a list that a keystroke can replace while the page is in flight. So each
-   * read tags itself with a GENERATION, and an answer whose generation is no
-   * longer current is DROPPED rather than painted into a list it does not
-   * describe. `onCleanup` retires the page's generation on unmount, so a read
-   * that lands after the page is gone writes nothing at all.
+   * These three are about ONE question's pages, so each resets when the
+   * question moves.
    */
-  let generation = 0;
-  const current = (): number => generation;
-  const supersede = (): number => {
-    generation += 1;
-    return generation;
-  };
-  onCleanup(() => {
-    supersede();
-  });
-
-  /** WHAT THE ROW IS ASKED, in one place: the filter, the grouping and the
-   *  order, as `bucket.paths` takes them. A page of "more" asks exactly the
-   *  same question with a cursor on it. */
-  const query = (): {
-    filter?: string;
-    group?: "name";
-    sort: PathColumn;
-    descending: boolean;
-  } => ({
-    ...(filter() === "" ? {} : { filter: filter() }),
-    ...(grouped() ? { group: "name" as const } : {}),
-    sort: column(),
-    descending: descending(),
-  });
-
-  /** THE BUCKET'S RETENTION, as a value that moves only when the NUMBER does:
-   *  the bucket row republishes on every push, and a read keyed on the row
-   *  would re-read the list each time somebody pushed. */
-  const retention = createMemo(() => props.retentionDays);
-
-  /**
-   * THE FIRST PAGE, AS A RESOURCE KEYED ON EVERY PART OF THE QUESTION.
-   *
-   * `createResource` is what makes the filter safe: a keystroke supersedes the
-   * read before it, and a superseded answer is DISCARDED rather than painted
-   * over a newer one — which is what a bare promise chain did, in whatever order
-   * the answers happened to arrive. Its `onCleanup` is the resource's own, so a
-   * page that navigates away mid-read leaves nothing running. A sort click and
-   * the grouping switch are in the key for the same reason they are the row's
-   * to answer: both change which rows the first page holds.
-   *
-   * THE ANSWER IS A VALUE, REFUSALS INCLUDED. A resource whose fetch REJECTS
-   * holds the error in `error`, and `read()` rethrows it at whoever touches the
-   * value — so every reader would have to remember not to. Worse, a rejected
-   * fetch on this page left the resource pending and the rejection unhandled:
-   * the refusal then rendered as "reading…" forever, which is precisely the
-   * page-not-error confusion this screen exists to avoid. A refusal here is
-   * not an outage to retry into the void; it is a sentence somebody reads, so
-   * it comes back as the value like every other answer.
-   */
-  const [first, { refetch }] = createResource(
-    // THE QUESTION IS THE KEY, and the same object is the payload: two
-    // spellings of one thing would be two things to keep in agreement. The
-    // RETENTION rides beside it, not in it: `bucket.paths` does not take it,
-    // but every `kept by` on the page is a sentence about it, so a change to
-    // it is a new read and the answer keeps the number it was read under.
-    () => ({ asked: { bucket: props.bucket, ...query() }, retentionDays: retention() }),
-    async ({ asked, retentionDays }): Promise<FirstPage> => {
-      setAppended(null);
-      setFailure(null);
-      setLoadingMore(false);
-      // A NEW QUESTION RETIRES EVERY PAGE READ AGAINST THE OLD ONE.
-      supersede();
-      try {
-        const page = await props.call(props.client.procedures.bucket.paths(asked));
-        return { ok: true, rows: pathRows(page), next: page.next ?? null, retentionDays };
-      } catch (err) {
-        return { ok: false, message: refusalText(err) };
-      }
-    },
+  const [appended, setAppended] = createResettingSignal<AppendedPages | null>(
+    () => [question()],
+    null,
   );
+  const [failure, setFailure] = createResettingSignal<string | null>(() => [question()], null);
+  const [loadingMore, setLoadingMore] = createResettingSignal(() => [question()], false);
+
+  /**
+   * EVERY LATER READ CARRIES THE QUESTION IT WAS ASKED UNDER.
+   *
+   * A keystroke supersedes the question, and a "more" page is a click on a
+   * list that a keystroke — or a refresh of the same question — can replace
+   * while the page is in flight. So each read takes the QUESTION with it, and
+   * an answer whose question is no longer current is DROPPED rather than
+   * painted into a list it does not describe. A read that lands after the
+   * page is gone writes nothing at all.
+   */
+  let gone = false;
+  onCleanup(() => {
+    gone = true;
+  });
+  const stillAsked = (asked: PathsQuestion): boolean => !gone && asked === question();
+
+  /**
+   * THE FIRST PAGE, AS A DEFERRED READ OF THE QUESTION.
+   *
+   * Keyed on every part of the question, so a keystroke supersedes the read
+   * before it and a superseded answer is never painted over a newer one —
+   * which is what a bare promise chain did, in whatever order the answers
+   * happened to arrive. DEFERRED, so the rows on screen stay while the next
+   * question's are read (`isPending` says so), and `null` is declared as the
+   * loading value, so nothing waits on the first. A sort click and the
+   * grouping switch are in the question for the same reason they are the
+   * row's to answer: both change which rows the first page holds.
+   *
+   * THE ANSWER IS A VALUE, REFUSALS INCLUDED. A read that REJECTED would throw
+   * at whoever touched the value — so every reader would have to remember not
+   * to, and a refusal would render as "reading…" forever, which is precisely
+   * the page-not-error confusion this screen exists to avoid. A refusal here
+   * is not an outage to retry into the void; it is a sentence somebody reads,
+   * so it comes back as the value like every other answer. Both are
+   * `@odu/face/read`'s.
+   */
+  const first = createRead(question, async ({ asked, retentionDays }): Promise<FirstPage> => {
+    const page = await props.call(props.client.procedures.bucket.paths(asked));
+    return { rows: pathRows(page), next: page.next ?? null, retentionDays };
+  });
+  /** Not read yet, or a new question being read. */
+  const loading = first.loading;
+  /** ASK THE SAME QUESTION AGAIN — "refresh paths" and "try again". */
+  const reread = (): void => {
+    setReads((n) => n + 1);
+  };
   /** The retention the rows on screen were READ under — what every `kept by`
    *  sentence turns `until` back into a want with. */
-  const answeredRetention = createMemo(() => {
-    const answer = first();
-    return answer !== undefined && answer.ok ? answer.retentionDays : retention();
-  });
+  const answeredRetention = createMemo(() => first.value()?.retentionDays ?? retention());
 
-  /** A later page. Not a resource: it is a click, and it appends to what the
-   *  resource already answered for the SAME question — which is exactly why it
-   *  carries the generation it was asked under. */
+  /** A later page. A click, and it appends to what the first page already
+   *  answered for the SAME question — which is exactly why it carries what it
+   *  was asked under. */
   const more = (after: string): void => {
-    const asked = current();
+    const asked = question();
     setLoadingMore(true);
     // ASKING AGAIN RETIRES THE LAST REFUSAL: it is a sentence about the page
     // that failed, and left standing over the page that arrived it reports a
     // failure this list no longer has.
     setFailure(null);
     void props
-      .call(props.client.procedures.bucket.paths({ bucket: props.bucket, ...query(), after }))
+      .call(props.client.procedures.bucket.paths({ ...asked.asked, after }))
       .then(
         (answer) => {
-          if (asked !== current()) return; // the question moved on
+          if (!stillAsked(asked)) return; // the question moved on
           setLoadingMore(false);
           setAppended((been) => ({
             rows: [...(been?.rows ?? []), ...pathRows(answer)],
@@ -1115,38 +956,28 @@ function BucketPaths(props: {
           }));
         },
         (err: unknown) => {
-          if (asked !== current()) return;
+          if (!stillAsked(asked)) return;
           setLoadingMore(false);
           setFailure(refusalText(err));
         },
       );
   };
 
-  const refusal = createMemo<string | null>(() => {
-    const answer = first();
-    return answer === undefined || answer.ok ? null : answer.message;
-  });
+  const refusal = first.fault;
 
-  /** THE ROWS ON SCREEN, their identity KEPT across a page append: a second
-   *  page must not dispose and rebuild the hundred rows above it.
-   *
-   *  BY THE STORE PATH, which is unique in both answers — a package's row
-   *  carries its newest version's. A row's NAME is not: ungrouped, three
-   *  builds of `widget-1.0` are three rows with one name, and keying on it
-   *  would collide them into one slot and rebuild all three every pass. */
-  const stable = keepIdentity<PathRow>((row) => row.storePath);
+  /** THE ROWS ON SCREEN. The table keys them by STORE PATH ({@link pathKey}),
+   *  so a second page appended under them, or the same page read again, keeps
+   *  the hundred rows above it rather than drawing them anew. */
   const rows = createMemo<readonly PathRow[]>(() => {
-    const answer = first();
-    if (answer === undefined || !answer.ok) return [];
-    return [...answer.rows, ...(appended()?.rows ?? [])].map(stable);
+    const answer = first.value();
+    return answer === null ? [] : [...answer.rows, ...(appended()?.rows ?? [])];
   });
   /** WHERE THE NEXT PAGE STARTS — the cursor of the last page actually READ,
    *  which is the appended one from the moment there is one. */
   const next = createMemo<string | null>(() => {
     const been = appended();
     if (been !== null) return been.next;
-    const answer = first();
-    return answer !== undefined && answer.ok ? answer.next : null;
+    return first.value()?.next ?? null;
   });
 
   /**
@@ -1162,9 +993,24 @@ function BucketPaths(props: {
    * one fact about one package; held as a set plus a map there was no place
    * for the refusal at all, and a refused read left the row saying "reading…"
    * for as long as it stayed open.
+   *
+   * A NEW QUESTION IS A NEW SET OF PACKAGES, and a new answer under each: the
+   * filter decides which versions count, so a list read under the old one is
+   * not this one's. A RETENTION CHANGE is the same: every version's `kept by`
+   * was read against the old number, and a package row re-read above a
+   * version that was not would say two things about one path. So both reset
+   * when the bucket, the filter or the retention moves. (A sort click and the
+   * grouping switch keep them — they change which rows are on the page, not
+   * what any version says.)
    */
-  const [opened, setOpened] = createSignal<ReadonlySet<string>>(new Set());
-  const [versions, setVersions] = createSignal<ReadonlyMap<string, Versions>>(new Map());
+  const [opened, setOpened] = createResettingSignal<ReadonlySet<string>>(
+    () => [props.bucket, filter(), retention()],
+    new Set<string>(),
+  );
+  const [versions, setVersions] = createResettingSignal<ReadonlyMap<string, Versions>>(
+    () => [props.bucket, filter(), retention()],
+    new Map<string, Versions>(),
+  );
   const held = (name: string, state: Versions): void => {
     setVersions((all) => new Map(all).set(name, state));
   };
@@ -1178,10 +1024,10 @@ function BucketPaths(props: {
    * The same read either way, because "open this package" and "show five
    * more of it" are the same question with a different starting point. A
    * page that arrives after the QUESTION changed (a new filter, another
-   * bucket) is dropped: `current()` is what was asked.
+   * bucket) or after a refresh is dropped: `stillAsked` is what was asked.
    */
   const readVersions = (name: string, after: string | null): void => {
-    const asked = current();
+    const asked = question();
     const standing = versions().get(name);
     held(
       name,
@@ -1202,7 +1048,7 @@ function BucketPaths(props: {
       )
       .then(
         (answer) => {
-          if (asked !== current()) return;
+          if (!stillAsked(asked)) return;
           // WHAT IS ALREADY DRAWN, read at the moment this page LANDS rather
           // than when it was asked for: a cursor's page is appended to the
           // versions on screen now.
@@ -1216,7 +1062,7 @@ function BucketPaths(props: {
           });
         },
         (err: unknown) => {
-          if (asked !== current()) return;
+          if (!stillAsked(asked)) return;
           held(name, { kind: "failed", message: refusalText(err) });
         },
       );
@@ -1245,28 +1091,27 @@ function BucketPaths(props: {
       key: "name",
       label: "name",
       sortable: true,
-      cell: (row) =>
-        row.versions > 1 ? (
+      cell: (row) => (
+        <Show when={row().versions > 1} fallback={<span class="name">{row().name}</span>}>
           <button
             type="button"
             class="disclosure-summary"
-            aria-expanded={opened().has(row.name)}
-            onClick={() => toggleOpen(row.name)}
+            aria-expanded={opened().has(row().name) ? "true" : "false"}
+            onClick={() => toggleOpen(row().name)}
           >
-            <span class="name">{row.name}</span>
+            <span class="name">{row().name}</span>
             {/* A BARE NUMBER BESIDE A NAME IS A RIDDLE: what it counts is
                 said, in the muted shade a qualifier gets. */}
-            <span class="versions">· {row.versions} versions</span>
+            <span class="versions">· {row().versions} versions</span>
           </button>
-        ) : (
-          <span class="name">{row.name}</span>
-        ),
+        </Show>
+      ),
     },
     {
       key: "hash",
       label: "hash",
       width: "6rem",
-      cell: (row) => <HashCell storePath={row.storePath} />,
+      cell: (row) => <HashCell storePath={row().storePath} />,
     },
     {
       key: "size",
@@ -1274,7 +1119,7 @@ function BucketPaths(props: {
       align: "right",
       width: "5rem",
       sortable: true,
-      cell: (row) => bytes(row.bytes),
+      cell: (row) => bytes(row().bytes),
     },
     {
       key: "pushed",
@@ -1282,7 +1127,7 @@ function BucketPaths(props: {
       align: "right",
       width: "5.5rem",
       sortable: true,
-      cell: (row) => ago(row.pushed, props.now),
+      cell: (row) => ago(row().pushed, props.now),
     },
     {
       key: "reads",
@@ -1290,7 +1135,7 @@ function BucketPaths(props: {
       align: "right",
       width: "4rem",
       sortable: true,
-      cell: (row) => row.hits,
+      cell: (row) => row().hits,
     },
     /**
      * WHAT BUILT IT (cache 4.7). Two cells rather than one: a commit is a
@@ -1307,8 +1152,11 @@ function BucketPaths(props: {
       key: "commit",
       label: "commit",
       width: "5rem",
-      cell: (row) =>
-        row.commit === null ? null : <span title={row.commit}>{row.commit.slice(0, SHA_SHOWN)}</span>,
+      cell: (row) => (
+        <Show when={row().commit}>
+          {(commit) => <span title={commit()}>{commit().slice(0, SHA_SHOWN)}</span>}
+        </Show>
+      ),
     },
     {
       key: "run",
@@ -1316,19 +1164,22 @@ function BucketPaths(props: {
       width: "6rem",
       // THE SHELL SPELLS THE ADDRESS ({@link CacheFaceProps.runHref}): a run
       // id goes in and the board's own router hands back where it lives.
-      cell: (row) =>
-        row.run === null ? null : (
-          <a class="link" href={props.runHref(row.run)} title={row.run}>
-            {row.run}
-          </a>
-        ),
+      cell: (row) => (
+        <Show when={row().run}>
+          {(run) => (
+            <a class="link" href={props.runHref(run())} title={run()}>
+              {run()}
+            </a>
+          )}
+        </Show>
+      ),
     },
     {
       key: "wanted",
       label: "wanted",
       align: "right",
       width: "5.5rem",
-      cell: (row) => ago(row.wanted, props.now),
+      cell: (row) => ago(row().wanted, props.now),
     },
     /**
      * WHY IT IS STILL HERE, AND WHEN IT GOES (cache 4.9). Last, beside the
@@ -1344,15 +1195,18 @@ function BucketPaths(props: {
       key: "keptBy",
       label: "kept by",
       width: "11rem",
-      cell: (row) =>
-        row.keptBy === null ? null : (
-          <KeptByCell
-            keptBy={row.keptBy}
-            now={props.now}
-            grouped={row.versions > 1}
-            retentionDays={answeredRetention()}
-          />
-        ),
+      cell: (row) => (
+        <Show when={row().keptBy}>
+          {(keptBy) => (
+            <KeptByCell
+              keptBy={keptBy()}
+              now={props.now}
+              grouped={row().versions > 1}
+              retentionDays={answeredRetention()}
+            />
+          )}
+        </Show>
+      ),
     },
   ];
   /**
@@ -1398,18 +1252,6 @@ function BucketPaths(props: {
     setOpened(new Set<string>());
     setVersions(new Map());
   };
-  // A NEW QUESTION IS A NEW SET OF PACKAGES, and a new answer under each: the
-  // filter decides which versions count, so a list read under the old one is
-  // not this one's. A RETENTION CHANGE is the same: every version's `kept by`
-  // was read against the old number, and a package row re-read above a
-  // version that was not would say two things about one path.
-  createEffect(
-    on(
-      () => [props.bucket, filter(), retention()] as const,
-      forgetVersions,
-      { defer: true },
-    ),
-  );
 
   return (
     <Panel
@@ -1435,7 +1277,7 @@ function BucketPaths(props: {
           <button
             type="button"
             class="text-action"
-            aria-pressed={grouped()}
+            aria-pressed={grouped() ? "true" : "false"}
             onClick={() => setGrouped(!grouped())}
           >
             group by name
@@ -1448,28 +1290,26 @@ function BucketPaths(props: {
           <button
             type="button"
             class="text-action"
-            disabled={first.loading}
+            disabled={loading()}
             onClick={() => {
               // THE TABLE IS ONE READ: what the open packages' versions said
               // before the refresh goes with the pages it was read beside.
-              // (A sort click and the grouping switch keep them — they change
-              // which rows are on the page, not what any version says.)
               forgetVersions();
-              void refetch();
+              reread();
             }}
           >
-            {first.loading ? "reading…" : "refresh paths"}
+            {loading() ? "reading…" : "refresh paths"}
           </button>
         </>
       }
     >
-      {/* THE FIRST PAGE'S OWN REFUSAL, from the resource's VALUE — see the
-          fetcher: a rejection would be an unhandled one. */}
+      {/* THE FIRST PAGE'S OWN REFUSAL, from the read's VALUE — see `first`:
+          a rejection would throw at every reader. */}
       <Show when={refusal() ?? failure()}>
         {(message) => (
           <div class="panel-body">
             <Receipt tone="refused">{message()}</Receipt>
-            <button type="button" class="text-action" onClick={() => refetch()}>
+            <button type="button" class="text-action" onClick={reread}>
               try again
             </button>
           </div>
@@ -1480,7 +1320,7 @@ function BucketPaths(props: {
         fallback={
           <Show when={refusal() === null && failure() === null}>
             <p class="panel-body hint">
-              {first.loading
+              {loading()
                 ? "reading…"
                 : filter() === ""
                   ? "Nothing pushed to this bucket yet."
@@ -1497,6 +1337,7 @@ function BucketPaths(props: {
             label="paths"
             columns={columns}
             rows={rows()}
+            rowKey={pathKey}
             sorted={{ key: column(), descending: descending() }}
             onSort={(key) => sortBy(key as PathColumn)}
             under={(row) => versionsOf(row)}
@@ -1507,7 +1348,7 @@ function BucketPaths(props: {
       <Show when={next()}>
         {(after) => (
           <div class="panel-foot">
-            <Button disabled={loadingMore() || first.loading} onClick={() => more(after())}>
+            <Button disabled={loadingMore() || loading()} onClick={() => more(after())}>
               {loadingMore() ? "reading…" : `Show ${PATH_PAGE_SIZE} more`}
             </Button>
           </div>
@@ -1559,8 +1400,7 @@ function BucketPage(
   /** THE TOKEN JUST MINTED HERE, held by the page so the push block can show
    *  it in its one showing. It belongs to ONE bucket: opening another clears
    *  it rather than printing this bucket's secret under that one's name. */
-  const [minted, setMinted] = createSignal<Minted | null>(null);
-  createEffect(on(() => props.name, () => setMinted(null), { defer: true }));
+  const [minted, setMinted] = createResettingSignal<Minted | null>(() => [props.name], null);
 
   /** The bucket's row, from the same subscription the list reads. */
   const buckets = props.client.collections.buckets.use();
@@ -1586,7 +1426,7 @@ function BucketPage(
    * applies to it.
    */
   const clockWhile = (which: BucketTab): (() => number) =>
-    createMemo<number>((prev) => (shown() === which ? props.now : prev), props.now);
+    createMemo<number>((prev) => (shown() === which || prev === undefined ? props.now : prev));
   const pathsClock = clockWhile("Paths");
   const pinsClock = clockWhile("Pins");
 
@@ -1706,7 +1546,7 @@ function BucketPage(
                         class="tab"
                         id={`bucket-tab-${which}`}
                         aria-controls={`bucket-panel-${which}`}
-                        aria-selected={shown() === which}
+                        aria-selected={shown() === which ? "true" : "false"}
                         onClick={() => setListing(which)}
                       >
                         {which}
@@ -1781,7 +1621,7 @@ function BucketPage(
                         type="button"
                         role="tab"
                         class="tab"
-                        aria-selected={tab().name === where.name}
+                        aria-selected={tab().name === where.name ? "true" : "false"}
                         onClick={() => setTab(where)}
                       >
                         {where.name}
@@ -1909,60 +1749,26 @@ function Answer(props: { control: Control }): JSX.Element {
   );
 }
 
-/** A read that answers a value OR the sentence explaining why there is none —
- *  the same rule {@link FirstPage} keeps, for the same reason. */
-type Reading<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly message: string };
-
-/** What a READ on this page is: a value, the sentence saying why there is
- *  none, whether it is in flight, and the way to ask again. */
-interface Read<T> {
-  value: () => T | null;
-  fault: () => string | null;
-  loading: () => boolean;
-  refetch: () => void;
+/** What a gated read on this page asks with. */
+interface AdminQuestion {
+  readonly bucket: string;
+  readonly token: string;
 }
 
 /**
- * ONE SHAPE FOR EVERY GATED READ on this page — the tokens, the pins and the
- * dry run were three copies of it, and they had already drifted on the
- * decision that matters: WHEN to ask again. The key is `[bucket, token]`,
+ * THE QUESTION EVERY GATED READ ON THIS PAGE ASKS — the tokens, the pins and
+ * the dry run, each an `@odu/face/read` of it. The bucket AND the token,
  * because on a daemon with no door the root token is a box the local owner
- * fills AFTER the page draws, and a list keyed on the bucket alone shows "the
- * root token does not match" until it is reloaded. A refusal is a VALUE here,
- * never a rejection: a rejected resource is an unhandled rejection in Solid.
+ * fills AFTER the page draws, and a list asked on the bucket alone shows "the
+ * root token does not match" until it is reloaded. `null` while there is no
+ * credential to ask with: not asked, so not "reading". The read sends the
+ * token it was asked with, never one read again after.
  */
-function reading<T>(
-  key: () => string | null,
+function adminQuestion(
+  bucket: string,
   gate: Pick<AdminProps, "rootToken" | "armed">,
-  ask: (bucket: string) => Promise<T>,
-): Read<T> {
-  const [answer, { refetch }] = createResource(
-    () => {
-      const named = key();
-      if (named === null || !gate.armed()) return null;
-      return [named, gate.rootToken()] as const;
-    },
-    async ([bucket]): Promise<Reading<T>> => {
-      try {
-        return { ok: true, value: await ask(bucket) };
-      } catch (err) {
-        return { ok: false, message: refusalText(err) };
-      }
-    },
-  );
-  const held = createMemo<Reading<T> | undefined>(() => answer());
-  return {
-    value: () => {
-      const one = held();
-      return one !== undefined && one.ok ? one.value : null;
-    },
-    fault: () => {
-      const one = held();
-      return one === undefined || one.ok ? null : one.message;
-    },
-    loading: () => answer.loading,
-    refetch: () => void refetch(),
-  };
+): AdminQuestion | null {
+  return gate.armed() ? { bucket, token: gate.rootToken() } : null;
 }
 
 /** How a token's life reads, in one phrase. */
@@ -2007,8 +1813,11 @@ type TokenProps = AdminProps & {
 function BucketDomain(
   props: AdminProps & { name: string; domain: string | null; tunnelRow: boolean },
 ): JSX.Element {
-  const [typed, setTyped] = createSignal(props.domain ?? "");
-  createEffect(on(() => props.domain, (domain) => setTyped(domain ?? ""), { defer: true }));
+  /** The box, seeded from the bucket's domain and reset whenever THAT changes —
+   *  a memo of the domain, so the row republishing on every push leaves what
+   *  a person is typing alone. */
+  const served = createMemo(() => props.domain);
+  const [typed, setTyped] = createSignal(() => served() ?? "");
   const action = createControl(props.call);
   const apply = (domain: string | null): void => {
     action.run(
@@ -2074,10 +1883,11 @@ function BucketDomain(
 function BucketRetention(
   props: AdminProps & { name: string; retentionDays: number },
 ): JSX.Element {
-  const [typed, setTyped] = createSignal(String(props.retentionDays));
-  createEffect(
-    on(() => props.retentionDays, (days) => setTyped(String(days)), { defer: true }),
-  );
+  /** The box, seeded from the bucket's retention and reset whenever the
+   *  NUMBER changes — a memo, so the row republishing on every push leaves
+   *  what a person is typing alone. */
+  const held = createMemo(() => props.retentionDays);
+  const [typed, setTyped] = createSignal(() => String(held()));
   /** WHOLE NUMBERS ONLY, because this one field cannot be sent as typed: a box
    *  holding "" or "two weeks" fails the contract's own encoding and never
    *  reaches the row to be refused in words. The RANGE stays the row's — a
@@ -2137,29 +1947,6 @@ function BucketRetention(
 }
 
 /**
- * A MOVE IN PROGRESS, as one sentence (PLAN 2.8).
- *
- * The three states are three different things to be waiting for — the copy,
- * the moment the bucket changes hands, and the old copies going away — so the
- * sentence names which, rather than printing a bar that means "something is
- * happening". Exported and pure: the wording is pinned by a unit test, and
- * the panel below is then only the subscription.
- */
-export function migrationText(migration: CacheMigration): string {
-  const progress =
-    `${migration.copied} of ${migration.total} object${migration.total === 1 ? "" : "s"}` +
-    `, ${bytes(migration.bytes)}`;
-  switch (migration.state) {
-    case "copying":
-      return `Copying to ${migration.to}: ${progress}.`;
-    case "flipping":
-      return `Flipping to ${migration.to}: ${progress}.`;
-    default:
-      return `Deleting the old copies on the way to ${migration.to}: ${progress}.`;
-  }
-}
-
-/**
  * WHERE A BUCKET'S OBJECTS LIVE, changed — `bucket.migrate`.
  *
  * The one creation fact that used to be final. The cards are the stores this
@@ -2183,8 +1970,9 @@ function BucketMigrate(
   },
 ): JSX.Element {
   const stores = props.client.cells.stores.use();
-  const elsewhere = createMemo(() =>
-    (stores.value() ?? []).filter((one) => one.name !== props.store),
+  const elsewhere = createMemo(
+    () => (stores.value() ?? []).filter((one) => one.name !== props.store),
+    { equals: sameItems },
   );
   /** `null` until somebody picks: the first offered store is the card that
    *  starts chosen, and the pick survives a republish of the list. */
@@ -2227,14 +2015,15 @@ function BucketMigrate(
                   <fieldset class="toggles">
                     <legend>where to move it</legend>
                     <div class="form-pair">
-                      <For each={elsewhere()}>
+                      {/* Keyed by name, as the create form's stores are. */}
+                      <For each={elsewhere()} keyed={(one) => one.name}>
                         {(one) => (
                           <Choice
                             name="migrate-store"
-                            value={one.name}
-                            checked={target() === one.name}
-                            label={one.name}
-                            note={one.kind === "local" ? "this server's disk" : "an S3 store"}
+                            value={one().name}
+                            checked={target() === one().name}
+                            label={one().name}
+                            note={one().kind === "local" ? "this server's disk" : "an S3 store"}
                             onPick={(name) => setPicked(name)}
                           />
                         )}
@@ -2269,12 +2058,10 @@ function BucketTokens(props: TokenProps): JSX.Element {
   const setMinted = props.onMinted;
   const action = createControl(props.call);
 
-  const tokens = reading(
-    () => props.name,
-    props,
-    async (bucket) =>
-      (await props.call(props.client.procedures.token.list({ rootToken: props.rootToken(), bucket })))
-        .tokens,
+  const tokens = createRead(
+    () => adminQuestion(props.name, props),
+    async ({ bucket, token }) =>
+      (await props.call(props.client.procedures.token.list({ rootToken: token, bucket }))).tokens,
   );
   const listed = (): readonly CacheToken[] => tokens.value() ?? [];
 
@@ -2290,7 +2077,7 @@ function BucketTokens(props: TokenProps): JSX.Element {
       }),
       (answer) => {
         setMinted({ id: answer.facts.id, token: answer.token, scope: answer.facts.scope });
-        tokens.refetch();
+        tokens.reread();
         return expiry() === "never"
           ? `Minted a ${chosen} token for ${props.name}, with no expiry.`
           : `Minted a ${chosen} token for ${props.name}, expiring in ${expiry()} days.`;
@@ -2302,7 +2089,7 @@ function BucketTokens(props: TokenProps): JSX.Element {
       props.client.procedures.token.revoke({ rootToken: props.rootToken(), id }),
       () => {
         if (minted()?.id === id) setMinted(null);
-        tokens.refetch();
+        tokens.reread();
         return `Revoked ${id}.`;
       },
     );
@@ -2372,32 +2159,35 @@ function BucketTokens(props: TokenProps): JSX.Element {
             }
           >
             <ul class="tokens">
-              <For each={listed()}>
+              {/* Keyed by id: the list is read again after every mint and
+                  revoke, and a token still there keeps its row — and its
+                  revoke button. */}
+              <For each={listed()} keyed={(token) => token.id}>
                 {(token) => (
                   <li>
                     <span class="field">
                       <span>
-                        <code>{token.id}</code> <Tag>{token.scope}</Tag>
-                        <Show when={token.id === minted()?.id}>
+                        <code>{token().id}</code> <Tag>{token().scope}</Tag>
+                        <Show when={token().id === minted()?.id}>
                           {/* The one hued thing here: a token in its one
                               showing is a STATE of this page, not a property
                               of the token. */}
                           <Pill hue="amber">just minted</Pill>
                         </Show>
-                        <Show when={token.bucketGlob !== props.name}>
-                          <Tag>{token.bucketGlob}</Tag>
+                        <Show when={token().bucketGlob !== props.name}>
+                          <Tag>{token().bucketGlob}</Tag>
                         </Show>
                         {/* WHO MINTED IT, when anything said so (PLAN 4.1): a
                             run's own write token reads `run <id>`, which is
                             what tells an operator a credential they did not
                             issue is odu's and expires with its run. */}
-                        <Show when={token.label}>
+                        <Show when={token().label}>
                           {(label) => <Tag>{label()}</Tag>}
                         </Show>
                       </span>
-                      <span class="hint">{tokenLife(token, props.now)}</span>
+                      <span class="hint">{tokenLife(token(), props.now)}</span>
                     </span>
-                    <Show when={!token.revoked}>
+                    <Show when={!token().revoked}>
                       {/* A RAW BUTTON, because its accessible name has to name
                           WHICH token: a column of controls all called "revoke"
                           is a column a screen reader cannot tell apart, and the
@@ -2405,9 +2195,9 @@ function BucketTokens(props: TokenProps): JSX.Element {
                       <button
                         type="button"
                         class="text-action"
-                        aria-label={`revoke ${token.id}`}
+                        aria-label={`revoke ${token().id}`}
                         disabled={action.busy()}
-                        onClick={() => revoke(token.id)}
+                        onClick={() => revoke(token().id)}
                       >
                         revoke
                       </button>
@@ -2429,78 +2219,6 @@ function pathsOf(raw: string): string[] {
 }
 
 /**
- * WHAT A PIN'S NAME SAYS.
- *
- * A pin CI keeps current is named by the push action, never typed:
- * `<owner>/<repo>@<ref>/<system>`. That is three facts in one string, and a
- * flat list of forty of them is forty strings a person reads character by
- * character to find the one branch they care about. Split here so the page
- * can group by the repository and draw the ref and the system as what they
- * are.
- *
- * A name that is NOT that shape is a person's own (`release-1.2`), and it
- * keeps its whole name: inventing a repository for it would be a guess
- * printed as a fact.
- */
-export interface PinName {
-  /** `<owner>/<repo>`, or null for a hand-made pin. */
-  readonly repo: string | null;
-  /** The ref the push was on, or the whole name when there is no repo. */
-  readonly ref: string;
-  readonly system: string | null;
-}
-
-/**
- * SPLIT, NEVER MATCHED — and that is a security property, not a style.
- *
- * This was one regex with `.+` between the `@` and the last `/`. A pin name
- * arrives from the API, so it is input; CodeQL's `js/polynomial-redos` is
- * right that `!/!/!/!/…` makes that pattern backtrack quadratically, and a
- * bucket holding one hostile pin would hang the tab that listed it.
- *
- * A regex was buying nothing here. Three index scans answer the same
- * question in one pass of the string, and each shape check below is a
- * bounded test on a slice:
- *
- *   - the repo is everything before the FIRST `@`, and must be
- *     `<owner>/<name>` — exactly one slash, neither half empty;
- *   - the system is everything after the LAST `/` of the rest, and must look
- *     like a Nix double (`x86_64-linux`): hyphenated, no whitespace;
- *   - the ref is what is left between them, and MAY contain slashes
- *     (`release/2.0`), which is why the system is taken from the end.
- *
- * A name that fails any of them is somebody's own and keeps all of itself:
- * inventing a repository for `release-1.2` would be a guess printed as a
- * fact.
- */
-export function pinName(name: string): PinName {
-  const whole: PinName = { repo: null, ref: name, system: null };
-  const at = name.indexOf("@");
-  if (at <= 0) return whole;
-
-  const repo = name.slice(0, at);
-  const slash = repo.indexOf("/");
-  if (slash <= 0 || slash === repo.length - 1) return whole;
-  if (repo.indexOf("/", slash + 1) !== -1) return whole;
-  if (hasSpace(repo)) return whole;
-
-  const rest = name.slice(at + 1);
-  const last = rest.lastIndexOf("/");
-  if (last <= 0 || last === rest.length - 1) return whole;
-  const system = rest.slice(last + 1);
-  if (!system.includes("-") || hasSpace(system)) return whole;
-
-  return { repo, ref: rest.slice(0, last), system };
-}
-
-/** Whitespace, without a pattern: every check in {@link pinName} is a single
- *  pass, and a `\s` test is the one place a regex could creep back in. */
-function hasSpace(text: string): boolean {
-  for (const ch of text) if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") return true;
-  return false;
-}
-
-/**
  * `pin.create`, `pin.list` and `pin.delete` for this bucket.
  *
  * A pin holds its roots and whatever they reference inside this bucket
@@ -2512,12 +2230,10 @@ function BucketPins(props: AdminProps & { name: string; now: number }): JSX.Elem
   const [paths, setPaths] = createSignal("");
   const action = createControl(props.call);
 
-  const pins = reading(
-    () => props.name,
-    props,
-    async (bucket) =>
-      (await props.call(props.client.procedures.pin.list({ rootToken: props.rootToken(), bucket })))
-        .pins,
+  const pins = createRead(
+    () => adminQuestion(props.name, props),
+    async ({ bucket, token }) =>
+      (await props.call(props.client.procedures.pin.list({ rootToken: token, bucket }))).pins,
   );
   const listed = (): readonly CachePin[] => pins.value() ?? [];
 
@@ -2568,7 +2284,7 @@ function BucketPins(props: AdminProps & { name: string; now: number }): JSX.Elem
           ? `Pinned ${answer.name}: 1 path in its closure is kept from GC.`
           : `Pinned ${answer.name}: ${answer.rootPaths.length} paths in its closure are kept from GC.`;
       },
-      pins.refetch,
+      pins.reread,
     );
   };
   const unpin = (name: string): void => {
@@ -2580,7 +2296,7 @@ function BucketPins(props: AdminProps & { name: string; now: number }): JSX.Elem
       }),
       (answer) =>
         `Unpinned ${answer.name}; its closure is now retention's to collect like any other path.`,
-      pins.refetch,
+      pins.reread,
     );
   };
 
@@ -2604,17 +2320,17 @@ function BucketPins(props: AdminProps & { name: string; now: number }): JSX.Elem
         <button
           type="button"
           class="disclosure-summary"
-          aria-expanded={showing().has(closureKey(held))}
-          onClick={() => toggleRoots(closureKey(held))}
+          aria-expanded={showing().has(closureKey(held())) ? "true" : "false"}
+          onClick={() => toggleRoots(closureKey(held()))}
         >
           {/* THE REPOSITORY IS PART OF THE NAME, muted: two branches called
               `master` in one bucket are two different repositories, and a
               column that drops the owner says they are the same pin. */}
           <span class="name">
-            <Show when={pinName(held.name).repo}>
+            <Show when={pinName(held().name).repo}>
               {(repo) => <span class="muted">{repo()}@</span>}
             </Show>
-            {pinName(held.name).ref}
+            {pinName(held().name).ref}
           </span>
         </button>
       ),
@@ -2623,24 +2339,25 @@ function BucketPins(props: AdminProps & { name: string; now: number }): JSX.Elem
       key: "system",
       label: "system",
       width: "8rem",
-      cell: (held) => {
-        const system = pinName(held.name).system;
-        return system === null ? <span class="muted">—</span> : <code>{system}</code>;
-      },
+      cell: (held) => (
+        <Show when={pinName(held().name).system} fallback={<span class="muted">—</span>}>
+          {(system) => <code>{system()}</code>}
+        </Show>
+      ),
     },
     {
       key: "paths",
       label: "paths",
       align: "right",
       width: "4rem",
-      cell: (held) => held.rootPaths.length,
+      cell: (held) => held().rootPaths.length,
     },
     {
       key: "pinned",
       label: "pinned",
       align: "right",
       width: "5.5rem",
-      cell: (held) => ago(held.created, props.now),
+      cell: (held) => ago(held().created, props.now),
     },
     {
       // WHO MADE IT decides who may re-point it — and an administrator who
@@ -2650,7 +2367,7 @@ function BucketPins(props: AdminProps & { name: string; now: number }): JSX.Elem
       label: "by",
       align: "right",
       width: "5.5rem",
-      cell: (held) => (held.createdBy === "write" ? "a push" : "an admin"),
+      cell: (held) => (held().createdBy === "write" ? "a push" : "an admin"),
     },
     {
       key: "unpin",
@@ -2661,9 +2378,9 @@ function BucketPins(props: AdminProps & { name: string; now: number }): JSX.Elem
         <button
           type="button"
           class="text-action"
-          aria-label={`unpin ${held.name}`}
+          aria-label={`unpin ${held().name}`}
           disabled={action.busy()}
-          onClick={() => unpin(held.name)}
+          onClick={() => unpin(held().name)}
         >
           unpin
         </button>
@@ -2702,7 +2419,7 @@ function BucketPins(props: AdminProps & { name: string; now: number }): JSX.Elem
             type="button"
             class="text-action"
             disabled={pins.loading()}
-            onClick={pins.refetch}
+            onClick={pins.reread}
           >
             {pins.loading() ? "reading…" : "refresh pins"}
           </button>
@@ -2761,6 +2478,9 @@ function BucketPins(props: AdminProps & { name: string; now: number }): JSX.Elem
               label="pins"
               columns={columns}
               rows={listed()}
+              // By name: the list is read again after every change, and a
+              // re-pointed pin is the same row holding a new closure.
+              rowKey={(held) => held.name}
               note={rootsUnder}
             />
           </Show>
@@ -2807,6 +2527,7 @@ function BucketGc(
    *  DAYS to ask with, or a box this field cannot send at all — the
    *  contract's `Int` would fail to encode and never reach the row to be
    *  refused in words. The RANGE stays the row's: a negative travels. */
+  // Read again on every keystroke; `5` and `05` are the same answer.
   const asking = createMemo<{ kind: "own" } | { kind: "days"; days: number } | { kind: "bad" }>(
     () => {
       const typed = retention().trim();
@@ -2814,47 +2535,50 @@ function BucketGc(
       const parsed = Number(typed);
       return Number.isInteger(parsed) ? { kind: "days", days: parsed } : { kind: "bad" };
     },
+    { equals: sameFields },
   );
   /** THE DRY RUN IS ASKED FOR, NEVER TAKEN ON ARRIVAL: the key is null until
    *  the button is pressed, because at mount a daemon with no door has an
    *  empty root-token box and an eager plan would greet its local owner with
-   *  "the root token does not match" before they had typed anything. */
-  const [asked, setAsked] = createSignal(false);
-  /** WHAT THE ANSWER ON SCREEN IS AN ANSWER TO, not what the box says now —
-   *  which is why it is written when the plan LANDS. A second press is a
-   *  refetch of the same key, so the previous answer stays drawn for the
-   *  length of the round trip; writing this on the way out would hang the
-   *  new retention's sentence over the old retention's count. A refusal
-   *  leaves it where it was, beside the answer still on screen. */
-  const [answeredWith, setAnsweredWith] = createSignal<number | null>(null);
-  const plan = reading(
-    () => (asked() ? props.name : null),
-    props,
-    async (bucket) => {
-      const days = asking();
-      const override = days.kind === "days" ? days.days : null;
+   *  "the root token does not match" before they had typed anything.
+   *
+   *  Each press is a NEW question carrying the retention the box held at the
+   *  press, so the plan is asked per press and never per keystroke, and the
+   *  previous answer stays drawn for the length of the round trip. */
+  const [asked, setAsked] = createSignal<{ readonly override: number | null } | null>(null);
+  /** THE ANSWER CARRIES WHAT IT WAS ASKED WITH, so the sentence beside the
+   *  count can only ever be about that count: the retention a plan was taken
+   *  at is read off the plan, never off the box. */
+  const plan = createRead(
+    () => {
+      const press = asked();
+      const base = press === null ? null : adminQuestion(props.name, props);
+      // THE PRESS IS PART OF THE QUESTION, by identity: pressing again with the
+      // same retention is asking again.
+      return press === null || base === null ? null : { ...base, press };
+    },
+    async ({ bucket, token, press }) => {
       const answer = await props.call(
         props.client.procedures.gc.plan({
-          rootToken: props.rootToken(),
+          rootToken: token,
           bucket,
-          ...(override === null ? {} : { retentionDays: override }),
+          ...(press.override === null ? {} : { retentionDays: press.override }),
         }),
       );
-      setAnsweredWith(override);
-      return answer;
+      return { plan: answer, askedWith: press.override };
     },
   );
-  /** Ask for it: the button, and what a collection does to its own answer —
-   *  but only when somebody had asked, since a collection must not turn a
-   *  silent section into one. */
+  const answeredWith = (): number | null => plan.value()?.askedWith ?? null;
+  /** Ask for it, with the retention the box holds now: the button, and what
+   *  a collection does to its own answer. */
   const askAgain = (): void => {
-    if (!asked()) setAsked(true);
-    else plan.refetch();
+    const days = asking();
+    setAsked({ override: days.kind === "days" ? days.days : null });
   };
   /** This bucket's share of the plan. A plan that does not mention it has
    *  nothing to say about it, which is not the same as not having answered. */
   const next = (): CacheGcPlan["buckets"][number] | null =>
-    plan.value()?.buckets.find((row) => row.bucket === props.name) ?? null;
+    plan.value()?.plan.buckets.find((row) => row.bucket === props.name) ?? null;
   /** WHY THE LAST COLLECTION STOPPED, or null. A collection deletes in
    *  batches and a store may refuse one: what it did leave is the receipt
    *  above, and this is the row's own sentence for the rest. Written from the
@@ -2880,7 +2604,7 @@ function BucketGc(
       // WHATEVER THE COLLECTION ANSWERED, a plan somebody asked for is now a
       // guess — so it is asked again, and a section nobody asked stays quiet.
       () => {
-        if (asked()) plan.refetch();
+        if (asked() !== null) askAgain();
       },
     );
   };
@@ -2946,13 +2670,15 @@ function BucketGc(
                 </p>
                 <Show when={would().paths.length > 0}>
                   <ol class="paths">
-                    <For each={would().paths}>
+                    {/* Keyed by store path: every press asks again, and a
+                        path both answers name keeps its line. */}
+                    <For each={would().paths} keyed={(path) => path.storePath}>
                       {(path) => (
                         <li>
-                          <code class="path">{path.storePath}</code>
+                          <code class="path">{path().storePath}</code>
                           <span class="fact-line bucket-facts">
-                            <span>{bytes(path.bytes)}</span>
-                            <span>wanted {ago(path.lastWanted, props.now)}</span>
+                            <span>{bytes(path().bytes)}</span>
+                            <span>wanted {ago(path().lastWanted, props.now)}</span>
                           </span>
                         </li>
                       )}
@@ -3000,9 +2726,11 @@ function BucketDelete(
   // would hide the sentence that says what to do about it. `done()` is the OK
   // arm alone.
   createEffect(
-    on(action.done, (message) => {
-      if (message !== null) props.onDeleted();
-    }, { defer: true }),
+    () => ({ message: action.done(), onDeleted: props.onDeleted }),
+    ({ message, onDeleted }) => {
+      if (message !== null) onDeleted();
+    },
+    { defer: true },
   );
   const remove = (): void => {
     if (!confirmed()) return;

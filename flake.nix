@@ -25,6 +25,16 @@
   outputs = { self, bun2nix, ... }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" "x86_64-darwin" ];
+      oduFor = { pkgs, b2n }: import ./default.nix {
+        inherit pkgs b2n;
+        selfFlake = self.outPath;
+        # The commit this build is OF, when there is one. Absent for a dirty
+        # tree, and absent is the honest answer there: a build identity that
+        # named a commit whose tree it was not built from would be worse
+        # than none, because a supervisor compares builds to decide whether
+        # to recycle a running daemon.
+        selfRev = self.rev or null;
+      };
       eachSystem = f: builtins.listToAttrs (map
         (system:
           let pkgs = import ./nix/nixpkgs.nix { inherit system; };
@@ -40,16 +50,7 @@
     {
       packages = eachSystem ({ pkgs, b2n }:
         let
-          odu = import ./default.nix {
-            inherit pkgs b2n;
-            selfFlake = self.outPath;
-            # The commit this build is OF, when there is one. Absent for a dirty
-            # tree, and absent is the honest answer there: a build identity that
-            # named a commit whose tree it was not built from would be worse
-            # than none, because a supervisor compares builds to decide whether
-            # to recycle a running daemon.
-            selfRev = self.rev or null;
-          };
+          odu = oduFor { inherit pkgs b2n; };
         in
         {
           inherit (odu) odu odu-runner web-ui agent-flake-source;
@@ -58,6 +59,13 @@
           # regenerates the lockfile-derived nix expression.
           bun2nix = b2n.bun2nix;
         });
+      # THE DEVELOPMENT-BUILD ODU, for the `e2e-web-solid-dev` lane alone: the
+      # same package serving the board on Solid's development runtime. Under
+      # `legacyPackages`, not `packages`, because the cache workflow builds and
+      # pushes every package and no user installs this one.
+      legacyPackages = eachSystem ({ pkgs, b2n }: {
+        inherit (oduFor { inherit pkgs b2n; }) odu-solid-dev;
+      });
       # THE NIXOS MODULE, for a host that runs the board, its CI and its cache
       # as one service. `odu` is an alias of `default` because a flake input
       # reads better spelled either way and there is exactly one module.

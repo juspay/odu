@@ -7,7 +7,7 @@
  * applies here, and applies harder: a mis-compiled view in one row is one
  * broken screen, a mis-compiled `Button` is every control in the application.
  *
- * Solid's JSX is a compile target, not a call convention. `babel-preset-solid`
+ * Solid's JSX is a compile target, not a call convention. `@solidjs/babel-plugin`
  * turns `<p class="n">{props.count}</p>` into a cloned `<template>` plus ONE
  * effect for the one dynamic binding; the component function runs exactly
  * once. Hand the same file to a generic JSX transform — Bun's built-in one,
@@ -19,11 +19,12 @@
  * screenshot; what it loses is the caret in a field, the focus ring on a
  * button, and the scroll position of a log pane a person was reading.
  *
- * The presets are reached through `createRequire` because neither ships type
- * declarations, and a `.d.ts` shim here would be a shipped-looking file that
- * is really a build-tool detail. They are the ROOT's build-time toolchain, not
- * this package's closure — which is why `closure.test.ts` still pins this
- * package's dependencies at exactly `effect` and `solid-js`.
+ * The compiler is reached through `createRequire` because neither it nor the
+ * TypeScript preset ships type declarations, and a `.d.ts` shim here would be
+ * a shipped-looking file that is really a build-tool detail. They are the
+ * ROOT's build-time toolchain, not this package's closure — which is why
+ * `closure.test.ts` pins this package's dependencies at exactly
+ * `@solidjs/web`, `effect` and `solid-js`.
  */
 
 import { readFileSync } from "node:fs";
@@ -38,23 +39,22 @@ const babel = require_("@babel/core") as {
     options: Record<string, unknown>,
   ) => { code?: string | null } | null;
 };
-const solidPreset: unknown = require_("babel-preset-solid");
+const solidPlugin: unknown = require_("@solidjs/babel-plugin");
 const typescriptPreset: unknown = require_("@babel/preset-typescript");
 
 const SRC = import.meta.dirname;
 
-/** THE SAME presets, in the same order, as `scripts/build-web-ui.ts`. Two
- *  spellings of one toolchain is a drift that goes quiet — so if this list and
- *  that one ever disagree, this suite is checking a compiler nothing ships. */
+/** THE SAME plugin and preset, in the same places, as
+ *  `scripts/build-web-ui.ts`. Two spellings of one toolchain is a drift that
+ *  goes quiet — so if this and that ever disagree, this suite is checking a
+ *  compiler nothing ships. */
 function compile(source: string, filename: string): string {
   const out = babel.transformSync(source, {
     filename,
     babelrc: false,
     configFile: false,
-    presets: [
-      [typescriptPreset, { isTSX: true, allExtensions: true }],
-      [solidPreset, {}],
-    ],
+    plugins: [[solidPlugin, {}]],
+    presets: [[typescriptPreset, { isTSX: true, allExtensions: true }]],
   });
   const code = out?.code;
   if (code == null) throw new Error(`the Solid compiler produced nothing for ${filename}`);
@@ -72,8 +72,8 @@ describe("the Solid compiler that builds the shared primitives", () => {
     // `template` is dom-expressions' clone-a-parsed-fragment helper. Its
     // presence is the signature of the DOM-mode Solid transform; its absence
     // means some other transform ran.
-    expect(code, `${view} compiled without a solid-js/web import`).toContain(
-      'from "solid-js/web"',
+    expect(code, `${view} compiled without an @solidjs/web import`).toContain(
+      'from "@solidjs/web"',
     );
     expect(code, `${view} produced no template to clone`).toContain("_$template(");
     // The tell of a generic React-shaped transform. It would bundle and
@@ -88,7 +88,7 @@ describe("the Solid compiler that builds the shared primitives", () => {
     // through, and `disabled` is the binding that matters: read once in the
     // component body, a control that becomes busy stays pressable until
     // something else happens to re-render the page. The Solid transform puts
-    // it in an `effect`, which is what makes it track.
+    // it in an `effect`'s compute, which is what makes it track.
     const code = compile(readFileSync(join(SRC, "ui.tsx"), "utf-8"), "ui.tsx");
     const start = code.indexOf("function Button(props)");
     expect(start, "ui.tsx no longer compiles a Button component").toBeGreaterThan(-1);

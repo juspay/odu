@@ -4,8 +4,8 @@
  * A CI run that has spent four minutes on a builder should not be thrown away
  * because a laptop changed wifi networks. Holding the link open through it is
  * not available: ssh's own keepalive ends a silent link at ~40s, and the link's
- * own keep-alive at 60–65s (see `LINK_LIVENESS` in `surfaceRemoteOpts.ts` for
- * who ends a link and when). The runner is ephemeral by design — it dies with
+ * own keep-alive at 60–65s (see `surfaceRemoteOpts.ts`'s header for who ends
+ * a link and when). The runner is ephemeral by design — it dies with
  * the pipe, and that death is what frees the venue flock and reaps the recipe
  * process trees. So survival is the coordinator's job, after the fact: claim
  * another venue and start a new lane over the nodes the dead one had not

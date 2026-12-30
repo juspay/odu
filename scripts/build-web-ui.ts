@@ -12,7 +12,7 @@
  *
  * The plugin is Solid's compiler, and it is not optional. `packages/web-ui` is
  * written in Solid JSX — the conventional way to write a Solid app — and Solid's
- * JSX is a COMPILE TARGET rather than a call convention: `babel-preset-solid`
+ * JSX is a COMPILE TARGET rather than a call convention: `@solidjs/babel-plugin`
  * turns each element into a cloned `<template>` plus one effect per dynamic
  * binding, which is where the fine-grained updates come from. Bun's own built-in
  * JSX transform would happily consume the same files and emit `jsx(Component,
@@ -22,18 +22,23 @@
  * defence is structural — the loader below claims every `.tsx` file, so no
  * `.tsx` in this app can reach Bun's transform by accident.
  *
- * Usage:  bun scripts/build-web-ui.ts [<distDir>]
+ * The build has a MODE, and the caller states it: `NODE_ENV=production` or
+ * `NODE_ENV=development` (see `mode` below).
+ *
+ * Usage:  NODE_ENV=production bun scripts/build-web-ui.ts [<distDir>]
  */
 
 import { buildSurfaceClient, type SurfaceClientExtraAsset } from "@kolu/surface-app/bun";
 import { transformAsync } from "@babel/core";
-import solid from "babel-preset-solid";
+import solid from "@solidjs/babel-plugin";
 import typescript from "@babel/preset-typescript";
 import type { BunPlugin } from "bun";
 import { existsSync } from "node:fs";
-import { readFile, readdir } from "node:fs/promises";
+import { readFile, readdir, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { SOLID_OBSERVE_GLOBAL } from "../packages/web-ui/src/solidDiagnostics.ts";
+import { attributionStrings, solidDevManifest, solidDists } from "./solid-dev-manifest.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, "..");
@@ -42,6 +47,39 @@ const clientDir = join(repoRoot, "packages", "web-ui", "src");
  *  and the two typefaces it names. Read from the package that owns them. */
 const faceDir = join(repoRoot, "packages", "face", "src");
 const distDir = resolve(process.argv[2] ?? join(repoRoot, "packages", "web-ui", "dist"));
+
+/**
+ * WHICH SOLID THE PAGE CARRIES, stated by the caller and read once.
+ *
+ * `Bun.build` resolves a package's `development` export condition unless
+ * `NODE_ENV=production` is in THIS PROCESS's environment when it starts, and
+ * it inlines `process.env.NODE_ENV` into the bundle as a literal. Assigning
+ * `process.env.NODE_ENV` from inside this script changes neither, so the mode
+ * cannot be chosen here; it can only be read. Unset meant Solid's development
+ * runtime, silently, and that is what the board shipped until the mode was
+ * stated. So the two values are the only two answers, and anything else —
+ * unset included — stops the build before it bundles a page in a mode nobody
+ * named.
+ *
+ * THE TWO BUILDS DIFFER IN THAT AND NOTHING ELSE. `production` is the page
+ * odu ships (`.#web-ui`). `development` is the page `e2e-web-solid-dev` drives
+ * (`.#web-ui-solid-dev`, served by `odu-solid-dev`): Solid's development
+ * runtime, the compiler's `dev` output (component and binding names, source
+ * locations), and `solid-dev.json` at the dist's root — the manifest that
+ * turns the harness's check on (`packages/web-acceptance/support/solidDev.ts`).
+ */
+const mode = process.env.NODE_ENV;
+if (mode !== "production" && mode !== "development") {
+  throw new Error(
+    `build-web-ui: NODE_ENV is ${mode === undefined ? "unset" : JSON.stringify(mode)} — ` +
+      'set it to "production" (the page odu ships) or "development" (Solid\'s ' +
+      "development build, with its diagnostics). Bun picks Solid's build from " +
+      "this variable as the process starts, so it must come from the caller.",
+  );
+}
+
+/** Where the development page's manifest sits, at the dist's root. */
+const MANIFEST_FILE = "solid-dev.json";
 
 /**
  * THE TYPEFACES, FROM NIXPKGS — never from a font CDN.
@@ -149,12 +187,13 @@ function commentsClose(css: string): boolean {
 /**
  * Solid's JSX compiler, as a `Bun.build` loader.
  *
- * `@babel/preset-typescript` first and `babel-preset-solid` second: the TS
- * preset strips the annotations while LEAVING the JSX alone (`isTSX`), and the
- * Solid preset is what turns that JSX into templates and effects. Both are
- * pinned exactly in the root manifest — this is the compiler that decides
- * whether the shipped page is fine-grained, and a patch release of it is not a
- * thing to discover in production.
+ * `@solidjs/babel-plugin` is a PLUGIN and `@babel/preset-typescript` a
+ * PRESET, and Babel runs plugins before presets: the Solid plugin turns the
+ * JSX into templates and effects, and the TS preset (`isTSX`, so it parses the
+ * JSX rather than rejecting it) strips the annotations. Both are pinned
+ * exactly in the root manifest — this is the compiler that decides whether the
+ * shipped page is fine-grained, and a patch release of it is not a thing to
+ * discover in production.
  *
  * `babelrc`/`configFile` are off: the compile a developer gets and the compile
  * the Nix derivation gets must be the same one, and a `.babelrc` anywhere above
@@ -172,10 +211,10 @@ const solidJsx: BunPlugin = {
         // Inline, so Bun's own `linked` sourcemap for the bundle points back at
         // the `.tsx` a person wrote rather than at babel's output.
         sourceMaps: "inline",
-        presets: [
-          [typescript, { isTSX: true, allExtensions: true }],
-          [solid, {}],
-        ],
+        // `dev` is the development page's: names and source locations for
+        // the diagnostics Solid's development runtime reports.
+        plugins: [[solid, { dev: mode === "development" }]],
+        presets: [[typescript, { isTSX: true, allExtensions: true }]],
       });
       if (out?.code == null) {
         // A silent pass-through here is the exact failure this plugin exists to
@@ -305,8 +344,76 @@ for (const [name, predicted] of fontHrefs) {
   }
 }
 
+/** Every emitted `.js` file under `dir`, as text. */
+async function emittedScripts(dir: string): Promise<{ file: string; text: string }[]> {
+  const found: { file: string; text: string }[] = [];
+  for (const entry of await readdir(dir, { withFileTypes: true, recursive: true })) {
+    if (!entry.isFile() || !entry.name.endsWith(".js")) continue;
+    const file = join(entry.parentPath, entry.name);
+    found.push({ file, text: await readFile(file, "utf-8") });
+  }
+  return found;
+}
+
+// THE STRINGS, READ OUT OF THE RUNTIME THIS PAGE WAS BUNDLED FROM — for both
+// pages: the development one ships them, and both are checked against them.
+// The two typed ones (the attribution engine's code and its enable option) are
+// held to the installed engine by the same module before either is used.
+const dists = solidDists(join(repoRoot, "packages", "web-ui"));
+const manifest = solidDevManifest(dists);
+const attribution = attributionStrings(dists);
+
+// THE DEVELOPMENT PAGE'S MANIFEST, at the root of its dist: what the harness
+// keys on, and the global it subscribes through. Serving it is what turns the
+// check on, and only this build writes it.
+if (mode === "development") {
+  await writeFile(
+    join(distDir, MANIFEST_FILE),
+    `${JSON.stringify({ ...manifest, observeGlobal: SOLID_OBSERVE_GLOBAL }, null, 2)}\n`,
+  );
+}
+
+// THE MODE, CHECKED ON WHAT WAS EMITTED. The mode above is what the caller
+// asked for; this is what Bun actually resolved and what the page carries. A
+// shipped page carrying the development runtime, the diagnostics channel or
+// the engine ships Solid's warnings, its slower paths and its bookkeeping to
+// every user, and nothing about the page looks different; a development page
+// missing any of them is a lane that reports nothing for having no channel.
+// Either fails here.
+{
+  const scripts = await emittedScripts(distDir);
+  const strings = [
+    { what: "Solid's development runtime", text: manifest.marker },
+    { what: "the diagnostics channel's global", text: SOLID_OBSERVE_GLOBAL },
+    { what: "Solid's attribution engine", text: attribution.code },
+    { what: "the attribution engine's enable call", text: attribution.option },
+  ];
+  for (const { what, text } of strings) {
+    const carrying = scripts.filter((script) => script.text.includes(text));
+    if (mode === "production" && carrying.length > 0) {
+      throw new Error(
+        `build-web-ui: the production page carries ${what} ("${text}" in ` +
+          `${carrying.map(({ file }) => relative(distDir, file)).join(", ")}).`,
+      );
+    }
+    if (mode === "development" && carrying.length === 0) {
+      throw new Error(
+        `build-web-ui: the development page does not carry ${what} (no "${text}" in any emitted script).`,
+      );
+    }
+  }
+  // A production dist built into a reused directory can still hold a
+  // development build's manifest.
+  if (mode === "production" && existsSync(join(distDir, MANIFEST_FILE))) {
+    throw new Error(
+      `build-web-ui: the production dist carries ${MANIFEST_FILE} — the harness would turn its ` +
+        "Solid check on against a shipped page.",
+    );
+  }
+}
+
 process.stdout.write(
-  `odu web-ui → ${distDir}\n  entry ${report.jsHref}\n  styles ${report.assetHrefs.styles}\n`,
+  `odu web-ui (${mode}) → ${distDir}\n  entry ${report.jsHref}\n  styles ${report.assetHrefs.styles}\n`,
 );
 for (const asset of report.assets) {
   const best = Math.min(

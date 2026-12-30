@@ -63,7 +63,7 @@ the board did not already hold.
 
 Two properties the fence checks rather than this file promising:
 
-- every `.tsx` here compiles with the app's pinned Solid presets
+- every `.tsx` here compiles with the app's pinned Solid compiler
   (`src/face/compile.test.ts`);
 - no file of this package outside a root of the daemon's walk imports another
   row outside a declared door.

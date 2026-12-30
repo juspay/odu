@@ -13,8 +13,8 @@
  *   - the machine or the network gone silently → ssh's keepalive gives up, or
  *     kolu's link keep-alive fails the parked pulse → lost fires;
  *   - a busy machine that answers late → nothing: a pulse with no answer yet
- *     decides nothing. Who ends a link, and when, is written once at
- *     `LINK_LIVENESS` in `surfaceRemoteOpts.ts`.
+ *     decides nothing. Who ends a link, and when, is written once in
+ *     `surfaceRemoteOpts.ts`'s header.
  *
  * `localhost` is never leased — the checkout socket already serializes local
  * runs, and there is no remote agent to dial for the lock.
@@ -46,7 +46,6 @@ import type { ResolveRunnerDrv } from "./runnerFlake";
 import { type TimeoutOpts, withTimeout } from "../common/withTimeout";
 import { runUnary } from "../common/effectEdge";
 import {
-  LINK_LIVENESS,
   lineLogger,
   localhostSpawnEnv,
   pinLaneFace,
@@ -108,7 +107,7 @@ const PIN_CEILING_MS = envNumber("ODU_LEASE_PIN_CEILING_MS", 45 * 60_000, 1);
  *  own: one still unanswered stays in flight, the ticks after it skip, and only
  *  its answer or its failure decides anything. A machine that is merely busy
  *  answers late and keeps its lease; one that is really gone fails the parked
- *  pulse when kolu's link keep-alive ends the link (see `LINK_LIVENESS`). */
+ *  pulse when kolu's link keep-alive ends the link (see `surfaceRemoteOpts.ts`). */
 const LEASE_PULSE_MS = 2_000;
 
 export interface LeaseIdentity {
@@ -132,7 +131,7 @@ export interface LeaseHandle {
    * is ours; `false` when it is not, when the question fails, or when the
    * lease is lost while it waits. A slow answer is waited for — no stopwatch
    * of odu's own; a really gone machine ends the link under the question (see
-   * `LINK_LIVENESS`). Burst acquisition calls this after all cold
+   * `surfaceRemoteOpts.ts`). Burst acquisition calls this after all cold
    * provisioning has completed, before committing a fixed shard total: it
    * closes the gap where a lease died while the batch waited for another cold
    * candidate and would still have been counted in TOTAL. */
@@ -490,7 +489,6 @@ export async function tryClaim(
       }),
     initialConnection: "probing",
     label: `lease:${shortHost(host)}`,
-    liveness: LINK_LIVENESS,
     // makeSession takes a structured Logger (kolu#1876+); adapt the line sink.
     log: sink.log,
   });
@@ -579,8 +577,8 @@ export async function tryClaim(
           },
           // A FAILED pulse is the machine lost, not a blip to swallow: when
           // kolu's link keep-alive ends a silent link, the failing calls on it
-          // are the only report — the session itself keeps saying
-          // `connected` (see `LINK_LIVENESS`).
+          // can land before the session's `disconnected` does, and whichever
+          // arrives first decides (see `surfaceRemoteOpts.ts`).
           () => markLost(),
         )
         .finally(() => {
@@ -647,7 +645,6 @@ export async function probeHost(
       }),
     initialConnection: "probing",
     label: `lease-probe:${shortHost(host)}`,
-    liveness: LINK_LIVENESS,
     log: sink.log,
   });
 

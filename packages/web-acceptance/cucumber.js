@@ -10,6 +10,7 @@
  */
 
 import { workerCount } from "./support/parallelism.js";
+import { retryBudget } from "./support/retry.js";
 
 // Unset: derived from the machine. `CUCUMBER_PARALLEL` is the override,
 // including `=1` for a serial run. See support/parallelism.js for the cap and
@@ -33,8 +34,9 @@ const tags = process.env.CUCUMBER_TAGS || "not @skip";
 
 // Scenario retry budget. OFF by default, and off in CI too unless somebody sets
 // it: a retry that hides a reproducible failure is worse than a red run, and
-// these scenarios drive real coordinators whose failures are usually real.
-const retry = parseInt(process.env.CUCUMBER_RETRY || "0", 10);
+// these scenarios drive real coordinators whose failures are usually real. The
+// Solid development-build lane refuses one outright (support/retry.js).
+const retry = retryBudget();
 
 export const ui = {
   // THE PROFILE'S DEFAULT PATHS, which is two trees: this package's own

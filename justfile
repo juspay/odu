@@ -63,14 +63,27 @@ e2e-cli: install
 # prints its own help with status 0, which reads as a passing leg that ran no
 # tests at all.
 e2e-web: install
+    just _e2e-web-suite .#odu
+
+# The same browser suite against `odu-solid-dev` — the board on Solid's
+# DEVELOPMENT runtime — where a scenario whose pages raise any Solid finding
+# fails (packages/web-acceptance/README.md). CI's twin is `ci::e2e-web-solid-dev`.
+# Narrow it like the suite: `just e2e-web-solid-dev features/loopback.feature`.
+e2e-web-solid-dev *features: install
+    ODU_E2E_SOLID_DEV=1 just _e2e-web-suite .#odu-solid-dev {{ features }}
+
+# The body every browser recipe shares — these two and CI's `ci::e2e-web` and
+# `ci::e2e-web-solid-dev`.
+[private]
+_e2e-web-suite package *features:
     #!/usr/bin/env bash
     set -euo pipefail
-    odu="$(nix build .#odu --no-link --print-out-paths --accept-flake-config)/bin/odu"
+    odu="$(nix build {{ package }} --no-link --print-out-paths --accept-flake-config)/bin/odu"
     # Warm the store path every fixture run will realise, so the first scenario
     # pays a lookup rather than a build.
     nix build .#odu-runner --no-link --accept-flake-config
     cd packages/web-acceptance
-    ODU_BIN="$odu" {{ nix_shell_e2e }} bun run test
+    ODU_BIN="$odu" {{ nix_shell_e2e }} bun run test {{ features }}
 
 # Run odu from THIS checkout, as a package: `just run -- run --no-strict biome`.
 #

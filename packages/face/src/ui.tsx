@@ -25,10 +25,11 @@
  * disposes a branch's computations the first time its condition goes false,
  * and a child built once and handed over as a value is re-inserted DEAD when
  * the condition comes back true. In JSX that hazard is the compiler's problem
- * — `<Show>`'s children compile to a `get children()` accessor — which is why
- * nothing here takes a prebuilt element where a branch is meant.
+ * — a `<Show>`'s branch compiles to a thunk the condition runs again each
+ * time it turns true — which is why nothing here takes a prebuilt element
+ * where a branch is meant.
  *
- * **Solid's JSX is a compile target.** `babel-preset-solid` turns each element
+ * **Solid's JSX is a compile target.** `@solidjs/babel-plugin` turns each element
  * into a cloned `<template>` plus one effect per dynamic binding; Bun's own
  * JSX transform would emit `jsx(Component, props)` calls and silently give you
  * a React-shaped render where every component re-runs and every signal inside
@@ -36,7 +37,8 @@
  * `.tsx` in the repo so that cannot happen by accident.
  */
 
-import { createEffect, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
+import { type Accessor, createEffect, createSignal, For, onCleanup, Show } from "solid-js";
+import type { JSX } from "@solidjs/web";
 
 /**
  * THE FIVE SEMANTIC HUES — the vocabulary every coloured thing on this page
@@ -86,7 +88,8 @@ export type ButtonProps = {
    * otherwise carried only by a colour, and a colour is not readable by
    * assistive tech, by a keyboard user's ear, or by a test. Absent — the
    * common case — emits no attribute at all: `aria-pressed="false"` on a plain
-   * action button would announce it as an unpressed toggle.
+   * action button would announce it as an unpressed toggle. Present, it is
+   * written as the string `"true"` or `"false"`.
    */
   pressed?: boolean;
 } & ButtonAction;
@@ -112,8 +115,9 @@ export function Button(props: ButtonProps): JSX.Element {
       title={props.title}
       value={props.value}
       // `undefined` REMOVES the attribute and `false` writes `"false"`, which
-      // is exactly the distinction `pressed` above is about.
-      aria-pressed={props.pressed}
+      // is exactly the distinction `pressed` above is about. The strings are
+      // spelled out because Solid removes an attribute given a bare `false`.
+      aria-pressed={props.pressed === undefined ? undefined : props.pressed ? "true" : "false"}
       onClick={props.onClick}
     >
       {props.children}
@@ -180,7 +184,7 @@ export function TextInput(props: {
       class="input"
       value={props.value}
       placeholder={props.placeholder}
-      spellcheck={false}
+      spellcheck="false"
       autocapitalize="off"
       autocorrect="off"
       onInput={(event) => props.onValue(event.currentTarget.value)}
@@ -215,7 +219,7 @@ export function SearchInput(props: {
         aria-label={props.label}
         value={props.value}
         placeholder={props.placeholder}
-        spellcheck={false}
+        spellcheck="false"
         autocapitalize="off"
         autocorrect="off"
         onInput={(event) => props.onValue(event.currentTarget.value)}
@@ -400,6 +404,12 @@ export function KeyValue(props: {
  * draws the same six cells rather than a second grammar; a `note` is one
  * full-width row under them, which is where "reading…", a refusal, or "the
  * newest 20 of 105" belongs.
+ *
+ * ROWS ARE KEYED BY THE CALLER (`rowKey`), sub-rows too. Every table here is
+ * a list sent again whole — a re-read, a publish — so a row keyed by its
+ * object would be drawn anew each time, and the control a person had focused
+ * in it would go with it. Keyed, a row stays and its cells update in place:
+ * each cell gets its row as an accessor and reads it where it draws it.
  */
 export interface TableColumn<T> {
   /** Also the sort key this header asks for, when `sortable`. */
@@ -410,12 +420,18 @@ export interface TableColumn<T> {
   /** A fixed width. The column that gives none takes what is left. */
   readonly width?: string;
   readonly sortable?: boolean;
-  readonly cell: (row: T) => JSX.Element;
+  /** What the cell draws. The row is an accessor: read it inside the JSX
+   *  that draws each fact, so a row sent again updates the fact rather than
+   *  drawing the cell anew. */
+  readonly cell: (row: Accessor<T>) => JSX.Element;
 }
 
 export function Table<T>(props: {
   columns: ReadonlyArray<TableColumn<T>>;
   rows: readonly T[];
+  /** What identifies a row, across the lists the caller sends — sub-rows
+   *  included. */
+  rowKey: (row: T) => string;
   class?: string;
   label?: string;
   /** Which column the rows arrived ordered by, and which way. */
@@ -431,7 +447,7 @@ export function Table<T>(props: {
     if (props.sorted.key !== column.key) return "none";
     return props.sorted.descending ? "descending" : "ascending";
   };
-  const cells = (row: T): JSX.Element => (
+  const cells = (row: Accessor<T>): JSX.Element => (
     <For each={props.columns}>
       {(column) => <td class={column.align === "right" ? "right" : undefined}>{column.cell(row)}</td>}
     </For>
@@ -473,17 +489,17 @@ export function Table<T>(props: {
         </tr>
       </thead>
       <tbody>
-        <For each={props.rows}>
+        <For each={props.rows} keyed={(row) => props.rowKey(row)}>
           {(row) => (
             <>
               <tr class="table-row">{cells(row)}</tr>
-              <For each={props.under?.(row) ?? []}>
+              <For each={props.under?.(row()) ?? []} keyed={(under) => props.rowKey(under)}>
                 {(under) => <tr class="table-sub-row">{cells(under)}</tr>}
               </For>
-              <Show when={props.note?.(row)}>
+              <Show when={props.note?.(row())}>
                 {(note) => (
                   <tr class="table-note">
-                    <td colSpan={props.columns.length}>{note()}</td>
+                    <td colspan={props.columns.length}>{note()}</td>
                   </tr>
                 )}
               </Show>
@@ -513,11 +529,14 @@ export interface Fact {
 export function Facts(props: { items: readonly Fact[] }): JSX.Element {
   return (
     <span class="facts-line">
-      <For each={props.items}>
+      {/* Keyed by position: a caller's facts are a fixed sequence written
+          inline, so each read of `items` builds every object again, and the
+          fact at a place is the same fact with a new value. */}
+      <For each={props.items} keyed={false}>
         {(fact) => (
-          <span class={fact.muted === true ? "fact muted" : "fact"}>
-            <Show when={fact.label}>{(label) => <span class="fact-label">{label()}</span>}</Show>
-            {fact.value}
+          <span class={fact().muted === true ? "fact muted" : "fact"}>
+            <Show when={fact().label}>{(label) => <span class="fact-label">{label()}</span>}</Show>
+            {fact().value}
           </span>
         )}
       </For>
@@ -544,7 +563,7 @@ export function Disclosure(props: {
       <button
         type="button"
         class="disclosure-summary"
-        aria-expanded={props.open}
+        aria-expanded={props.open ? "true" : "false"}
         onClick={() => props.onToggle()}
       >
         {/* THE CARET IS DECORATION, and it has to be an ELEMENT to say so.
@@ -657,19 +676,20 @@ export function LaneStrip(props: {
         <span class="lane-strip-label">{props.label}</span>
       </Show>
       <span class="lane-cells">
-        <For each={props.cells}>
+        {/* Keyed by position: a cell is one node, the nodes keep their order,
+            and the cells are built again whole on every update — so the cell
+            at a place stays and takes the new status. */}
+        <For each={props.cells} keyed={false}>
           {(cell) => (
             <span
               role="img"
-              aria-label={cell.label}
-              title={cell.label}
+              aria-label={cell().label}
+              title={cell().label}
               class={[
                 "cell",
-                cell.hue === null ? "hue-grey" : `hue-${cell.hue}`,
-                cell.skipped === true ? "cell-skipped" : "",
-              ]
-                .filter((one) => one !== "")
-                .join(" ")}
+                cell().hue === null ? "hue-grey" : `hue-${cell().hue}`,
+                { "cell-skipped": cell().skipped === true },
+              ]}
             />
           )}
         </For>
@@ -760,19 +780,22 @@ export function Confirm(props: {
   onClose: () => void;
 }): JSX.Element {
   let dialog: HTMLDialogElement | undefined;
-  createEffect(() => {
-    const el = dialog;
-    if (el === undefined) return;
-    // Guarded both ways: `showModal()` on an already-open dialog throws, and
-    // `close()` on a shut one fires a second `close` event. The verdict is
-    // cleared on the way IN, so a dialog opened a second time cannot answer
-    // with the button somebody pressed the first time.
-    if (props.open && !el.open) {
-      el.returnValue = "";
-      el.showModal();
-    }
-    if (!props.open && el.open) el.close();
-  });
+  createEffect(
+    () => props.open,
+    (open) => {
+      const el = dialog;
+      if (el === undefined) return;
+      // Guarded both ways: `showModal()` on an already-open dialog throws, and
+      // `close()` on a shut one fires a second `close` event. The verdict is
+      // cleared on the way IN, so a dialog opened a second time cannot answer
+      // with the button somebody pressed the first time.
+      if (open && !el.open) {
+        el.returnValue = "";
+        el.showModal();
+      }
+      if (!open && el.open) el.close();
+    },
+  );
   return (
     <dialog
       class="confirm"
@@ -829,8 +852,7 @@ export function Receipt(props: {
 }): JSX.Element {
   return (
     <p
-      class="receipt"
-      classList={{ "receipt-bad": props.tone === "refused" }}
+      class={["receipt", { "receipt-bad": props.tone === "refused" }]}
       role={props.tone === "refused" ? "alert" : "status"}
     >
       <span class="receipt-text">{props.children}</span>

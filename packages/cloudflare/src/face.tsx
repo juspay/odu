@@ -14,16 +14,17 @@
  */
 
 import { ago } from "@odu/cordis/format";
-import { refusalText } from "@odu/face/refusal";
+import { createRead } from "@odu/face/read";
+import { sameItems } from "@odu/face/same";
 import type { SurfaceClient } from "@kolu/surface/solid";
+import type { JSX } from "@solidjs/web";
 import type { Effect } from "effect";
-import { createMemo, createResource, For, Show, type JSX } from "solid-js";
+import { createMemo, For, Show } from "solid-js";
 import { PageHead, Panel, Pill, Tag, type StatusHue } from "@odu/face/ui";
 import {
   OFF_TUNNEL,
   oduCloudflareSurface,
   type CloudflareRoute,
-  type CloudflareStatus,
   type CloudflareTunnel,
   type RouteState,
   type TunnelState,
@@ -37,10 +38,6 @@ export interface CloudflareFaceProps {
   now: number;
   call: <A>(effect: Effect.Effect<A, unknown>) => Promise<A>;
 }
-
-type Reading =
-  | { readonly ok: true; readonly status: CloudflareStatus }
-  | { readonly ok: false; readonly message: string };
 
 /** One row's state, in the words the row uses. */
 function routeText(route: CloudflareRoute): string {
@@ -79,24 +76,23 @@ function tunnelHue(state: TunnelState): StatusHue {
 
 export function TunnelFace(props: CloudflareFaceProps): JSX.Element {
   // THE MOUNTED QUESTION: a status read fails with an unknown verb when the row
-  // is not served, which is exactly "Cloudflare is not configured here".
-  const [first] = createResource(async (): Promise<Reading> => {
-    try {
-      return { ok: true, status: await props.call(props.client.procedures.status.read()) };
-    } catch (err) {
-      return { ok: false, message: refusalText(err) };
-    }
-  });
+  // is not served, which is exactly "Cloudflare is not configured here". Asked
+  // once, when the page opens (`@odu/face/read`); the refusal is an answer.
+  const first = createRead(() => props.call(props.client.procedures.status.read()));
+  const served = (): boolean => first.value() !== null;
   const tunnel = props.client.cells.tunnel.use();
   const held = props.client.collections.routes.use();
-  const routes = createMemo<CloudflareRoute[]>(() => {
-    const out: CloudflareRoute[] = [];
-    for (const key of held.keys()) {
-      const row = held.byKey(key)?.();
-      if (row !== undefined) out.push(row);
-    }
-    return out.sort((left, right) => left.domain.localeCompare(right.domain));
-  });
+  const routes = createMemo<CloudflareRoute[]>(
+    () => {
+      const out: CloudflareRoute[] = [];
+      for (const key of held.keys()) {
+        const row = held.byKey(key)?.();
+        if (row !== undefined) out.push(row);
+      }
+      return out.sort((left, right) => left.domain.localeCompare(right.domain));
+    },
+    { equals: sameItems },
+  );
   const tunnelOf = (): CloudflareTunnel => tunnel.value() ?? OFF_TUNNEL;
 
   /**
@@ -131,7 +127,7 @@ export function TunnelFace(props: CloudflareFaceProps): JSX.Element {
         title="Tunnel"
         sub="One Cloudflare tunnel for this server, carrying the names its buckets answer on."
         actions={
-          <Show when={first()?.ok === true && made()}>
+          <Show when={served() && made()}>
             <Pill hue={tunnelHue(tunnelOf().state)}>connector {tunnelOf().state}</Pill>
           </Show>
         }
@@ -140,10 +136,10 @@ export function TunnelFace(props: CloudflareFaceProps): JSX.Element {
           gets the dashed empty panel every other "nothing here" on this board
           gets rather than a stray grey line under the title. */}
       <Show
-        when={first()?.ok === true}
+        when={served()}
         fallback={
           <p class="empty">
-            {first.loading
+            {first.loading()
               ? "reading…"
               : "Cloudflare is not configured on this server — set ODU_CLOUDFLARE_API_TOKEN_FILE (services.odu.cloudflare.apiTokenFile) and restart."}
           </p>
@@ -207,22 +203,24 @@ export function TunnelFace(props: CloudflareFaceProps): JSX.Element {
             }
           >
             <ol class="paths">
-              <For each={routes()}>
+              {/* Keyed by domain: a route's row is published again whenever
+                  its state moves, and the name it carries is the row. */}
+              <For each={routes()} keyed={(route) => route.domain}>
                 {(route) => (
                   <li>
-                    <code class="path">{route.domain}</code>
+                    <code class="path">{route().domain}</code>
                     <span class="fact-line bucket-facts">
-                      <Pill hue={routeHue(route.state)}>{routeText(route)}</Pill>
+                      <Pill hue={routeHue(route().state)}>{routeText(route())}</Pill>
                       {/* THE BUCKET IS A PROPERTY, not a verdict, so it is a
                           square grey tag and never a hue. The server's own
                           origin has no bucket to name and says so in words. */}
                       <Show
-                        when={route.bucket}
+                        when={route().bucket}
                         fallback={<span>the server itself</span>}
                       >
                         {(bucket) => <Tag>{bucket()}</Tag>}
                       </Show>
-                      <span>{ago(route.updated, props.now)}</span>
+                      <span>{ago(route().updated, props.now)}</span>
                     </span>
                   </li>
                 )}

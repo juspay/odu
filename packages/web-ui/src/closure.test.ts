@@ -41,6 +41,8 @@ const EXPECTED_DEPENDENCIES = [
   // no row, so the shell may name it without naming a row through it.
   "@odu/face",
   "@odu/service-client",
+  // The DOM runtime: `render`, and what every compiled view imports.
+  "@solidjs/web",
   "effect",
   "solid-js",
 ];

@@ -7,6 +7,7 @@ does.
 
 ```sh
 just e2e-web                             # everything, browsers and binary included
+just e2e-web-solid-dev                   # the same, on Solid's development build
 just e2e                                 # this suite and e2e-cli, both
 
 # or, once inside the e2e shell:
@@ -57,6 +58,49 @@ with the sentence that fixes it:
 version (never a caret), and it must equal what the pinned nixpkgs carries. Move
 the two together or not at all.
 
+## The Solid check
+
+`ci::e2e-web-solid-dev` runs this whole suite a second time, against
+`.#odu-solid-dev`: the same odu, serving the board built on Solid's
+development runtime ([web-ui](../web-ui/README.md#built-by-one-call)). There, a
+scenario whose pages raise **any** Solid finding fails, naming each one — its
+code, grade, source location, owner path, node, the scenario and the step that
+were running, and a stack when Solid gave no location. `support/solidDev.ts`
+holds the whole check; kolu's `ci::e2e` lane is its model.
+
+**The server turns it on, not a flag.** `BeforeAll` asks the loopback service
+for `/solid-dev.json`. A development dist answers it with the strings its own
+Solid runtime prints — the diagnostic footer, the plain-warning prefixes, and
+the global the page puts its `OBSERVE` channel on — and the harness then
+fetches the scripts the shell names and requires one to carry that footer. A
+shipped dist answers the page shell, and the check stays off. Every context a
+scenario opens (the operator-mint one too) gets a Playwright binding and an
+init script that subscribes to the channel before the page runs; the console
+is read alongside.
+
+- Every channel event fails the scenario, at `info`, `warn`, `error` or no
+  grade, unless the allow list names it.
+- A console line starting with a Solid warning prefix fails it.
+- A console line carrying the footer is the event's own console copy: listed
+  apart and not counted again. Footers with no event at all fail — the channel
+  is not reaching the harness.
+
+The verdict is thrown from an `After` hook that runs after the teardown one,
+so a failing scenario still gets its screenshot and gives back its world.
+
+**The allow list is empty.** `SOLID_ALLOWED` names a finding by code and node,
+and a row must state what outside Solid's graph the code reads — layout, focus
+or time — because only a fact no signal holds makes a finding the cost of
+measuring rather than a defect. A finding without one is fixed where it is
+raised.
+
+**`ODU_E2E_SOLID_DEV=1` is the lane's assertion.** With it, a server that
+serves no manifest fails `BeforeAll` — a lane that drove the shipped page would
+otherwise pass for having nothing to report — and a `CUCUMBER_RETRY` above 0 is
+refused (`support/retry.js`), because a retry can only hide a finding. Any
+other value of the flag is refused too. `solidDev.test.ts` pins those decisions
+at unit speed.
+
 ## Arranging a run, versus acting on one
 
 Starting a run through `run_start` is **arrangement**: a scenario about the retry
@@ -90,17 +134,20 @@ the shell.
 ```
 cucumber.js               the one profile (`ui`), and its five knobs
 support/parallelism.js    how many workers, and why the cap is 2 here
+support/retry.js          the retry budget, and the lane that refuses one
+support/solidDev.ts       the Solid check: when it is on, what fails a scenario
 support/browser.ts        the one Chromium argv, and why each flag is in it
 support/service.ts        the packaged odu, its private world, and the fixtures
 support/authWorld.ts      the worlds a tag can declare, and the sign-in flow
 support/githubStub.ts     a GitHub small enough to be one file, for the door
 support/corpus.ts         the per-worker cache of runs scenarios only read
 support/world.ts          the typed World: page, service, ledgers, locators
-support/hooks.ts          lifecycle, the two gates, screenshots, teardown
+support/hooks.ts          lifecycle, the gates, the Solid watch, teardown
 features/*.feature        the SHELL: the wire, the keyboard, a narrow viewport
 step_definitions/*.ts     the shared vocabulary every feature speaks
 runner.test.ts            the suite is handed to bun, not to a node shebang
 pins.test.ts              the playwright pin is exact and matches nixpkgs
+solidDev.test.ts          what fails a scenario, and what turns the check on
 
 ../cache/e2e/             the cache's five scenarios, and its CLI test
 ../ci/e2e/                the run views' six features

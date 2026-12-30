@@ -4,12 +4,9 @@ set working-directory := '..'
 
 nix_shell := if env('IN_NIX_SHELL', '') != '' { '' } else { 'nix develop --accept-flake-config -c' }
 
-# The default devshell has no browsers; use the e2e shell unless they are present.
-nix_shell_e2e := if env('PLAYWRIGHT_BROWSERS_PATH', '') != '' { '' } else { 'nix develop .#e2e --accept-flake-config -c' }
-
 [parallel]
 [metadata("ci")]
-default: typecheck unit fmt nix agent-flake-nix e2e-cli e2e-web bun-nix-fresh nixos-module website
+default: typecheck unit fmt nix agent-flake-nix e2e-cli e2e-web e2e-web-solid-dev bun-nix-fresh nixos-module website
 
 install:
     {{ nix_shell }} bun install --frozen-lockfile
@@ -30,13 +27,19 @@ unit: install
 e2e-cli: install nix
     {{ nix_shell }} bun run test:e2e-cli
 
+# The browser suite on the SHIPPED page: the odu a person installs.
 e2e-web: install nix
-    #!/usr/bin/env bash
-    set -euo pipefail
-    odu="$(nix build .#odu --no-link --print-out-paths --accept-flake-config)/bin/odu"
-    nix build .#odu-runner --no-link --accept-flake-config
-    cd packages/web-acceptance
-    ODU_BIN="$odu" {{ nix_shell_e2e }} bun run test
+    just _e2e-web-suite .#odu
+
+# THE SAME SUITE ON SOLID'S DEVELOPMENT BUILD: `odu-solid-dev` serves the board
+# on Solid's development runtime, and a scenario whose pages raise any Solid
+# finding fails (packages/web-acceptance/README.md). `ODU_E2E_SOLID_DEV=1` is
+# the lane's assertion that it got that build — a shipped one fails the suite
+# before its first scenario — and it refuses a retry budget, because a retry
+# can only hide a finding. The package is `legacyPackages`, so it is built here
+# with `--no-link` and pushed nowhere.
+e2e-web-solid-dev: install nix
+    ODU_E2E_SOLID_DEV=1 just _e2e-web-suite .#odu-solid-dev
 
 # THE NIXOS MODULE, booted: two VMs, a real nginx, a real `nix copy` through it.
 #

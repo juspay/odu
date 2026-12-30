@@ -105,7 +105,7 @@ import { cacheRowRecord, readCacheStores, storeConfigMessage } from "@odu/cache/
 import { CACHE_NARRATION } from "@odu/cache/surface";
 import type { RowNeeds } from "@odu/service-client/surface";
 import { BucketDomains, type Row } from "@odu/cordis/services";
-import { readStarter } from "./starter";
+import { readStarter, unreadableStarter } from "./starter";
 import { installUnhandledGuard } from "./unhandled";
 import {
   assertPackaged,
@@ -598,8 +598,12 @@ async function foregroundWeb(opts: {
   upgrade: boolean;
   json: boolean;
 }): Promise<number> {
-  // FIRST, before anything awaits (see `./starter`).
-  const starter = readStarter();
+  // `serveWebService` makes this refusal for every caller; this one makes it
+  // FIRST, because reading the starter needs `ODU_OSFACTS_BIN`, which the
+  // refusal names. Both are synchronous, so nothing awaits in between.
+  assertPackaged();
+  // FIRST of the rest, before anything awaits (see `./starter`).
+  const starter = readStarter(readProcessIdentity);
   const log = foregroundLogger();
   if (starter.kind === "gone") {
     log.warn(
@@ -608,6 +612,10 @@ async function foregroundWeb(opts: {
         "`odu web --background` leaves a service running",
     );
     return 0;
+  }
+  if (starter.kind === "unreadable") {
+    process.stderr.write(`${unreadableStarter("odu web", starter)}\n`);
+    return 1;
   }
   const origin = serviceOrigin();
   if (opts.upgrade) {
@@ -631,7 +639,7 @@ async function foregroundWeb(opts: {
     log,
     stopOn: ["SIGINT", "SIGTERM"],
     lifetime:
-      starter.kind === "parent" ? { kind: "boundToPid", pid: starter.pid } : { kind: "forever" },
+      starter.kind === "parent" ? { kind: "boundToPid", run: starter.run } : { kind: "forever" },
     onHeld: async (pid) => {
       const running = await readService(origin);
       process.stderr.write(

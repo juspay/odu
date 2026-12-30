@@ -17,6 +17,10 @@
  *     throw is a white tab.
  */
 
+// FIRST, before any module of the app evaluates: on the development build it
+// hands Solid's diagnostics channel to the page and enables the attribution
+// engine (see the module).
+import "./solidDiagnosticsExpose";
 import { reloadForUpdate } from "@kolu/surface-app/lifecycle";
 import { connectSurfaces } from "@kolu/surface-app/solid";
 import { AUTH_KEY, oduAuthSurface } from "@odu/auth/surface";
@@ -25,8 +29,9 @@ import { CLOUDFLARE_KEY, oduCloudflareSurface } from "@odu/cloudflare/surface";
 import { readDoor, readRows } from "@odu/cordis/services";
 import { CI_ROW, oduServiceSurface } from "@odu/service-client/surface";
 import { createSignal } from "solid-js";
-import { render } from "solid-js/web";
-import { App, doorAfterAnswer, type DoorState } from "./app";
+import { render } from "@solidjs/web";
+import { App } from "./app";
+import { doorAfterAnswer, type DoorState } from "./session";
 
 const root = document.getElementById("odu");
 if (root === null) {

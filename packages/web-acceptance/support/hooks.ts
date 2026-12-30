@@ -37,10 +37,26 @@
  * `AfterAll` stops the service BEFORE closing the browser. A Chromium still
  * holding a socket to a live daemon is a `close()` that never returns, and
  * cucumber then never reaches its summary — a hung leg rather than a red one.
+ *
+ * ## The Solid check
+ *
+ * On a server built on Solid's development runtime (`e2e-web-solid-dev`), a
+ * scenario whose pages raise any Solid finding fails — see `./solidDev.ts`.
+ * The server is asked once, in {@link BeforeAll}; every context a scenario
+ * opens is watched before its first page; and the verdict is thrown from an
+ * `After` hook defined before the teardown one, so it runs after it.
  */
 
-import { After, AfterAll, Before, BeforeAll, setDefaultTimeout, Status } from "@cucumber/cucumber";
-import { chromium, type Browser } from "playwright";
+import {
+  After,
+  AfterAll,
+  Before,
+  BeforeAll,
+  BeforeStep,
+  setDefaultTimeout,
+  Status,
+} from "@cucumber/cucumber";
+import { chromium, type Browser, type BrowserContext } from "playwright";
 import { createRequire } from "node:module";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -67,6 +83,15 @@ import {
   type Service,
 } from "./service.ts";
 import { startCloudflareStub, type CloudflareStub } from "./cloudflareStub.ts";
+import {
+  type PageDiagnostic,
+  SOLID_DIAGNOSTIC_BINDING,
+  type SolidDevCheck,
+  solidDevCheckFor,
+  solidObserveInitScript,
+  solidVerdict,
+  stampDiagnostic,
+} from "./solidDev.ts";
 import { OduWorld, RUN_SETUP_TIMEOUT, STEP_TIMEOUT } from "./world.ts";
 
 setDefaultTimeout(STEP_TIMEOUT);
@@ -93,6 +118,35 @@ let service: Service | undefined;
 let github: GithubStub | undefined;
 /** Where the App's client secret file lives for this worker. */
 let secretDir: string | undefined;
+/** The Solid check, asked once per worker of the loopback service: present
+ *  on a development-build server, absent on a shipped one. */
+let solidCheck: SolidDevCheck | undefined;
+
+/**
+ * WATCH ONE CONTEXT FOR SOLID, before its first page exists: the binding the
+ * init script hands each finding to, the init script itself, and every page's
+ * console. Each finding is stamped with the scenario and step that were
+ * running, and lands on `world`. Nothing on a shipped build.
+ */
+async function watchSolid(context: BrowserContext, world: OduWorld): Promise<void> {
+  const check = solidCheck;
+  if (check === undefined) return;
+  await context.exposeBinding(SOLID_DIAGNOSTIC_BINDING, (_source, event: PageDiagnostic) => {
+    world.solidEvents.push(
+      stampDiagnostic(event, { scenario: world.scenarioName, step: world.currentStep }),
+    );
+  });
+  await context.addInitScript(solidObserveInitScript(check.manifest.observeGlobal));
+  // `page` fires for `newPage()` as well as for a window a page opens, so one
+  // listener watches every document of the context, once.
+  context.on("page", (page) => {
+    page.on("console", (message) => {
+      const text = message.text();
+      if (check.isFooter(text)) world.solidFooters.push(text);
+      else if (check.isWarning(text)) world.solidWarnings.push(text);
+    });
+  });
+}
 
 /** The loopback world: unchanged from what every scenario has always used. */
 async function loopbackService(odu: string): Promise<Service> {
@@ -151,7 +205,7 @@ async function tunnelService(odu: string): Promise<Service> {
  */
 let operatorToken: string | undefined;
 
-async function operator(odu: string, world: Service): Promise<string> {
+async function operator(odu: string, world: Service, scenario: OduWorld): Promise<string> {
   if (operatorToken !== undefined) return operatorToken;
   if (browser === undefined || github === undefined) {
     throw new Error("web-acceptance: no browser or stub to mint the operator");
@@ -181,6 +235,9 @@ async function operator(odu: string, world: Service): Promise<string> {
   github.mode = { ...DEFAULT_STUB_MODE, login: OPERATOR_LOGIN };
   const context = await browser.newContext({ baseURL: world.origin });
   try {
+    // The mint drives the board too, so what Solid says there is the
+    // scenario's that asked for the operator.
+    await watchSolid(context, scenario);
     const page = await context.newPage();
     await page.goto(new URL("/auth/github", world.origin).href, {
       waitUntil: "domcontentloaded",
@@ -274,6 +331,14 @@ BeforeAll({ timeout: RUN_SETUP_TIMEOUT }, async () => {
   // Started eagerly for the suite that has always run against it; the door's
   // world is the one started on demand, because most scenarios never need it.
   service = await loopbackService(odu);
+  // THE SOLID CHECK, asked once of the loopback service: every world of this
+  // worker runs the same odu, so its answer is theirs too. On the lane
+  // (`ODU_E2E_SOLID_DEV=1`) a shipped build fails here, before any scenario.
+  solidCheck = await solidDevCheckFor(service.origin);
+});
+
+BeforeStep(function (this: OduWorld, { pickleStep }) {
+  this.currentStep = pickleStep.text;
 });
 
 Before({ timeout: RUN_SETUP_TIMEOUT }, async function (this: OduWorld, scenario) {
@@ -289,10 +354,11 @@ Before({ timeout: RUN_SETUP_TIMEOUT }, async function (this: OduWorld, scenario)
   const world = await worldFor(odu, identity);
   this.identity = identity;
   this.signInLogin = STUB_LOGIN;
+  this.scenarioName = scenario.pickle.name;
   if (identity.kind === "signed-in") {
     // THE ROLE IS GRANTED BY AN OWNER, not by the root token: that token's one
     // job was bootstrapping `OPERATOR_LOGIN`, above.
-    const token = await operator(odu, world);
+    const token = await operator(odu, world, this);
     const granted = oduCli(
       world,
       [
@@ -321,13 +387,13 @@ Before({ timeout: RUN_SETUP_TIMEOUT }, async function (this: OduWorld, scenario)
   this.stub = github;
   github.mode = { login: STUB_LOGIN, orgMember: true, teamMember: true, expires: false };
   this.service = world;
-  this.scenarioName = scenario.pickle.name;
 
   const narrow = scenario.pickle.tags.some((tag) => tag.name === "@narrow");
   this.context = await browser.newContext({
     viewport: narrow ? { ...NARROW } : { ...DESKTOP },
     baseURL: world.origin,
   });
+  await watchSolid(this.context, this);
   this.page = await this.context.newPage();
 
   this.errors = [];
@@ -361,6 +427,23 @@ Before({ timeout: RUN_SETUP_TIMEOUT }, async function (this: OduWorld, scenario)
   // AND LAST, so the sign-in's own navigation is one of the requests and its
   // own page errors are this scenario's.
   if (identity.kind === "signed-in") await signIn(this);
+});
+
+// THE SOLID VERDICT: a scenario whose pages raised a Solid finding fails,
+// naming each (`./solidDev.ts`). Defined BEFORE the teardown hook below because
+// Cucumber runs `After` hooks in reverse order of definition, so this runs
+// last: the screenshot and the teardown still happen when it throws. On a
+// shipped build nothing was collected and it has nothing to say.
+After(function (this: OduWorld) {
+  const verdict = solidVerdict({
+    events: this.solidEvents,
+    warnings: this.solidWarnings,
+    footers: this.solidFooters,
+    pageErrors: this.errors,
+  });
+  if (verdict === undefined) return;
+  if (verdict.fails) throw new Error(verdict.words);
+  process.stdout.write(`[worker ${workerId()}] ${verdict.words}\n`);
 });
 
 After({ timeout: RUN_SETUP_TIMEOUT }, async function (this: OduWorld, scenario) {

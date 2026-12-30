@@ -24,7 +24,8 @@
  * held equal by a test rather than by a comment.
  */
 
-import { createSignal, type JSX } from "solid-js";
+import { createSignal } from "solid-js";
+import type { JSX } from "@solidjs/web";
 
 /** `system` follows `prefers-color-scheme`; the other two pin it. */
 export type Theme = "system" | "light" | "dark";

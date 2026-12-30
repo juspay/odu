@@ -22,7 +22,7 @@
  */
 
 import { describe, expect, it } from "bun:test";
-import { fleetLine, venueNote, venueSource } from "./ops";
+import { fleetLine, venueNote, venueSource } from "./venues";
 import type { VenueRow } from "./types";
 
 const NOW = 1_700_000_000_000;

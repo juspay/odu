@@ -20,8 +20,9 @@ const MANIFEST = JSON.parse(
 
 const DECLARED = Object.keys(MANIFEST.dependencies ?? {});
 
-/** Pinned: the control's signals and the type of what it runs. */
-const EXPECTED_DEPENDENCIES = ["effect", "solid-js"];
+/** Pinned: the control's signals, the DOM runtime every compiled component
+ *  imports, and the type of what a control runs. */
+const EXPECTED_DEPENDENCIES = ["@solidjs/web", "effect", "solid-js"];
 
 /** Nothing hydrated: a control needs no surface framework, only an `Effect`
  *  to run through the shell's edge. */

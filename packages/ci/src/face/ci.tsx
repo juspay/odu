@@ -17,10 +17,13 @@
 import type { SurfaceClient } from "@kolu/surface/solid";
 import type { SurfaceReadout } from "@kolu/surface/solid";
 import { refusalText } from "@odu/face/refusal";
+import { createResettingSignal } from "@odu/face/reset";
+import { sameFields, sameItems } from "@odu/face/same";
 import { formatLogKey, parseLogKey } from "@odu/service-client/logKey";
 import { logHasMore, LOG_TAIL_BYTES } from "@odu/service-client/surface";
 import { type oduServiceSurface } from "@odu/service-client/surface";
 import { boardTally, checkoutRoots, newestFirst } from "@odu/service-client/board";
+import type { JSX } from "@solidjs/web";
 import type { Effect } from "effect";
 import {
   createEffect,
@@ -28,12 +31,9 @@ import {
   createSignal,
   mapArray,
   Match,
-  on,
   onCleanup,
-  Show,
   Switch,
   type Accessor,
-  type JSX,
 } from "solid-js";
 import { Board } from "./board";
 import { type FollowedPage, requestId } from "./format";
@@ -177,7 +177,8 @@ export function ciAmbient(client: CiClient): CiAmbient {
     // says to treat as a set rather than a list. The order itself is
     // `@odu/service-client/board`'s, so every reader of a board sorts alike.
     return newestFirst(out);
-  });
+    // The same rows in the same order are the same list, compared by item.
+  }, { equals: sameItems });
 
   // ── one subscription per checkout ──
   //
@@ -187,7 +188,7 @@ export function ciAmbient(client: CiClient): CiAmbient {
   // and paints the answers; it does not re-derive any of it from `rows`.
   //
   // `mapArray` keys the subscriptions by checkout path, so a new checkout opens
-  // ONE stream and the others are left alone — an `Index`-shaped re-subscribe
+  // ONE stream and the others are left alone — a re-subscribe keyed by position
   // on every catalog tick would reopen every one of them four times a second.
   const checkoutSubs = createMemo(
     mapArray(
@@ -198,16 +199,21 @@ export function ciAmbient(client: CiClient): CiAmbient {
       }),
     ),
   );
-  const checkouts = createMemo<CheckoutFrame[]>(() => {
-    const out: CheckoutFrame[] = [];
-    for (const { sub } of checkoutSubs()) {
-      const frame = sub();
-      // A checkout whose first frame has not landed yet is not an empty
-      // checkout, so it is absent from the list rather than an empty row.
-      if (frame !== undefined) out.push(frame);
-    }
-    return out;
-  });
+  const checkouts = createMemo<CheckoutFrame[]>(
+    () => {
+      const out: CheckoutFrame[] = [];
+      for (const { sub } of checkoutSubs()) {
+        const frame = sub();
+        // A checkout whose first frame has not landed yet is not an empty
+        // checkout, so it is absent from the list rather than an empty row.
+        if (frame !== undefined) out.push(frame);
+      }
+      return out;
+    },
+    // Built again whenever the subscriptions move; the same frames are the
+    // same list.
+    { equals: sameItems },
+  );
   /**
    * The checkouts the service could not be read for.
    *
@@ -218,29 +224,43 @@ export function ciAmbient(client: CiClient): CiAmbient {
    * `repoRoot`, which is why the path is held beside the subscription rather
    * than recovered from the reading that did not arrive.
    */
-  const unreadable = createMemo<{ repoRoot: string; message: string }[]>(() => {
-    const out: { repoRoot: string; message: string }[] = [];
-    for (const { repoRoot, sub } of checkoutSubs()) {
-      const failure = sub.error();
-      if (failure !== undefined) out.push({ repoRoot, message: String(failure) });
-    }
-    return out;
-  });
+  const unreadable = createMemo<{ repoRoot: string; message: string }[]>(
+    () => {
+      const out: { repoRoot: string; message: string }[] = [];
+      for (const { repoRoot, sub } of checkoutSubs()) {
+        const failure = sub.error();
+        if (failure !== undefined) out.push({ repoRoot, message: String(failure) });
+      }
+      return out;
+    },
+    // Built again whenever a checkout is added or a subscription moves; the
+    // same failures are the same list.
+    {
+      equals: (a, b) =>
+        a.length === b.length && a.every((one, index) => sameFields(one, b[index])),
+    },
+  );
   /** The run each checkout STANDS FOR — what the board shows, and so what the
    *  tab counts. */
-  const standingFor = createMemo<RunRow[]>(() => {
-    const out: RunRow[] = [];
-    for (const checkout of checkouts()) {
-      if (checkout.latest !== null) out.push(checkout.latest.run);
-    }
-    return out;
-  });
+  const standingFor = createMemo<RunRow[]>(
+    () => {
+      const out: RunRow[] = [];
+      for (const checkout of checkouts()) {
+        if (checkout.latest !== null) out.push(checkout.latest.run);
+      }
+      return out;
+    },
+    { equals: sameItems },
+  );
 
   return {
     rows,
     checkouts,
     unreadable,
-    tally: createMemo(() => boardTally(standingFor())),
+    // Two numbers, built again on every checkout frame whether they moved or
+    // not: compared by value, so the tab's title and the count beside "Runs"
+    // move when a count does.
+    tally: createMemo(() => boardTally(standingFor()), { equals: sameFields }),
     rowOf: (runId) => runs.byKey(runId)?.(),
   };
 }
@@ -254,8 +274,9 @@ export function CiFace(props: CiFaceProps): JSX.Element {
   //
   // BUILT ELSEWHERE, because the page needs these facts whether or not it is
   // drawing them: the tab counts runs while a person reads buckets. See
-  // `ciAmbient` above.
-  const { rows, checkouts, unreadable } = props.ambient;
+  // `ciAmbient` above. Read through `props` at each use (the JSX below),
+  // never taken apart here: the shell hands the monitor in from a reactive
+  // branch.
 
   // ── the selected run ──
   const runId = createMemo(() => {
@@ -339,8 +360,19 @@ export function CiFace(props: CiFaceProps): JSX.Element {
    * the MCP face for a choice that costs one click to make again.
    *
    * The CHOICE is held raw; {@link stream} below is what anything reads.
+   *
+   * A DIFFERENT NODE OPENS ON ITS RECIPE. The stream is a lens on one
+   * subject, so a new subject gets the default lens: somebody who read one
+   * node's push log and then clicked the failure below it is asking about
+   * that node's work, not about its upload. So the choice is a signal that
+   * resets to `recipe` whenever the address's node moves — keyed on the node
+   * alone, because switching ATTEMPT stays on the stream you were reading,
+   * which is the whole point of comparing two attempts' push logs.
    */
-  const [streamChoice, setStreamChoice] = createSignal<LogStream>("recipe");
+  const [streamChoice, setStreamChoice] = createResettingSignal<LogStream>(
+    () => [address()?.node ?? null],
+    "recipe",
+  );
   /** WHICH STREAM IS ACTUALLY ASKED FOR — the choice, narrowed by what the
    *  selected node HAS. A node with no push step has no push log, and asking
    *  for one would be a read nobody can answer, drawn under tabs that are not
@@ -351,25 +383,20 @@ export function CiFace(props: CiFaceProps): JSX.Element {
       ? "push"
       : "recipe",
   );
-  /** A DIFFERENT NODE OPENS ON ITS RECIPE. The stream is a lens on one
-   *  subject, so a new subject gets the default lens: somebody who read one
-   *  node's push log and then clicked the failure below it is asking about
-   *  that node's work, not about its upload. Keyed on the node alone —
-   *  switching ATTEMPT stays on the stream you were reading, which is the
-   *  whole point of comparing two attempts' push logs. */
-  createEffect(
-    on(
-      () => address()?.node ?? null,
-      () => setStreamChoice("recipe"),
-    ),
-  );
-  // The whole-log page is cleared whenever the address moves OR the stream
-  // does: a panel left showing the previous node's output under a new heading
-  // is the worst kind of stale, and a page of the recipe's log left standing
-  // under the Push tab is the same staleness wearing a different label. The
-  // dependencies are SAID rather than left to bare `logKey();` statements that
-  // read as dead code to everything but Solid.
-  createEffect(on([logKey, stream], () => setPage(null)));
+  /**
+   * A WINDOW of the log, on request. Separate from the tail because they
+   * answer different questions — see `@odu/service`'s `logs.ts` — and held as
+   * the verb's whole answer rather than just its text, because `offset`,
+   * `nextOffset`, `size` and `eof` are what let the panel say where the window
+   * is and whether there is another one.
+   *
+   * Cleared whenever the address moves OR the stream does: a panel left
+   * showing the previous node's output under a new heading is the worst kind
+   * of stale, and a page of the recipe's log left standing under the Push tab
+   * is the same staleness wearing a different label. So it is a signal that
+   * resets to `null` when either of the two it reads moves.
+   */
+  const [page, setPage] = createResettingSignal<LogPage | null>(() => [logKey(), stream()], null);
   const tails = props.client.collections.logTails.use({
     keys: () => {
       const key = logKey();
@@ -388,13 +415,6 @@ export function CiFace(props: CiFaceProps): JSX.Element {
     const key = logKey();
     return key === null ? undefined : tails.byKey(key)?.error();
   });
-
-  // A WINDOW of the log, on request. Separate from the tail because they answer
-  // different questions — see `@odu/service`'s `logs.ts` — and held as the
-  // verb's whole answer rather than just its text, because `offset`,
-  // `nextOffset`, `size` and `eof` are what let the panel say where the window
-  // is and whether there is another one.
-  const [page, setPage] = createSignal<LogPage | null>(null);
 
   // ── controls ──
   const [control, setControl] = createSignal<ControlState>({ kind: "idle" });
@@ -573,7 +593,14 @@ export function CiFace(props: CiFaceProps): JSX.Element {
    *  holds a request open past what a proxy between a tab and the service will
    *  tolerate, and the loop re-issues anyway. */
   const FOLLOW_WAIT_MS = 30_000;
-  const [followed, setFollowed] = createSignal<string | null>(null);
+  /**
+   * THE FOLLOWED TEXT — and, with the two signals under it, what the follow
+   * knows about the subject it is reading. All three are about ONE subject,
+   * the key and the stream together, so each resets when either moves: a
+   * pane must not carry one log's text, size or refusal under another's
+   * heading.
+   */
+  const [followed, setFollowed] = createResettingSignal<string | null>(() => [logKey(), stream()], null);
   /**
    * WHAT THE FOLLOW LEARNED BESIDES THE TEXT — the last page's size and
    * whether the file is whole.
@@ -590,7 +617,8 @@ export function CiFace(props: CiFaceProps): JSX.Element {
    * Null until a page lands, and null again on every new subject, because
    * "how big is this file" has no answer before the first read of it.
    */
-  const [followedPage, setFollowedPage] = createSignal<FollowedPage | null>(
+  const [followedPage, setFollowedPage] = createResettingSignal<FollowedPage | null>(
+    () => [logKey(), stream()],
     null,
   );
   /** Why this log could not be READ — a refused page, or a follow that gave up.
@@ -600,118 +628,117 @@ export function CiFace(props: CiFaceProps): JSX.Element {
    *  which function happened to make the call. Shown rather than swallowed,
    *  because a pane that has quietly stopped updating looks exactly like a log
    *  that has quietly stopped growing. */
-  const [logFault, setLogFault] = createSignal<string | null>(null);
+  const [logFault, setLogFault] = createResettingSignal<string | null>(() => [logKey(), stream()], null);
   // BOTH HALVES of what is being read are tracked here. The key names the
   // attempt; the stream names which of its two logs — and an effect that read
   // only the key went on appending the recipe's bytes into a pane that had
   // switched to the push, which is the silent-loss failure this whole loop
   // exists to remove, wearing the other log's label.
   //
-  // Both are read ONCE, at the top, and the loop below closes over the
-  // VALUES: nothing inside the async body reads a signal, so this effect's
-  // dependencies are exactly these two and a re-run is always a new subject.
-  createEffect(() => {
-    const key = logKey();
-    const reading = stream();
-    setFollowed(null);
-    setFollowedPage(null);
-    setLogFault(null);
-    if (key === null) return;
-    let live = true;
-    // The tab moved on — a new node, a new run, or the view closed. The loop
-    // notices at its next answer and stops appending into a pane that is now
-    // showing something else.
-    onCleanup(() => {
-      live = false;
-    });
-    void (async () => {
-      let cursor: number | undefined;
-      let text = "";
-      // How many reads in a row have failed. A dropped connection is the
-      // ordinary case in a browser — a laptop lid, a sleeping tab, a service
-      // being upgraded — and it is not a reason to stop watching a log that is
-      // still being written. Reset by any answer, so this bounds a service that
-      // is GONE rather than one that hiccuped.
-      let refusals = 0;
-      while (live) {
-        let page: LogPage;
-        try {
-          // NOT through `call`: this one crossing needs the `try`/`continue`
-          // below, because a dropped read here is resumed from the cursor
-          // rather than reported and abandoned. It is the one exception the
-          // module header names — and it still uses the SHELL's edge
-          // (`props.call`), so the page runs exactly one `Effect.runPromise`.
-          page = await props.call(
-            props.client.procedures.log.read({
-              key,
-              ...(cursor === undefined ? { offset: -LOG_TAIL_BYTES } : { offset: cursor }),
-              limit: LOG_PAGE_BYTES,
-              waitMs: FOLLOW_WAIT_MS,
-              // ABSENT for the recipe, which is what the verb's own default
-              // means — so a 2.6 browser against a 2.5 daemon asks for
-              // exactly what it always asked for, and only the push tab (a
-              // tab that daemon's runs never grow, because they report no
-              // node push) names a field it would not know.
-              ...(reading === "recipe" ? {} : { stream: reading }),
-            }),
-          );
-        } catch (err) {
-          // RESUMED FROM THE CURSOR, not abandoned. This used to `return`, and
-          // the effect is keyed on the log key — so a reader who lost their
-          // connection and got it back, without changing node, watched a frozen
-          // pane for as long as they cared to look, while the header and the
-          // board recovered around it.
-          //
-          // A REFUSAL is different from a dropped read and says so. `log.read`
-          // refuses a key that is not addressable — an expired run, an attempt
-          // that never ran — and retrying that forever would be a spinner over
-          // an answer nobody is going to change.
-          if (!live) return;
-          if (isTerminalReadRefusal(err)) {
-            setLogFault(refusalText(err));
-            return;
-          }
-          refusals += 1;
-          if (refusals > FOLLOW_RETRY_LIMIT) {
-            setLogFault(
-              "odu: lost contact with the service while following this log",
+  // Both are read in the compute, with the client and the edge the loop
+  // calls through, and the loop below closes over those VALUES: nothing
+  // inside the async body reads a signal or a prop, so a re-run is always a
+  // new subject.
+  createEffect(
+    () => ({ key: logKey(), reading: stream(), client: props.client, call: props.call }),
+    ({ key, reading, client, call: edge }) => {
+      if (key === null) return;
+      let live = true;
+      void (async () => {
+        let cursor: number | undefined;
+        let text = "";
+        // How many reads in a row have failed. A dropped connection is the
+        // ordinary case in a browser — a laptop lid, a sleeping tab, a service
+        // being upgraded — and it is not a reason to stop watching a log that is
+        // still being written. Reset by any answer, so this bounds a service that
+        // is GONE rather than one that hiccuped.
+        let refusals = 0;
+        while (live) {
+          let page: LogPage;
+          try {
+            // NOT through `call`: this one crossing needs the `try`/`continue`
+            // below, because a dropped read here is resumed from the cursor
+            // rather than reported and abandoned. It is the one exception the
+            // module header names — and it still uses the SHELL's edge
+            // (`props.call`), so the page runs exactly one `Effect.runPromise`.
+            page = await edge(
+              client.procedures.log.read({
+                key,
+                ...(cursor === undefined ? { offset: -LOG_TAIL_BYTES } : { offset: cursor }),
+                limit: LOG_PAGE_BYTES,
+                waitMs: FOLLOW_WAIT_MS,
+                // ABSENT for the recipe, which is what the verb's own default
+                // means — so a 2.6 browser against a 2.5 daemon asks for
+                // exactly what it always asked for, and only the push tab (a
+                // tab that daemon's runs never grow, because they report no
+                // node push) names a field it would not know.
+                ...(reading === "recipe" ? {} : { stream: reading }),
+              }),
             );
-            return;
+          } catch (err) {
+            // RESUMED FROM THE CURSOR, not abandoned. This used to `return`, and
+            // the effect is keyed on the log key — so a reader who lost their
+            // connection and got it back, without changing node, watched a frozen
+            // pane for as long as they cared to look, while the header and the
+            // board recovered around it.
+            //
+            // A REFUSAL is different from a dropped read and says so. `log.read`
+            // refuses a key that is not addressable — an expired run, an attempt
+            // that never ran — and retrying that forever would be a spinner over
+            // an answer nobody is going to change.
+            if (!live) return;
+            if (isTerminalReadRefusal(err)) {
+              setLogFault(refusalText(err));
+              return;
+            }
+            refusals += 1;
+            if (refusals > FOLLOW_RETRY_LIMIT) {
+              setLogFault(
+                "odu: lost contact with the service while following this log",
+              );
+              return;
+            }
+            await new Promise((resolve) => setTimeout(resolve, FOLLOW_RETRY_MS));
+            continue;
           }
-          await new Promise((resolve) => setTimeout(resolve, FOLLOW_RETRY_MS));
-          continue;
+          if (!live) return;
+          refusals = 0;
+          setLogFault(null);
+          // THE PAGE'S OWN FACTS, kept rather than discarded — see
+          // {@link followedPage}. Recorded here, above the rewind branch, so
+          // every answered read updates them: a log that was rewritten under
+          // the cursor is a SMALLER file, and a size left standing from before
+          // the rewrite is exactly the stale number this pane must never show.
+          setFollowedPage({ size: page.size, complete: page.complete });
+          // The attempt was re-run underneath us and its log rewritten in place,
+          // so the file is shorter than the cursor. Start over rather than show
+          // the tail of a different attempt as a continuation of this one.
+          if (cursor !== undefined && cursor > 0 && page.offset < cursor) {
+            cursor = 0;
+            text = "";
+            setFollowed("");
+            continue;
+          }
+          cursor = page.nextOffset;
+          if (page.text !== "") {
+            text += page.text;
+            setFollowed(text);
+          }
+          // `logHasMore`'s rule, shared with the CLI and the TUI. Stopping on
+          // `!open` alone dropped whatever the closing page carried — a producer
+          // that finishes after appending more than one page leaves an unread
+          // remainder behind that flag, and the pane lost the end of the output.
+          if (!logHasMore(page)) return;
         }
-        if (!live) return;
-        refusals = 0;
-        setLogFault(null);
-        // THE PAGE'S OWN FACTS, kept rather than discarded — see
-        // {@link followedPage}. Recorded here, above the rewind branch, so
-        // every answered read updates them: a log that was rewritten under
-        // the cursor is a SMALLER file, and a size left standing from before
-        // the rewrite is exactly the stale number this pane must never show.
-        setFollowedPage({ size: page.size, complete: page.complete });
-        // The attempt was re-run underneath us and its log rewritten in place,
-        // so the file is shorter than the cursor. Start over rather than show
-        // the tail of a different attempt as a continuation of this one.
-        if (cursor !== undefined && cursor > 0 && page.offset < cursor) {
-          cursor = 0;
-          text = "";
-          setFollowed("");
-          continue;
-        }
-        cursor = page.nextOffset;
-        if (page.text !== "") {
-          text += page.text;
-          setFollowed(text);
-        }
-        // `logHasMore`'s rule, shared with the CLI and the TUI. Stopping on
-        // `!open` alone dropped whatever the closing page carried — a producer
-        // that finishes after appending more than one page leaves an unread
-        // remainder behind that flag, and the pane lost the end of the output.
-        if (!logHasMore(page)) return;
-      }
-    })();
-  });
+      })();
+      // The tab moved on — a new node, a new run, or the view closed. The loop
+      // notices at its next answer and stops appending into a pane that is now
+      // showing something else.
+      return () => {
+        live = false;
+      };
+    },
+  );
 
   /**
    * A WINDOW OF THIS LOG, and of no other.
@@ -865,18 +892,18 @@ export function CiFace(props: CiFaceProps): JSX.Element {
    *  reason: it is an answer about a checkout this visit has not named yet.
    *
    *  The token moves too, so a start still in flight from the previous visit
-   *  cannot land on this form. */
+   *  cannot land on this form. Read through a memo, so the apply runs when
+   *  the answer to "is this `new`" changes and not on every route move. */
+  const atNew = createMemo(() => props.route.at === "new");
   createEffect(
-    on(
-      () => props.route.at === "new",
-      (entering) => {
-        if (!entering) return;
-        startToken += 1;
-        clearTimeout(startTimer);
-        setCreating({ kind: "idle" });
-        setPreview({ kind: "idle" });
-      },
-    ),
+    () => atNew(),
+    (entering) => {
+      if (!entering) return;
+      startToken += 1;
+      clearTimeout(startTimer);
+      setCreating({ kind: "idle" });
+      setPreview({ kind: "idle" });
+    },
   );
 
   /** `pipeline.read` — what the create form's checkout would run. The
@@ -910,14 +937,14 @@ export function CiFace(props: CiFaceProps): JSX.Element {
     <Switch>
         <Match when={route().at === "board"}>
           <Board
-            checkouts={checkouts()}
-            unreadable={unreadable()}
-            rows={rows()}
+            checkouts={props.ambient.checkouts()}
+            unreadable={props.ambient.unreadable()}
+            rows={props.ambient.rows()}
             now={now()}
             // The framework's own pending fact: `connecting` with nothing yet is
             // a catalog that has not arrived, which is a different thing from a
             // catalog with no runs in it.
-            loading={props.connecting && rows().length === 0}
+            loading={props.connecting && props.ambient.rows().length === 0}
             onOpen={(id) => props.onRoute({ at: "run", runId: id, log: null })}
             onCreate={() => props.onRoute({ at: "new" })}
             onMaintain={() => props.onRoute({ at: "maintain" })}
